@@ -5,7 +5,7 @@ import {
     floorStamp, summaryBook, planSources, nextBatch, decodeBatch, updateCoverage, extractionRules, filterConvertedArchive,
     extractJsonPayload, sanitizeJsonStringControls, repairUnescapedInnerQuotes, detectRefusalText,
     encodeUnicodeEscapes, buildEscapedBackfillPrompt, previewBackfillFloor, formatBackfillSkipSummary,
-    compileBackfillStoryFilter
+    formatEmptySmartBackfillMessage, compileBackfillStoryFilter
 } from '../backfill.js';
 
 const META = 'ta_big_summary_v1';
@@ -323,6 +323,29 @@ assert.throws(() => decodeBatch(JSON.stringify({
     const legacyPlanned = planSources(legacyCtx, '', null, false);
     assert.equal(legacyPlanned.find(s => s.key.includes(JSON.stringify(['chat', 0])))?.text, '玩家：去车站。', 'legacy player input is unchanged');
     assert.equal(legacyPlanned.find(s => s.key.includes(JSON.stringify(['chat', 1])))?.text, '旁白：车站的钟敲了七下。', 'legacy assistant strip is unchanged');
+
+    // Empty smart-backfill explanation: accurate, includes recent N-floor reserve, never overclaims
+    const empty16 = formatEmptySmartBackfillMessage({ tailReserve: 16 });
+    assert.match(empty16, /暂无可提取/, 'empty message states no extractable sources');
+    assert.match(empty16, /设置为保留最近 16 楼原文/, 'empty message states recent N-floor reserve setting');
+    assert.doesNotMatch(empty16, /回填完成；处理 0 个来源/, 'empty message must not falsely claim 0-source backfill completion');
+    assert.doesNotMatch(empty16, /所有楼层都在最近|全部.*最近|没有绑定.*世界书|无世界书/, 'empty message must not overclaim all floors are recent or no worldbook');
+
+    const empty24WithSkip = formatEmptySmartBackfillMessage({
+        tailReserve: 24,
+        diagnostics: {
+            skippedFloors: [{ index: 0 }, { index: 1 }],
+            includeMissCount: 2,
+            excludedEmptyCount: 0,
+            defaultEmptyCount: 0,
+        },
+    });
+    assert.match(empty24WithSkip, /设置为保留最近 24 楼原文/, 'empty message reflects custom recentWindowSize setting');
+    assert.match(empty24WithSkip, /2 楼未命中正文包含规则/, 'empty message includes skip summary when floors were filtered');
+
+    const emptyNoReserve = formatEmptySmartBackfillMessage({ tailReserve: 0 });
+    assert.doesNotMatch(emptyNoReserve, /保留最近 0 楼/, 'zero reserve omits recent-floor clause');
+    assert.match(emptyNoReserve, /当前没有可提取的旧楼或可核对总结条目/, 'zero reserve still explains absence of extractable sources');
 }
 
 console.log('[PASS] worldbook-first backfill: provenance, gaps, resume, quote validation, coverage, and story-only rules');
