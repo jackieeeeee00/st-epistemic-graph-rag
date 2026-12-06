@@ -214,7 +214,7 @@ assert.equal(summary, '1 楼未命中正文包含规则、1 楼排除后为空',
         vm.createContext(sandbox);
         vm.runInContext(vmSource, sandbox);
         await readyPromise;
-        setupGraph?.(graphInstance);
+        await setupGraph?.(graphInstance);
         if (expectedError) await assert.rejects(sandbox.startBackfill(mode), expectedError);
         else await sandbox.startBackfill(mode);
         const panelState = panelStateGetter ? panelStateGetter() : null;
@@ -321,6 +321,47 @@ assert.equal(summary, '1 楼未命中正文包含规则、1 楼排除后为空',
     });
     assert.equal(partial.calls.length, 0);
     assert.ok(partial.graphInstance.events.has('missing'));
+
+    const changedChat = Array.from({ length: 3 }, (_, i) => ({ name: '甲', is_system: true, mes: '甲拿走第' + i + '把钥匙。',
+        extra: { ta_big_summary_v1: { batch: 'batch' + i, floor: i } } }));
+    const allRefs = changedChat.map((m, i) => [i, backfill.floorStamp(m)]);
+    const changedBook = { entries: changedChat.map((m, i) => ({ content: m.mes,
+        extra: { ta_big_summary_v1: { batch: 'batch' + i, index: 0, source: [allRefs[i]] } } })) };
+    const reused = 'eg-backfill:["book","Original","batch0",0]:0';
+    const retired = 'eg-backfill:["book","Original","retired",0]:0';
+    const setupOld = async graph => {
+        for (const [i, id] of [reused, retired].entries()) {
+            await graph.ingestEvent({ event: { id, messageId: 2, participants: ['甲'],
+                backfill: { book: 'Original', refs: allRefs, stamp: 'old', usable: true } },
+                facts: [{ id: 'old' + i, content: '原来的钥匙记录', entities: ['甲'] }],
+                epistemicGrants: [{ npcId: '甲', factId: 'old' + i, sourceType: 'ACTOR' }] });
+        }
+    };
+    const reply = opts => JSON.stringify({ items: [...opts.prompt.matchAll(/SOURCE (\d+)\n([^\n]+)/g)].map(([, index, line]) => ({
+        source: Number(index), storyTime: '第一天', participants: ['甲'],
+        facts: [{ id: 'key', content: line, quote: line }], grants: [{ npcId: '甲', factId: 'key', sourceType: 'ACTOR', quote: line }],
+    })) });
+    const regroupOptions = { chat: changedChat, mode: 'book', worldInfo: 'Original', worldBookData: changedBook, setupGraph: setupOld };
+    const interrupted = await runSmartBackfill({ ...regroupOptions, expectedError: /simulated disconnect/,
+        handler(opts, n) { if (n >= 2) throw Error('simulated disconnect'); return reply(opts); } });
+    assert.equal(interrupted.graphInstance.facts.size, 2);
+    assert.ok(interrupted.graphInstance.facts.has('old0') && interrupted.graphInstance.facts.has('old1'));
+    assert.equal(interrupted.graphInstance.events.get(reused).backfill.refs.length, 3);
+    assert.ok(interrupted.graphInstance.events.has(retired));
+    const emptyReplacement = await runSmartBackfill({ ...regroupOptions, expectedError: /未提取到可用记忆/,
+        handler(opts, n) { return n === 1 ? reply(opts) : JSON.stringify({ items: [{ source: 0, facts: [], grants: [], participants: [] }] }); } });
+    assert.ok(emptyReplacement.graphInstance.facts.has('old0') && emptyReplacement.graphInstance.facts.has('old1'));
+    const replaced = await runSmartBackfill({ ...regroupOptions, handler: reply });
+    assert.equal(replaced.calls.length, 2);
+    assert.equal(replaced.graphInstance.facts.size, 3);
+    assert.ok(!replaced.graphInstance.events.has(retired) && !replaced.graphInstance.facts.has('old0'));
+    assert.equal(replaced.graphInstance.events.get(reused).backfill.refs.length, 1);
+    const mismatched = await runSmartBackfill({ ...regroupOptions, expectedError: /原总结世界书/, setupGraph: async graph => {
+        await setupOld(graph);
+        graph.events.get(reused).backfill.refs = [[0, 'different-floor-stamp']];
+    } });
+    assert.equal(mismatched.calls.length, 0);
+    assert.ok(mismatched.graphInstance.facts.has('old0'));
 
     // 3d. Book-only mode with 0 candidates keeps existing guidance
     const bookEmpty = await runSmartBackfill({ chat: chat10, mode: 'book' });
