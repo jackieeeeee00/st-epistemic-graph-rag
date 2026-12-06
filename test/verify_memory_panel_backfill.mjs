@@ -1,7 +1,15 @@
 import assert from 'node:assert/strict';
+import vm from 'node:vm';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
+import * as backfill from '../backfill.js';
+import * as ghostHide from '../ghost_hide.js';
+import * as backendSync from '../backend_sync.js';
+import * as providerApi from '../provider_api.js';
+import * as worldbookSeed from '../worldbook_seed.js';
+import { EmbeddingService } from '../embedding_service.js';
+import { LongTermEpistemicGraph } from '../long_term_graph_rag.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -93,4 +101,189 @@ const testDiag = {
 const summary = formatBackfillSkipSummary(testDiag);
 assert.equal(summary, '1 楼未命中正文包含规则、1 楼排除后为空', 'formatBackfillSkipSummary works as expected');
 
-console.log('[PASS] verify_memory_panel_backfill: 4 persisted fields, preview raw/text/reason, skip diagnostics, and panel contracts');
+// 3. Integration: startBackfill 0-candidate accurate explanation vs normal path
+{
+    const vmSource = indexSrc
+        .replace(/^import[\s\S]*?;\r?\n/gm, '')
+        .replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)/g, '');
+
+    async function runSmartBackfill({
+        chat,
+        mode = 'gap',
+        recentWindowSize = 16,
+        includeTags = '',
+        worldInfo = '',
+        worldBookData = null,
+        handler = null,
+    }) {
+        const calls = [];
+        const progressLog = [];
+        let lastProgressDom = '';
+        let panelStateGetter = null;
+        const settings = {
+            'st-epistemic-graph-rag': {
+                enabled: true,
+                recentWindowSize,
+                includeTags,
+                autoHideCoveredFloors: false,
+                skipRefusedSources: false,
+                summaryApi: { mode: 'tavern' },
+            },
+        };
+        const context = {
+            chatId: 'bf-empty-reason-chat',
+            name2: '林岚',
+            characters: [{ name: '林岚' }],
+            chat,
+            chatMetadata: worldInfo ? { world_info: worldInfo } : {},
+            loadWorldInfo: async (name) => (name === worldInfo ? worldBookData : null),
+            saveMetadata: async () => {},
+            saveChat: async () => {},
+        };
+        const graphInstance = new LongTermEpistemicGraph(new EmbeddingService({ enableRemoteVector: false }));
+        let readyPromise;
+        function jquery(arg) {
+            if (typeof arg === 'function') {
+                readyPromise = Promise.resolve().then(arg);
+                return;
+            }
+            return {
+                length: 0,
+                on() { return this; },
+                val() { return this; },
+                text(val) {
+                    if (arg === '#eg_backfill_progress' && typeof val === 'string') {
+                        lastProgressDom = val;
+                        progressLog.push(val);
+                    }
+                    return this;
+                },
+                prop() { return false; },
+                attr() { return this; },
+                insertAdjacentHTML() {},
+            };
+        }
+        const sandbox = {
+            ...backfill,
+            ...ghostHide,
+            ...backendSync,
+            ...providerApi,
+            ...worldbookSeed,
+            generateSummary: async (_cfg, opts) => {
+                calls.push(opts);
+                if (!handler) throw new Error('unexpected model call');
+                return handler(opts, calls.length);
+            },
+            mountMemoryWand: (actions) => { panelStateGetter = actions.getState; return true; },
+            refreshMemoryPanel: () => {},
+            openMemoryCenter: () => true,
+            toggleMemoryCenter: () => true,
+            isMemoryCenterOpen: () => false,
+            createHaroFab: () => ({ mount: () => true, unmount: () => {}, setVisible: () => {}, sync: () => {} }),
+            ensureDisplayHideRegex: () => false,
+            importGraphJson: async () => ({}),
+            exportGraphJson: () => '{}',
+            console, URL, Map, Set, JSON, Math, Number, Array, String, Boolean, Promise, RegExp, Object, Error,
+            setTimeout: () => 0,
+            clearTimeout: () => {},
+            toastr: undefined,
+            document: { getElementById: () => null, querySelector: () => null },
+            jQuery: jquery,
+            extension_settings: settings,
+            eventSource: { on: () => {} },
+            event_types: { CHAT_CHANGED: 'chat_changed' },
+            extension_prompt_types: { IN_CHAT: 1 },
+            setExtensionPrompt: () => {},
+            saveSettings: async () => {},
+            saveSettingsDebounced: () => {},
+            getContext: () => context,
+            GraphStorage: class {
+                async loadGraph() { return null; }
+                async saveGraph() {}
+                async saveGraphWithUid() {}
+                async loadGraphByMeta() { return null; }
+                async deleteGraph() {}
+            },
+            EmbeddingService,
+            LongTermEpistemicGraph: class extends LongTermEpistemicGraph {
+                constructor() { return graphInstance; }
+            },
+        };
+        vm.createContext(sandbox);
+        vm.runInContext(vmSource, sandbox);
+        await readyPromise;
+        await sandbox.startBackfill(mode);
+        const panelState = panelStateGetter ? panelStateGetter() : null;
+        return { calls, lastProgressDom, progressLog, panelProgress: panelState?.progress || '', graphInstance };
+    }
+
+    // 3a. 10 floors <= recentWindowSize(16): 0 candidates, 0 model calls, accurate message with recent 16 floors
+    const chat10 = Array.from({ length: 10 }, (_, i) => ({
+        is_user: i % 2 === 1,
+        name: i % 2 === 1 ? '访客' : '林岚',
+        mes: `第${i}楼剧情内容。`,
+    }));
+    const empty10 = await runSmartBackfill({ chat: chat10, recentWindowSize: 16 });
+    assert.equal(empty10.calls.length, 0, '0-candidate smart backfill must not call summary model');
+    assert.equal(empty10.lastProgressDom, empty10.panelProgress, 'drawer and panel progress stay synced');
+    assert.match(empty10.panelProgress, /暂无可提取的旧记忆来源/, '0-candidate progress explains empty source list');
+    assert.match(empty10.panelProgress, /设置为保留最近 16 楼原文/, '0-candidate progress states recent N-floor reserve setting');
+    assert.doesNotMatch(empty10.panelProgress, /回填完成；处理 0 个来源/, 'must not show misleading 0-source completion');
+    assert.doesNotMatch(empty10.panelProgress, /所有楼层都在最近|全部.*最近|没有绑定.*世界书|无世界书/, 'must not overclaim');
+
+    // 3b. 20 floors > recentWindowSize(16), bound summary book with 0 valid entries, and outside-window floors skipped by includeTags
+    const chat20Filtered = Array.from({ length: 20 }, (_, i) => ({
+        is_user: false,
+        name: '林岚',
+        mes: `<ta_status>{"turn":${i}}</ta_status>没有正文标签的回复${i}`,
+    }));
+    const empty20Filtered = await runSmartBackfill({
+        chat: chat20Filtered,
+        recentWindowSize: 16,
+        includeTags: 'story',
+        worldInfo: 'BoundBook',
+        worldBookData: { entries: {} },
+    });
+    assert.equal(empty20Filtered.calls.length, 0, 'filtered 0-candidate smart backfill must not call summary model');
+    assert.match(empty20Filtered.panelProgress, /设置为保留最近 16 楼原文/, 'filtered 0-candidate progress includes recent N-floor reserve setting');
+    assert.match(empty20Filtered.panelProgress, /4 楼未命中正文包含规则/, 'filtered 0-candidate progress includes skip diagnostics');
+    assert.doesNotMatch(empty20Filtered.panelProgress, /没有绑定.*世界书|无世界书|所有楼层都在最近/, 'must not falsely claim no worldbook or all floors are recent');
+
+    // 3c. Normal path: 20 floors > recentWindowSize(16) -> 4 outside-window candidates extracted normally
+    const chat20Normal = Array.from({ length: 20 }, (_, i) => ({
+        is_user: i % 2 === 1,
+        name: i % 2 === 1 ? '访客' : '林岚',
+        mes: `第${i}楼：林岚检查了编号K${i}的钥匙。`,
+    }));
+    const normal20 = await runSmartBackfill({
+        chat: chat20Normal,
+        recentWindowSize: 16,
+        handler: async (opts) => {
+            const matches = [...opts.prompt.matchAll(/SOURCE (\d+)\n([\s\S]*?)(?=\n\nSOURCE \d+\n|$)/g)];
+            return JSON.stringify({
+                items: matches.map((m) => {
+                    const idx = Number(m[1]);
+                    const line = m[2].trim();
+                    const floor = line.match(/第(\d+)楼/)?.[1] || String(idx);
+                    return {
+                        source: idx,
+                        storyTime: `第1天·第${floor}楼`,
+                        facts: [{ id: `f${idx}`, content: `林岚在第${floor}楼检查了钥匙。`, quote: line.slice(0, 24) }],
+                        participants: ['林岚'],
+                        grants: [{ npcId: '林岚', factId: `f${idx}`, sourceType: 'ACTOR', quote: line.slice(0, 24) }],
+                    };
+                }),
+            });
+        },
+    });
+    assert.equal(normal20.calls.length, 2, 'normal 20-floor path processes 4 outside-window sources in 2 batches');
+    assert.equal(normal20.graphInstance.facts.size, 4, 'normal path saves 4 facts');
+    assert.equal(normal20.panelProgress, '回填完成；处理 4 个来源', 'normal path keeps completion progress');
+
+    // 3d. Book-only mode with 0 candidates keeps existing guidance
+    const bookEmpty = await runSmartBackfill({ chat: chat10, mode: 'book' });
+    assert.equal(bookEmpty.calls.length, 0);
+    assert.equal(bookEmpty.panelProgress, '当前聊天没有绑定大总结世界书，可选择世界书优先补缺');
+}
+
+console.log('[PASS] verify_memory_panel_backfill: 4 persisted fields, preview raw/text/reason, skip diagnostics, empty smart-backfill reason, and panel contracts');

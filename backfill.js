@@ -557,6 +557,18 @@ export function formatBackfillSkipSummary(diagnostics) {
     return parts.join('、');
 }
 
+export function formatEmptySmartBackfillMessage({ tailReserve = 0, diagnostics = null } = {}) {
+    const reserve = Number.isFinite(Number(tailReserve)) && Number(tailReserve) > 0
+        ? Math.floor(Number(tailReserve))
+        : 0;
+    const skipSummary = formatBackfillSkipSummary(diagnostics);
+    const details = [];
+    if (reserve > 0) details.push(`设置为保留最近 ${reserve} 楼原文`);
+    details.push('当前没有可提取的旧楼或可核对总结条目');
+    if (skipSummary) details.push(`跳过：${skipSummary}`);
+    return `暂无可提取的旧记忆来源（${details.join('；')}）`;
+}
+
 function stripThinkingBlocks(raw) {
     let text = String(raw || '').replace(/<(think|thinking|thought|reasoning|antThinking|ta_plan|scratchpad)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '');
     text = text.replace(/<(think|thinking|thought|reasoning|antThinking|ta_plan|scratchpad)\b[^>]*>[\s\S]*?(?=```|\{|\[)/gi, '');

@@ -27,7 +27,8 @@ import {
     floorStamp,
     NARRATIVE_STRIP_RE,
     previewBackfillFloor,
-    formatBackfillSkipSummary
+    formatBackfillSkipSummary,
+    formatEmptySmartBackfillMessage
 } from './backfill.js';
 import { mountMemoryWand, refreshMemoryPanel, openMemoryCenter, toggleMemoryCenter, isOpen as isMemoryCenterOpen } from './memory_panel.js';
 import { generateSummary, normalizeProviderConfig, setSessionApiKey, testProviderApi, fetchProviderModels, detectTransAmKernel, buildBackfillSystemPrompt } from './provider_api.js';
@@ -696,6 +697,7 @@ async function startBackfill(mode = 'gap') {
     };
     const active = () => !job.stop && backfillJob === job && activeGraphChatId === chatId && getContext()?.chatId === chatId;
     const abortErr = () => Object.assign(new Error('已停止生成'), { name: 'AbortError' });
+    let lastTailReserve = onlyBook ? 0 : (s.recentWindowSize !== undefined ? Number(s.recentWindowSize) : 16);
     async function readSources() {
         const live = getContext();
         if (job.stop) throw abortErr();
@@ -706,6 +708,7 @@ async function startBackfill(mode = 'gap') {
         if (!active() || summaryBook(getContext()) !== bookName) throw Error('聊天或总结书已切换');
         const s = getSettings();
         const tailReserve = onlyBook ? 0 : (s.recentWindowSize !== undefined ? Number(s.recentWindowSize) : 16);
+        lastTailReserve = tailReserve;
         const storyFilter = currentStoryFilter(s);
         const diagnostics = {};
         const planned = planSources(getContext(), bookName, book, onlyBook, { tailReserve, storyFilter, diagnostics });
@@ -769,8 +772,12 @@ async function startBackfill(mode = 'gap') {
             const keys = new Set(sources.map(s => s.key));
             const obsolete = [...graph.events.values()].filter(e => e.backfill && !keys.has(e.id) && (!onlyBook || e.backfill.book)).map(e => e.id);
             if (!batch.length && !obsolete.length) {
-                if (onlyBook && !sources.length) {
-                    setProgress(bookName ? '没有可核对来源的总结条目，可选择世界书优先补缺' : '当前聊天没有绑定大总结世界书，可选择世界书优先补缺');
+                if (!sources.length && completed === 0) {
+                    if (onlyBook) {
+                        setProgress(bookName ? '没有可核对来源的总结条目，可选择世界书优先补缺' : '当前聊天没有绑定大总结世界书，可选择世界书优先补缺');
+                    } else {
+                        setProgress(formatEmptySmartBackfillMessage({ tailReserve: lastTailReserve, diagnostics: lastBackfillDiagnostics }));
+                    }
                     return;
                 }
                 break;
