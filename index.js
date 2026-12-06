@@ -1,3 +1,4 @@
+import { listWorldbookSeedEntries, previewWorldbookSeed, importWorldbookSeed } from './worldbook_seed.js';
 import { getContext, extension_settings } from '../../../extensions.js';
 import {
     eventSource,
@@ -437,9 +438,11 @@ function resolveActiveNpc() {
     const context = getContext();
     const settings = getSettings();
     if (settings.speakerMode === 'scene') return '';
-    if (settings.speakerMode === 'manual' && settings.activeSpeaker) return settings.activeSpeaker.trim();
-    if (context?.name2) return context.name2;
-    return context?.characters?.[context.characterId]?.name || '';
+    const candidate = settings.speakerMode === 'manual'
+        ? String(settings.activeSpeaker || '').trim()
+        : (context?.name2 || context?.characters?.[context.characterId]?.name || '');
+    // 已移入背景的角色不再参与任何自动选角/自动注入，必须由用户在记忆面板显式恢复。
+    return candidate && !isNpcArchivedSafe(candidate) ? candidate : '';
 }
 
 /* ---------------------------- 拦截器 ------------------------------ */
@@ -474,6 +477,7 @@ function resolveSceneNpcs(rawChat) {
         const pres = graph.messagePresence.get(i);
         if (pres?.size) {
             for (const p of pres) {
+                if (isNpcArchivedSafe(p)) continue;
                 picked.add(p);
                 if (picked.size >= 4) break;
             }
@@ -481,6 +485,7 @@ function resolveSceneNpcs(rawChat) {
     }
     if (!picked.size) {
         for (const id of graph.npcs.keys()) {
+            if (isNpcArchivedSafe(id)) continue;
             picked.add(id);
             if (picked.size >= 4) break;
         }
@@ -607,9 +612,9 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
         if (activeNpc && !context.groupId && s.speakerMode === 'follow' && looksLikeCardTitleLabel(activeNpc)) {
             extraConstraints.push(`- Note: "${activeNpc}" is a card/edition title, NOT a character name. NEVER output "${activeNpc}" in "present", "userPresent", or "grants[].npcId"; always use each character's actual in-story name.`);
         }
-        if (graph.npcs.size > 0) {
-            const knownNames = [...graph.npcs.keys()].slice(0, 20).join(', ');
-            extraConstraints.push(`- Known NPCs already in this graph: ${knownNames}. Reuse these exact names for returning characters instead of inventing aliases or using card titles.`);
+        const activeNpcNames = [...graph.npcs.keys()].filter(id => !isNpcArchivedSafe(id));
+        if (activeNpcNames.length > 0) {
+            extraConstraints.push('- Do not generate or inject a cast/roster list. Only name characters who are actually present in this turn; archived/background characters must stay out unless the scene explicitly brings them back.');
         }
         extraConstraints.push(
             `- Grant each fact only to named characters who directly experienced it or learned it through an explicit in-story source. A card or world name is not itself evidence that everyone knows its contents.`,
@@ -1322,18 +1327,57 @@ async function restorePluginHiddenFloors() {
 }
 
 /* ---------------------------- 面板 -------------------------------- */
+/* ---------------------------- 角色背景归档 ------------------------- */
+function isNpcArchivedSafe(npcId) {
+    if (!npcId) return false;
+    if (typeof graph.isNpcArchived === 'function') {
+        try { return Boolean(graph.isNpcArchived(npcId)); } catch { /* fall through */ }
+    }
+    const resolved = typeof graph.resolveNpcId === 'function' ? graph.resolveNpcId(npcId) : npcId;
+    if (graph.archivedNpcs instanceof Set) return graph.archivedNpcs.has(resolved);
+    return Boolean(graph.npcs?.get(resolved)?.archived);
+}
+
+function archivedNpcEntries() {
+    const entries = [];
+    for (const [id, npc] of graph.npcs || []) {
+        if (!isNpcArchivedSafe(id)) continue;
+        entries.push({
+            id,
+            name: npc?.name || id,
+            aliases: Array.isArray(npc?.aliases) ? [...npc.aliases] : [],
+            abilities: Array.isArray(npc?.abilities) ? [...npc.abilities] : [],
+            factCount: graph.knowledgeEdges?.get(id)?.size || 0
+        });
+    }
+    return entries;
+}
+
+function activeNpcEntries() {
+    const entries = [];
+    for (const [id, npc] of graph.npcs || []) {
+        if (isNpcArchivedSafe(id)) continue;
+        entries.push({
+            id,
+            name: npc?.name || id,
+            aliases: Array.isArray(npc?.aliases) ? [...npc.aliases] : [],
+            abilities: Array.isArray(npc?.abilities) ? [...npc.abilities] : []
+        });
+    }
+    return entries;
+}
+
 function buildInspectorState() {
     const rawChat = getContext()?.chat;
     const { pluginHidden, totalHidden } = countGhostHiddenFloors(rawChat);
+    const activeNpcs = activeNpcEntries();
+    const archivedNpcs = archivedNpcEntries();
     return {
         chatId: currentChatId(),
         activeSpeaker: resolveActiveNpc(),
-        npcs: Array.from(graph.npcs.values()).map(n => ({
-            id: n.id,
-            name: n.name,
-            aliases: n.aliases || [],
-            abilities: n.abilities || []
-        })),
+        npcs: activeNpcs,
+        archivedNpcs,
+        archivedNpcCount: archivedNpcs.length,
         factCount: graph.facts.size,
         eventCount: graph.events.size,
         legacyVectorCount: graph.getLegacyUnboundVectors().length,
@@ -1349,6 +1393,17 @@ function buildInspectorState() {
     };
 }
 
+/* ---------------------------- 角色卡世界书种子 ---------------------- */
+let characterSeedPreview = null;
+let seedRequest = 0;
+
+function validateSeedChat(chatId, request) {
+    if (!chatId || currentChatId() !== chatId || activeGraphChatId !== chatId || request !== seedRequest) {
+        throw Error('预览已失效，请在当前聊天重新读取角色卡世界书');
+    }
+}
+
+/* ---------------------------- 面板动作 ------------------------------ */
 const wandActions = {
     getState() {
         const ctx = getContext();
@@ -1375,7 +1430,8 @@ const wandActions = {
             summaryKey: s.summaryApi?.mode || 'tavern',
             vectorKey: s.vectorApi?.mode || 'disabled',
             inspector: hasChat ? Object.assign(buildInspectorState(), { skipSummary }) : {
-                chatId: '', activeSpeaker: '', npcs: [], factCount: 0, eventCount: 0, legacyVectorCount: 0,
+                chatId: '', activeSpeaker: '', npcs: [], archivedNpcs: [], archivedNpcCount: 0,
+                factCount: 0, eventCount: 0, legacyVectorCount: 0,
                 coveredFloorCount: 0, pluginHiddenCount: 0, totalHiddenCount: 0,
                 autoHideCoveredFloors: Boolean(s.autoHideCoveredFloors),
                 backendSyncStatus: 'idle', backendSyncBytes: 0, backendSyncError: '',
@@ -1472,6 +1528,97 @@ const wandActions = {
             updateStatus();
             return true;
         });
+    },
+    async archiveNpc(npcId) {
+        const chatId = currentChatId();
+        if (!npcId || !chatId || chatId !== activeGraphChatId || backfillJob) {
+            throw Error('请先打开聊天并等待当前记忆任务结束');
+        }
+        const res = await enqueueGraphWrite(chatId, async () => {
+            if (currentChatId() !== chatId || activeGraphChatId !== chatId) return { cancelled: true };
+            const resolved = typeof graph.archiveNpc === 'function' ? graph.archiveNpc(npcId) : null;
+            if (!resolved) return { ok: false, message: '角色不存在或无法归档' };
+            await persistCurrentGraph(chatId);
+            updateStatus();
+            return { ok: true, chatId, npcId: resolved };
+        });
+        if (!res?.ok) throw Error(res?.cancelled ? '当前聊天已切换，归档已取消' : (res?.message || '归档失败'));
+        refreshMemoryPanel();
+        return res;
+    },
+    async restoreNpc(npcId) {
+        const chatId = currentChatId();
+        if (!npcId || !chatId || chatId !== activeGraphChatId || backfillJob) {
+            throw Error('请先打开聊天并等待当前记忆任务结束');
+        }
+        const res = await enqueueGraphWrite(chatId, async () => {
+            if (currentChatId() !== chatId || activeGraphChatId !== chatId) return { cancelled: true };
+            const resolved = typeof graph.restoreNpc === 'function' ? graph.restoreNpc(npcId) : null;
+            if (!resolved) return { ok: false, message: '角色未归档或不存在' };
+            await persistCurrentGraph(chatId);
+            updateStatus();
+            return { ok: true, chatId, npcId: resolved };
+        });
+        if (!res?.ok) throw Error(res?.cancelled ? '当前聊天已切换，恢复已取消' : (res?.message || '恢复失败'));
+        refreshMemoryPanel();
+        return res;
+    },
+    async createNpc({ name = '', aliases = [], abilities = [] } = {}) {
+        const chatId = currentChatId();
+        const npcName = String(name || '').trim();
+        if (!npcName) throw Error('请填写角色名');
+        if (!chatId || chatId !== activeGraphChatId || backfillJob) {
+            throw Error('请先打开聊天并等待当前记忆任务结束');
+        }
+        const res = await enqueueGraphWrite(chatId, async () => {
+            if (currentChatId() !== chatId || activeGraphChatId !== chatId) return { cancelled: true };
+            if (graph.npcs.has(graph.resolveNpcId(npcName))) throw Error('角色已存在，可在角色列表查看或恢复');
+            const resolved = graph.registerNpc(npcName, npcName, []);
+            const npc = graph.npcs.get(resolved);
+            if (npc) {
+                npc.aliases = Array.isArray(aliases) ? [...new Set(aliases.map(a => String(a).trim()).filter(Boolean))] : (npc.aliases || []);
+            }
+            if (Array.isArray(abilities) && abilities.length) graph.setAbilities(resolved, abilities);
+            await persistCurrentGraph(chatId);
+            updateStatus();
+            return { ok: true, chatId, npcId: resolved, name: npcName };
+        });
+        if (!res?.ok) throw Error(res?.cancelled ? '当前聊天已切换，新建角色已取消' : '新建角色失败');
+        refreshMemoryPanel();
+        return res;
+    },
+    async previewCharacterSeed(npcId) {
+        const chatId = currentChatId();
+        const request = ++seedRequest;
+        characterSeedPreview = null;
+        validateSeedChat(chatId, request);
+        if (!graph.npcs.has(npcId) || isNpcArchivedSafe(npcId)) throw Error('请先选择当前聊天的活跃角色');
+        const entries = await listWorldbookSeedEntries(getContext());
+        validateSeedChat(chatId, request);
+        characterSeedPreview = { request, chatId, npcId, entries };
+        return { token: request, chatId, entries };
+    },
+    async importCharacterSeed({ token, index, excerpt, storyTime, knowers, kind }) {
+        const cache = characterSeedPreview;
+        if (!cache || token !== cache.request) throw Error('请重新预览当前角色的世界书');
+        const { chatId, npcId } = cache;
+        validateSeedChat(chatId, token);
+        const entry = cache.entries[index];
+        if (!entry || !Number.isInteger(index)) throw Error('请选择要导入的世界书条目');
+        const preview = previewWorldbookSeed(entry, { subject: npcId, excerpt, storyTime, knowers, kind });
+        const result = await enqueueGraphWrite(chatId, async () => {
+            validateSeedChat(chatId, token);
+            if (backfillJob || !graph.npcs.has(npcId) || isNpcArchivedSafe(npcId)) throw Error('请等待回填完成并选择活跃角色');
+            if (preview.knowers.some(id => !graph.npcs.has(id) || isNpcArchivedSafe(id))) throw Error('请选择当前聊天的活跃知情角色');
+            const res = await importWorldbookSeed(graph, preview);
+            if (res.imported) await persistCurrentGraph(chatId);
+            validateSeedChat(chatId, token);
+            return res;
+        });
+        if (!result || result.cancelled) throw Error('聊天已切换，导入已取消');
+        updateStatus();
+        refreshMemoryPanel();
+        return result;
     },
     async deleteFact(factId) {
         const chatId = currentChatId();
@@ -2043,6 +2190,8 @@ jQuery(async () => {
         if (event_types.CHAT_CHANGED) {
             eventSource.on(event_types.CHAT_CHANGED, async () => {
                 generationEpoch++;
+                seedRequest++;
+                characterSeedPreview = null;
                 if (backfillJob) {
                     backfillJob.stop = true;
                     try { backfillJob.controller?.abort(); } catch { /* ignore */ }

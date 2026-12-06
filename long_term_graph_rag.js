@@ -18,9 +18,11 @@ const ENGLISH_STOPWORDS = new Set([
 ]);
 
 const GROUP_TERMS = new Set(['众人', '大家', '全员', '所有人', '在场所有人', '*', 'all']);
+const OPENING_MEMORY_LABEL = '世界书开局设定，仅说明当时；当前状态须有后续证据';
 
 const EDGE_PRIORITY = {
     ACTOR: 5,
+    WORLD_BOOK: 4,
     WITNESS: 4,
     INFERRED: 3,
     HEARSAY: 2,
@@ -326,14 +328,14 @@ export function formatChronologicalLabel(fact, edge, currentStoryTime = '', curr
         ? fact.messageId
         : (Number.isInteger(edge?.learnedAtMsg) ? edge.learnedAtMsg : null);
     const learnedAt = Number.isInteger(edge?.learnedAtMsg) ? edge.learnedAtMsg : null;
-    const floorLabel = msgId !== null ? `第${msgId}楼` : '';
+    const floorLabel = msgId === -1 ? '开局设定' : msgId !== null ? `第${msgId}楼` : '';
     const rawTs = typeof fact?.timestamp === 'string' ? fact.timestamp.trim() : '';
     const rel = currentStoryTime
         ? formatRelativeTimeOffset(rawTs, currentStoryTime, { factFloor: msgId, currentFloor })
         : '';
 
     if (learnedAt !== null && msgId !== null && learnedAt > msgId) {
-        const delayedLabel = `第${msgId}楼事件·第${learnedAt}楼获知`;
+        const delayedLabel = `${floorLabel}${msgId === -1 ? '' : '事件'}·第${learnedAt}楼获知`;
         if (rawTs && rawTs !== floorLabel && rawTs !== `第${learnedAt}楼获知`) {
             return rel ? `${delayedLabel}（${rel}，${rawTs}）` : `${delayedLabel} (${rawTs})`;
         }
@@ -356,7 +358,8 @@ export class LongTermEpistemicGraph {
 
     constructor(embeddingService) {
         this.embedder = embeddingService;
-        this.npcs = new Map();             // npcId -> { id, name, aliases, abilities? }
+        this.npcs = new Map();             // npcId -> { id, name, aliases, abilities?, archived? }
+        this.archivedNpcs = new Set();     // 当前聊天已归档的稳定 npcId，仅软标记，不删除历史与知识边
         this.entities = new Map();         // entityName -> Set<factId>
         this.events = new Map();           // eventId -> { id, messageId, timestamp, location, participants, summary, floorStamp, userMsgPresent, backfill? }
         this.facts = new Map();            // factId -> { id, shortId, eventId, messageId, timestamp, content, anchor, entities[], keywords[], supersededBy, supersedesFactId, isSecret, subtle, inferenceTarget, requiresAbilities, embedding, embeddingSpace }
@@ -387,6 +390,11 @@ export class LongTermEpistemicGraph {
             if (npc.id.toLowerCase() === lower || npc.name?.toLowerCase() === lower ||
                 (Array.isArray(npc.aliases) && npc.aliases.some(a => typeof a === 'string' && a.trim().toLowerCase() === lower))) {
                 return npc.id;
+            }
+        }
+        for (const archivedId of this.archivedNpcs) {
+            if (typeof archivedId === 'string' && archivedId.toLowerCase() === lower) {
+                return archivedId;
             }
         }
         return trimmed;
@@ -443,6 +451,43 @@ export class LongTermEpistemicGraph {
 
     ensureNpc(npcId, name = npcId, aliases = []) {
         return this.registerNpc(npcId, name, aliases);
+    }
+
+    /**
+     * 按聊天软归档角色：只写入稳定 npcId，不删除任何事件、事实或知识边，
+     * 因而共同历史与其他角色的授权保持原样。
+     */
+    archiveNpc(npcId) {
+        const resolved = this.resolveNpcId(npcId);
+        if (typeof resolved !== 'string' || !resolved.trim()) return null;
+        this.archivedNpcs.add(resolved);
+        const npc = this.npcs.get(resolved);
+        if (npc) npc.archived = true;
+        return resolved;
+    }
+
+    /**
+     * 恢复角色：沿用归档时保存的同一稳定 npcId，不生成新 id，也不重建知识边。
+     */
+    restoreNpc(npcId) {
+        const resolved = this.resolveNpcId(npcId);
+        if (typeof resolved !== 'string' || !resolved.trim()) return null;
+        if (!this.archivedNpcs.has(resolved)) return null;
+        this.archivedNpcs.delete(resolved);
+        const npc = this.npcs.get(resolved);
+        if (npc) delete npc.archived;
+        return resolved;
+    }
+
+    isNpcArchived(npcId) {
+        if (typeof npcId !== 'string' || !npcId.trim()) return false;
+        const resolved = this.resolveNpcId(npcId);
+        if (typeof resolved === 'string' && this.archivedNpcs.has(resolved)) return true;
+        const lower = npcId.trim().toLowerCase();
+        for (const archivedId of this.archivedNpcs) {
+            if (typeof archivedId === 'string' && archivedId.toLowerCase() === lower) return true;
+        }
+        return false;
     }
 
     setAbilities(npcId, values) {
@@ -620,6 +665,7 @@ export class LongTermEpistemicGraph {
         if (!this.timeAnchor) return null;
         const timedItems = [];
         for (const ev of this.events.values()) {
+            if (ev.worldbookSeed) continue;
             const label = normalizeStoryTime(ev.timestamp);
             if (label) {
                 timedItems.push({
@@ -630,6 +676,7 @@ export class LongTermEpistemicGraph {
             }
         }
         for (const fact of this.facts.values()) {
+            if (this.events.get(fact.eventId)?.worldbookSeed) continue;
             const label = normalizeStoryTime(fact.timestamp);
             if (label) {
                 timedItems.push({
@@ -693,6 +740,7 @@ export class LongTermEpistemicGraph {
         learnedAtMsg ??= fact?.messageId;
 
         if (!fact || !resolvedNpc || !Number.isFinite(learnedAtMsg) || fact.messageId > learnedAtMsg) return false;
+        if (this.archivedNpcs.has(resolvedNpc)) return false;
         this.ensureNpc(resolvedNpc);
 
         const required = fact.requiresAbilities || [];
@@ -704,7 +752,9 @@ export class LongTermEpistemicGraph {
             ? basisFactIds.map(id => this.resolveFactRef(id)?.id ?? id)
             : [];
 
-        if (sourceType === 'ACTOR') {
+        if (sourceType === 'WORLD_BOOK') {
+            if (learnedAtMsg !== -1 || !ev?.worldbookSeed?.knowers?.includes(resolvedNpc)) return false;
+        } else if (sourceType === 'ACTOR') {
             if (!isBackfill) {
                 if (!ev?.participants?.includes(resolvedNpc) || learnedAtMsg !== fact.messageId) return false;
             }
@@ -734,7 +784,7 @@ export class LongTermEpistemicGraph {
                         let hasOriginalHolder = false;
                         for (const edges of this.knowledgeEdges.values()) {
                             const e = edges.get(resolvedFactId);
-                            if (e && ['ACTOR', 'WITNESS', 'INFERRED'].includes(e.sourceType)) {
+                            if (e && ['ACTOR', 'WITNESS', 'WORLD_BOOK', 'INFERRED'].includes(e.sourceType)) {
                                 hasOriginalHolder = true;
                                 break;
                             }
@@ -819,6 +869,8 @@ export class LongTermEpistemicGraph {
         const to = this.resolveNpcId(toNpcId);
         const fact = this.resolveFactRef(factId);
         const resolvedFactId = fact?.id ?? factId;
+
+        if (this.archivedNpcs.has(to)) return false;
 
         const senderEdges = this.knowledgeEdges.get(from);
         if (!senderEdges || !senderEdges.has(resolvedFactId)) {
@@ -915,6 +967,9 @@ export class LongTermEpistemicGraph {
     async retrieveContextForNpc({ npcId, queryText = '', currentMsgId, topK = 8 }) {
         const resolvedNpc = this.resolveNpcId(npcId);
         if (!resolvedNpc) {
+            return { activeFacts: [], historicalFacts: [] };
+        }
+        if (this.archivedNpcs.has(resolvedNpc)) {
             return { activeFacts: [], historicalFacts: [] };
         }
         const npcEdges = this.knowledgeEdges.get(resolvedNpc);
@@ -1681,6 +1736,7 @@ export class LongTermEpistemicGraph {
      */
     buildEpistemicPrompt({ npcId, activeFacts = [], historicalFacts = [], maxPromptChars = 3200 }) {
         const resolvedNpc = this.resolveNpcId(npcId);
+        if (this.archivedNpcs.has(resolvedNpc)) return '';
         const npcEdges = this.knowledgeEdges.get(resolvedNpc);
         const enrichForSort = (item) => {
             const fact = this.facts.get(item.factId);
@@ -1701,6 +1757,7 @@ export class LongTermEpistemicGraph {
         const sortedHist = historicalFacts.map(enrichForSort).sort(compareFactsChronologically);
 
         const formatSource = (f) => {
+            if (f.sourceType === 'WORLD_BOOK') return OPENING_MEMORY_LABEL;
             if (f.sourceType === 'ACTOR') return '亲身经历';
             if (f.sourceType === 'WITNESS') return '亲眼目击';
             if (f.sourceType === 'INFERRED') return '据本人线索推测，尚待证实';
@@ -1779,7 +1836,7 @@ export class LongTermEpistemicGraph {
 
     async buildSceneEpistemicPrompt(sceneNpcs = [], currentMsgId, queryText = '', options = {}) {
         const { topK = 8, maxPromptChars = 3600 } = options;
-        const npcs = [...new Set(sceneNpcs.map(n => this.resolveNpcId(n)).filter(Boolean))];
+        const npcs = [...new Set(sceneNpcs.map(n => this.resolveNpcId(n)).filter(n => n && !this.archivedNpcs.has(n)))];
         if (!npcs.length) return '';
 
         const factHolders = new Map(); // factId -> { holders: Set<npc>, items: Map<npc, item> }
@@ -1829,7 +1886,8 @@ export class LongTermEpistemicGraph {
         const sharedLines = sharedEntries.map(({ factId, holders, sample, fact, edge }) => {
             const shortId = sample.shortId || fact?.shortId || factId;
             const timeLabel = formatChronologicalLabel(fact, edge, currentStoryTime, currentFloor);
-            return escapeXmlCloseTags(`- [${timeLabel} | ${[...holders].join('、')} 共知 | id=${shortId}] ${sample.effectiveText}`);
+            const source = sample.sourceType === 'WORLD_BOOK' ? ' | ' + OPENING_MEMORY_LABEL : '';
+            return escapeXmlCloseTags(`- [${timeLabel}${source} | ${[...holders].join('、')} 共知 | id=${shortId}] ${sample.effectiveText}`);
         });
 
         const privateByNpc = new Map();
@@ -1838,7 +1896,8 @@ export class LongTermEpistemicGraph {
             privateByNpc.set(onlyNpc, entries.map(({ factId, item, fact, edge }) => {
                 const shortId = item.shortId || fact?.shortId || factId;
                 const timeLabel = formatChronologicalLabel(fact, edge, currentStoryTime, currentFloor);
-                return escapeXmlCloseTags(`- [${timeLabel} | id=${shortId}] ${item.effectiveText}`);
+                const source = item.sourceType === 'WORLD_BOOK' ? ' | ' + OPENING_MEMORY_LABEL : '';
+                return escapeXmlCloseTags(`- [${timeLabel}${source} | id=${shortId}] ${item.effectiveText}`);
             }));
         }
 
@@ -1950,6 +2009,7 @@ export class LongTermEpistemicGraph {
         return {
             factSeq: this.factSeq,
             npcs: Array.from(this.npcs.entries()),
+            archivedNpcs: Array.from(this.archivedNpcs),
             entities: Array.from(this.entities.entries()).map(([k, set]) => [k, Array.from(set)]),
             events: Array.from(this.events.entries()),
             facts: Array.from(this.facts.entries()).map(([k, v]) => [k, serializeFact(v)]),
@@ -1983,6 +2043,18 @@ export class LongTermEpistemicGraph {
     deserialize(data) {
         if (!data) return;
         this.npcs = new Map(data.npcs || []);
+        this.archivedNpcs = new Set();
+        for (const rawId of Array.isArray(data.archivedNpcs) ? data.archivedNpcs : []) {
+            const resolved = this.resolveNpcId(rawId);
+            if (typeof resolved === 'string' && resolved.trim()) this.archivedNpcs.add(resolved);
+        }
+        for (const [npcId, npc] of this.npcs) {
+            if (npc?.archived) this.archivedNpcs.add(npcId);
+        }
+        for (const npcId of this.archivedNpcs) {
+            const npc = this.npcs.get(npcId);
+            if (npc) npc.archived = true;
+        }
         this.entities = new Map((data.entities || []).map(([k, arr]) => [k, new Set(arr)]));
         this.events = new Map(data.events || []);
         let maxSeq = Number.isFinite(data.factSeq) ? data.factSeq : 0;

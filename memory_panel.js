@@ -11,6 +11,7 @@ let apiDirty = { summary: false, vector: false };
 let pendingMetaSave = null;
 let activeTab = 'memories';
 let selectedNpcId = '';
+let seedPreview = null;
 let memorySearchQuery = '';
 let memoryFilter = 'all';
 let clearConfirmArmed = false;
@@ -29,6 +30,7 @@ function parseTagList(raw) {
 }
 
 function sourceTypeLabel(sourceType, sourceNpc) {
+    if (sourceType === 'WORLD_BOOK') return '世界书开局设定';
     if (sourceType === 'ACTOR') return '亲身经历';
     if (sourceType === 'WITNESS') return '亲眼目击';
     if (sourceType === 'INFERRED') return '线索推测';
@@ -200,6 +202,12 @@ function legacyVectorBarHtml(inspector = {}) {
 
 function memoriesTabHtml() {
     return `<section class="egm-tabpanel" data-tabpanel="memories" role="tabpanel">
+      <details class="egm-card">
+        <summary>当前聊天的角色管理</summary>
+        <label>新角色姓名<input class="text_pole" data-wb="newNpcName" type="text"></label>
+        <button class="menu_button" type="button" data-action="createNpc">创建角色</button>
+        <div data-wb="archivedNpcList"></div>
+      </details>
       <div class="egm-empty-hero" data-wb="emptyState" hidden>
         <div class="egm-empty-icon" aria-hidden="true">✦</div>
         <p class="egm-empty-title">当前聊天还没有角色记忆</p>
@@ -222,6 +230,11 @@ function memoriesTabHtml() {
           <button class="menu_button egm-btn-sm egm-meta-save" type="button" data-action="saveNpcMeta" title="保存角色信息">保存</button>
         </div>
 
+        <button class="menu_button" type="button" data-action="archiveNpc">移入背景角色</button>
+        <details class="egm-card"><summary>从角色卡世界书初始化</summary>
+          <button class="menu_button" data-action="loadCharacterSeed" type="button">读取绑定的世界书</button>
+          <div data-wb="seedEditor" aria-live="polite"></div>
+        </details>
         <div class="egm-filter-bar">
           <input class="text_pole egm-search-input" type="search" data-wb="search" value="${escapeHtml(memorySearchQuery)}" placeholder="搜索当前角色记忆关键词…">
           <div class="egm-filter-pills" role="group" aria-label="筛选记忆类型">
@@ -557,6 +570,18 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
 
     const inspector = state.inspector || {};
     const npcs = Array.isArray(inspector.npcs) ? inspector.npcs : [];
+    const archiveList = panel.querySelector('[data-wb="archivedNpcList"]');
+    if (archiveList) {
+        const archived = inspector.archivedNpcs || [];
+        archiveList.innerHTML = archived.length ? '<p>背景角色（保留已有记忆）</p>' + archived.map(n =>
+            `<button class="menu_button" type="button" data-action="restoreNpc" data-npc-id="${escapeHtml(n.id)}">恢复 ${escapeHtml(n.name || n.id)}</button>`
+        ).join(' ') : '';
+    }
+    if (seedPreview && (seedPreview.chatId !== inspector.chatId || seedPreview.npcId !== selectedNpcId || !npcs.some(n => n.id === selectedNpcId))) {
+        seedPreview = null;
+        const editor = panel.querySelector('[data-wb="seedEditor"]');
+        if (editor) editor.textContent = '';
+    }
     const totalFacts = Number(inspector.factCount ?? state.factCount) || 0;
 
     if (totalFacts === 0 && !npcs.length) {
@@ -683,7 +708,7 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
             ${isDistorted ? `<div class="egm-rumor-box"><span class="egm-badge egm-badge-distorted">失真传闻</span> 该角色记住的是局部或失真版本</div>` : ''}
             ${conflict ? `<div class="egm-rumor-box egm-conflict-rumor"><span class="egm-badge egm-badge-conflict">冲突传言存疑</span> 来自 ${escapeHtml(conflict.sourceNpc || '他人')}：${escapeHtml(conflict.distortedContent || '')}</div>` : ''}
             <div class="egm-memory-meta">
-              <span>第 ${floorNum} 楼${item.storyTime ? ` · ${escapeHtml(item.storyTime)}` : ''} · ${escapeHtml(srcLabel)} · ${escapeHtml(shortId)}</span>
+              <span>${floorNum === -1 ? '开局设定' : `第 ${floorNum} 楼`}${item.storyTime ? ` · ${escapeHtml(item.storyTime)}` : ''} · ${escapeHtml(srcLabel)} · ${escapeHtml(shortId)}</span>
               ${item.isSecret ? '<span class="egm-badge egm-badge-secret" title="秘密事实">🔒 秘密</span>' : ''}
             </div>
           </div>
@@ -857,6 +882,32 @@ async function saveApisFromPanel(noticeText = '✓ 接口设置已保存', onlyK
     setNotice(noticeText, 'ok');
 }
 
+function renderSeedEditor(panel, preview, npcs) {
+    const editor = panel.querySelector('[data-wb="seedEditor"]');
+    if (!preview.entries.length) {
+        editor.textContent = '当前角色卡没有可读取的绑定世界书条目';
+        return;
+    }
+    editor.innerHTML = `<label>来源条目<select class="text_pole" data-wb="seedEntry">${preview.entries.map((e, i) =>
+        `<option value="${i}">${escapeHtml(e.book)} · ${escapeHtml(e.title)}</option>`).join('')}</select></label>
+        <details open><summary>条目原文</summary><pre data-wb="seedSource"></pre></details>
+        <label>原文摘录<textarea class="text_pole" data-wb="seedExcerpt" placeholder="从原文摘录一条已成立的设定"></textarea></label>
+        <label>剧情时间<input class="text_pole" data-wb="seedTime" placeholder="例如 第1天·清晨"></label>
+        <fieldset><legend>开局知情人（留空仅作作者设定）</legend>${npcs.map(n =>
+          `<label><input type="checkbox" data-wb="seedKnower" value="${escapeHtml(n.id)}">${escapeHtml(n.name || n.id)}</label>`).join(' ')}</fieldset>
+        <label><input type="checkbox" data-wb="seedConfirmed">确认摘录是开局已成立的事实；条件、计划和未来事件应留在世界书中</label>
+        <button class="menu_button" type="button" data-action="importCharacterSeed">确认导入当前聊天</button>`;
+    const source = editor.querySelector('[data-wb="seedEntry"]');
+    const refresh = () => {
+        editor.querySelector('[data-wb="seedSource"]').textContent = preview.entries[Number(source.value)].content;
+        editor.querySelector('[data-wb="seedExcerpt"]').value = '';
+        editor.querySelector('[data-wb="seedConfirmed"]').checked = false;
+        editor.querySelectorAll('[data-wb="seedKnower"]').forEach(box => { box.checked = false; });
+    };
+    source.addEventListener('change', refresh);
+    refresh();
+}
+
 async function handleClick(event) {
     const tabBtn = event.target.closest('[role="tab"]');
     if (tabBtn) {
@@ -873,6 +924,49 @@ async function handleClick(event) {
     try {
         if (action === 'gotoBackfill') {
             switchTab('backfill');
+            return;
+        }
+        if (['createNpc', 'archiveNpc', 'restoreNpc', 'loadCharacterSeed', 'importCharacterSeed'].includes(action)) {
+            const panel = root();
+            const state = actions.getState();
+            const chatId = state.inspector?.chatId;
+            if (!state.hasChat || !chatId) throw Error('请先打开聊天');
+            const field = key => panel.querySelector('[data-wb="' + key + '"]');
+            const npcId = selectedNpcId;
+            const stillHere = () => root() === panel && actions.getState().inspector?.chatId === chatId;
+            button.disabled = true;
+            try {
+                if (action === 'createNpc') {
+                    const result = await actions.createNpc({ name: field('newNpcName').value.trim() });
+                    if (stillHere()) { selectedNpcId = result.npcId; field('newNpcName').value = ''; }
+                } else if (action === 'archiveNpc') {
+                    if (npcId) await actions.archiveNpc(npcId);
+                } else if (action === 'restoreNpc') {
+                    const result = await actions.restoreNpc(button.dataset.npcId);
+                    if (stillHere()) selectedNpcId = result.npcId;
+                } else if (action === 'loadCharacterSeed') {
+                    seedPreview = null;
+                    field('seedEditor').textContent = '';
+                    const result = await actions.previewCharacterSeed(npcId);
+                    if (!stillHere() || npcId !== selectedNpcId) return;
+                    seedPreview = { ...result, npcId };
+                    renderSeedEditor(panel, seedPreview, state.inspector.npcs);
+                } else {
+                    if (!seedPreview || seedPreview.chatId !== chatId || seedPreview.npcId !== npcId) throw Error('请先重新读取世界书');
+                    if (!field('seedConfirmed').checked) throw Error('请先确认摘录是开局已成立的事实');
+                    const result = await actions.importCharacterSeed({
+                        token: seedPreview.token, index: Number(field('seedEntry').value),
+                        excerpt: field('seedExcerpt').value.trim(), storyTime: field('seedTime').value.trim(),
+                        knowers: [...panel.querySelectorAll('[data-wb="seedKnower"]:checked')].map(box => box.value), kind: 'fact'
+                    });
+                    if (stillHere()) setNotice(result.imported ? '已导入开局设定' : '这条设定已导入', 'ok');
+                }
+                if (stillHere()) renderWorkbench(actions.getState());
+            } catch (error) {
+                if (stillHere()) throw error;
+            } finally {
+                if (button.isConnected) button.disabled = false;
+            }
             return;
         }
         if (action === 'selectNpc') {
