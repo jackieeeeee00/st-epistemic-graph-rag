@@ -115,6 +115,8 @@ assert.equal(summary, '1 楼未命中正文包含规则、1 楼排除后为空',
         worldInfo = '',
         worldBookData = null,
         handler = null,
+        setupGraph = null,
+        expectedError = null,
     }) {
         const calls = [];
         const progressLog = [];
@@ -212,7 +214,9 @@ assert.equal(summary, '1 楼未命中正文包含规则、1 楼排除后为空',
         vm.createContext(sandbox);
         vm.runInContext(vmSource, sandbox);
         await readyPromise;
-        await sandbox.startBackfill(mode);
+        setupGraph?.(graphInstance);
+        if (expectedError) await assert.rejects(sandbox.startBackfill(mode), expectedError);
+        else await sandbox.startBackfill(mode);
         const panelState = panelStateGetter ? panelStateGetter() : null;
         return { calls, lastProgressDom, progressLog, panelProgress: panelState?.progress || '', graphInstance };
     }
@@ -249,14 +253,14 @@ assert.equal(summary, '1 楼未命中正文包含规则、1 楼排除后为空',
     assert.match(empty20Filtered.panelProgress, /4 楼未命中正文包含规则/, 'filtered 0-candidate progress includes skip diagnostics');
     assert.doesNotMatch(empty20Filtered.panelProgress, /没有绑定.*世界书|无世界书|所有楼层都在最近/, 'must not falsely claim no worldbook or all floors are recent');
 
-    // 3c. Normal path: 20 floors > recentWindowSize(16) -> 4 outside-window candidates extracted normally
-    const chat20Normal = Array.from({ length: 20 }, (_, i) => ({
+    // First backfill can batch four short old floors, followed by regular two-floor batches.
+    const chat22 = Array.from({ length: 22 }, (_, i) => ({
         is_user: i % 2 === 1,
         name: i % 2 === 1 ? '访客' : '林岚',
         mes: `第${i}楼：林岚检查了编号K${i}的钥匙。`,
     }));
-    const normal20 = await runSmartBackfill({
-        chat: chat20Normal,
+    const firstBackfill = await runSmartBackfill({
+        chat: chat22,
         recentWindowSize: 16,
         handler: async (opts) => {
             const matches = [...opts.prompt.matchAll(/SOURCE (\d+)\n([\s\S]*?)(?=\n\nSOURCE \d+\n|$)/g)];
@@ -276,9 +280,47 @@ assert.equal(summary, '1 楼未命中正文包含规则、1 楼排除后为空',
             });
         },
     });
-    assert.equal(normal20.calls.length, 2, 'normal 20-floor path processes 4 outside-window sources in 2 batches');
-    assert.equal(normal20.graphInstance.facts.size, 4, 'normal path saves 4 facts');
-    assert.equal(normal20.panelProgress, '回填完成；处理 4 个来源', 'normal path keeps completion progress');
+    assert.deepEqual(firstBackfill.calls.map(call => [...call.prompt.matchAll(/^SOURCE \d+$/gm)].length), [4, 2]);
+    assert.equal(firstBackfill.graphInstance.facts.size, 6);
+    assert.equal(firstBackfill.panelProgress, '回填完成；处理 6 个来源');
+
+    for (const worldInfo of ['', 'Original', 'Other']) {
+        const oldId = 'eg-backfill:["book","Original","old",0]:0';
+        const result = await runSmartBackfill({
+            chat: chat22, worldInfo, worldBookData: { entries: {} }, expectedError: /原总结世界书/,
+            setupGraph(graph) {
+                graph.events.set(oldId, { id: oldId, backfill: { book: 'Original', refs: [[0, 'stamp']] } });
+                graph.facts.set('remembered', { id: 'remembered', eventId: oldId });
+            },
+        });
+        assert.equal(result.calls.length, 0);
+        assert.match(result.panelProgress, /原总结世界书/);
+        assert.ok(result.graphInstance.facts.has('remembered'));
+        assert.ok(result.graphInstance.events.has(oldId));
+    }
+
+    const bookChat = [{ is_system: true, name: '甲', mes: '钥匙收在书房。',
+        extra: { ta_big_summary_v1: { batch: 'kept', floor: 0 } } }];
+    const refs = [[0, backfill.floorStamp(bookChat[0])]];
+    const worldBookData = { entries: { 0: { content: '书房有钥匙。',
+        extra: { ta_big_summary_v1: { batch: 'kept', index: 0, source: refs } } } } };
+    const [currentSource] = backfill.planSources({ chat: bookChat, chatId: 'chat', chatMetadata: { world_info: 'Original' } },
+        'Original', worldBookData, true);
+    const saveCurrent = graph => graph.events.set(currentSource.key, {
+        id: currentSource.key, backfill: { book: 'Original', refs, stamp: currentSource.stamp },
+    });
+    const current = await runSmartBackfill({ chat: bookChat, mode: 'book', worldInfo: 'Original', worldBookData, setupGraph: saveCurrent });
+    assert.equal(current.calls.length, 0);
+    assert.match(current.panelProgress, /回填完成/);
+    const partial = await runSmartBackfill({
+        chat: bookChat, mode: 'book', worldInfo: 'Original', worldBookData, expectedError: /原总结世界书/,
+        setupGraph(graph) {
+            saveCurrent(graph);
+            graph.events.set('missing', { id: 'missing', backfill: { book: 'Original', refs: [[4, 'missing']] } });
+        },
+    });
+    assert.equal(partial.calls.length, 0);
+    assert.ok(partial.graphInstance.events.has('missing'));
 
     // 3d. Book-only mode with 0 candidates keeps existing guidance
     const bookEmpty = await runSmartBackfill({ chat: chat10, mode: 'book' });

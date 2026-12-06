@@ -704,7 +704,7 @@ async function startBackfill(mode = 'gap') {
         if (!active() || summaryBook(live) !== bookName) throw Error('聊天或总结书已切换');
         const book = bookName ? await live.loadWorldInfo(bookName) : null;
         if (job.stop) throw abortErr();
-        if (bookName && !book) throw Error('无法读取当前聊天的总结书');
+        if (bookName && !book) throw Error('无法读取当前聊天的总结书，请导入并绑定原总结世界书后重试');
         if (!active() || summaryBook(getContext()) !== bookName) throw Error('聊天或总结书已切换');
         const s = getSettings();
         const tailReserve = onlyBook ? 0 : (s.recentWindowSize !== undefined ? Number(s.recentWindowSize) : 16);
@@ -712,10 +712,26 @@ async function startBackfill(mode = 'gap') {
         const storyFilter = currentStoryFilter(s);
         const diagnostics = {};
         const planned = planSources(getContext(), bookName, book, onlyBook, { tailReserve, storyFilter, diagnostics });
+        const savedBookEvents = [...graph.events.values()].filter(event => event.backfill?.book);
+        if (savedBookEvents.length) {
+            const bookSources = planned.filter(source => source.book);
+            const keys = new Set(bookSources.map(source => source.key));
+            const covered = new Set(bookSources.flatMap(source => source.refs.map(([floor]) => floor)));
+            for (const event of savedBookEvents) {
+                const { book: originalBook, refs } = event.backfill;
+                // A stage summary may replace several old source keys while covering the same floors.
+                if (keys.has(event.id) || (originalBook === bookName && refs?.length &&
+                    refs.every(([floor]) => covered.has(floor)))) continue;
+                const bookLabel = typeof originalBook === 'string' ? '《' + originalBook + '》' : '';
+                throw Error('无法核对已有总结记忆的来源，已保留旧记忆。请导入并绑定原总结世界书' + bookLabel + '，确认总结条目与楼层仍匹配后重试');
+            }
+        }
         lastBackfillDiagnostics = diagnostics;
         return planned;
     }
     let completed = 0;
+    let firstGapBatch = !onlyBook && !graph.coveredFloors.size &&
+        ![...graph.events.values()].some(event => event.backfill);
     let lastHeadKey = '';
     let stagnantHeadCount = 0;
     const skippedKeys = new Set();
@@ -768,7 +784,9 @@ async function startBackfill(mode = 'gap') {
         while (active()) {
             const sources = await readSources();
             const eligibleSources = skippedKeys.size ? sources.filter(s => !skippedKeys.has(s.key)) : sources;
-            const batch = nextBatch(eligibleSources, graph, 2, 3600);
+            let batch = nextBatch(eligibleSources, graph, firstGapBatch ? 4 : 2, 3600);
+            if (firstGapBatch && batch.some(source => source.book)) batch = batch.slice(0, 2);
+            firstGapBatch = false;
             const keys = new Set(sources.map(s => s.key));
             const obsolete = [...graph.events.values()].filter(e => e.backfill && !keys.has(e.id) && (!onlyBook || e.backfill.book)).map(e => e.id);
             if (!batch.length && !obsolete.length) {
