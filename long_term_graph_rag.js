@@ -1839,14 +1839,33 @@ export class LongTermEpistemicGraph {
         const npcs = [...new Set(sceneNpcs.map(n => this.resolveNpcId(n)).filter(n => n && !this.archivedNpcs.has(n)))];
         if (!npcs.length) return '';
 
-        const factHolders = new Map(); // factId -> { holders: Set<npc>, items: Map<npc, item> }
+        const factHolders = new Map(); // groupKey -> { factId, holders: Set<npc>, items: Map<npc, item> }
         for (const npc of npcs) {
             const res = await this.retrieveContextForNpc({ npcId: npc, queryText, currentMsgId, topK });
+            const npcEdges = this.knowledgeEdges.get(npc);
             for (const item of res.activeFacts) {
-                if (!factHolders.has(item.factId)) {
-                    factHolders.set(item.factId, { holders: new Set(), items: new Map() });
+                const fact = this.facts.get(item.factId);
+                const edge = npcEdges?.get(item.factId);
+                const normalizedText = typeof item.effectiveText === 'string' ? item.effectiveText.trim() : '';
+                const canonicalText = typeof fact?.content === 'string' ? fact.content.trim() : '';
+                const isDistorted = Boolean(
+                    edge?.distortedContent &&
+                    typeof edge.distortedContent === 'string' &&
+                    edge.distortedContent.trim() !== canonicalText
+                );
+                const isPrivateOnly = (
+                    item.sourceType === 'RUMOR_FALSE' ||
+                    item.sourceType === 'INFERRED' ||
+                    isDistorted ||
+                    Boolean(item.conflictRumor)
+                );
+                const groupKey = isPrivateOnly
+                    ? `private::${npc}::${item.factId}`
+                    : `shared::${item.factId}::${normalizedText}`;
+                if (!factHolders.has(groupKey)) {
+                    factHolders.set(groupKey, { factId: item.factId, holders: new Set(), items: new Map() });
                 }
-                const entry = factHolders.get(item.factId);
+                const entry = factHolders.get(groupKey);
                 entry.holders.add(npc);
                 entry.items.set(npc, item);
             }
@@ -1854,13 +1873,14 @@ export class LongTermEpistemicGraph {
 
         const sharedEntries = [];
         const privateEntriesByNpc = new Map();
-        for (const [factId, { holders, items }] of factHolders) {
+        for (const [, { factId, holders, items }] of factHolders) {
             const fact = this.facts.get(factId);
             if (holders.size >= 2) {
                 const sample = items.values().next().value;
                 sharedEntries.push({
                     factId,
                     holders,
+                    items,
                     sample,
                     fact: fact || { id: factId, messageId: sample.messageId, orderIndex: sample.orderIndex ?? 0, timestamp: sample.timestamp },
                     edge: null
@@ -1882,11 +1902,24 @@ export class LongTermEpistemicGraph {
         const currentStoryTime = this.timeAnchor?.currentLabel || this.timeAnchor?.baseLabel || '';
         const currentFloor = Number.isInteger(this.timeAnchor?.currentFloor) ? this.timeAnchor.currentFloor : null;
 
+        const formatScenePrivateSource = (item) => {
+            if (item.sourceType === 'WORLD_BOOK') return ' | ' + OPENING_MEMORY_LABEL;
+            if (item.sourceType === 'INFERRED') return ' | 据本人线索推测，尚待证实';
+            if (item.sourceType === 'RUMOR_FALSE') return ` | 轻信传言(来自${item.sourceNpc || '他人'})`;
+            if (item.sourceType === 'HEARSAY') return ` | 听【${item.sourceNpc || '他人'}】转述(可信度${Math.round((item.confidence ?? 0.8) * 100)}%)`;
+            return '';
+        };
+
         sharedEntries.sort(compareFactsChronologically);
-        const sharedLines = sharedEntries.map(({ factId, holders, sample, fact, edge }) => {
+        const sharedLines = sharedEntries.map(({ factId, holders, items, sample, fact, edge }) => {
             const shortId = sample.shortId || fact?.shortId || factId;
             const timeLabel = formatChronologicalLabel(fact, edge, currentStoryTime, currentFloor);
-            const source = sample.sourceType === 'WORLD_BOOK' ? ' | ' + OPENING_MEMORY_LABEL : '';
+            const itemList = [...items.values()];
+            const hasWorldBook = itemList.some(it => it.sourceType === 'WORLD_BOOK');
+            const allHearsay = itemList.length > 0 && itemList.every(it => it.sourceType === 'HEARSAY');
+            const source = hasWorldBook
+                ? ' | ' + OPENING_MEMORY_LABEL
+                : (allHearsay ? ' | 听闻转述' : '');
             return escapeXmlCloseTags(`- [${timeLabel}${source} | ${[...holders].join('、')} 共知 | id=${shortId}] ${sample.effectiveText}`);
         });
 
@@ -1896,8 +1929,11 @@ export class LongTermEpistemicGraph {
             privateByNpc.set(onlyNpc, entries.map(({ factId, item, fact, edge }) => {
                 const shortId = item.shortId || fact?.shortId || factId;
                 const timeLabel = formatChronologicalLabel(fact, edge, currentStoryTime, currentFloor);
-                const source = item.sourceType === 'WORLD_BOOK' ? ' | ' + OPENING_MEMORY_LABEL : '';
-                return escapeXmlCloseTags(`- [${timeLabel}${source} | id=${shortId}] ${item.effectiveText}`);
+                const source = formatScenePrivateSource(item);
+                const conflictNote = item.conflictRumor
+                    ? `（注：后续曾听闻来自 ${item.conflictRumor.sourceNpc || '他人'} 的冲突传言：“${item.conflictRumor.distortedContent}”，与本人亲历不符/真伪存疑）`
+                    : '';
+                return escapeXmlCloseTags(`- [${timeLabel}${source} | id=${shortId}] ${item.effectiveText}${conflictNote}`);
             }));
         }
 
