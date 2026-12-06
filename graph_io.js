@@ -76,6 +76,7 @@ export async function importGraphJson(text, targetGraph) {
                 id: ev.id || `evt_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
                 messageId: Number(ev.messageId ?? 0),
                 timestamp: ev.timestamp || '',
+                ...(ev.messageId === -1 && Array.isArray(ev.worldbookSeed?.knowers) && { worldbookSeed: ev.worldbookSeed }),
                 location: ev.location || '',
                 participants,
                 summary: ev.summary || '',
@@ -91,6 +92,11 @@ export async function importGraphJson(text, targetGraph) {
     }
 
     const refused = targetGraph.applyGrants(grantsToApply);
+    if (Array.isArray(payload.archivedNpcs)) {
+        for (const id of payload.archivedNpcs) {
+            if (typeof id === 'string' && targetGraph.npcs.has(id)) targetGraph.archiveNpc(id);
+        }
+    }
     for (const g of refused) warnings.push(`${g.npcId} → ${g.factId}：获知依据或能力条件不足，已跳过`);
 
     if (Array.isArray(payload.coveredFloors) && targetGraph.coveredFloors) {
@@ -120,6 +126,7 @@ export function exportGraphJson(targetGraph, { includeEmbeddings = false } = {})
 
     return JSON.stringify({
         factSeq: data.factSeq ?? 0,
+        ...(data.archivedNpcs?.length && { archivedNpcs: data.archivedNpcs }),
         npcs: data.npcs.map(([id, v]) => {
             const hasAbilities = Boolean(v?.abilities?.length);
             const hasAliases = Boolean(v?.aliases?.length);
@@ -134,6 +141,7 @@ export function exportGraphJson(targetGraph, { includeEmbeddings = false } = {})
             id: ev.id,
             messageId: ev.messageId,
             timestamp: ev.timestamp,
+            ...(ev.worldbookSeed && { worldbookSeed: ev.worldbookSeed }),
             location: ev.location,
             participants: ev.participants,
             summary: ev.summary,

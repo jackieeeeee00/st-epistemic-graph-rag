@@ -65,4 +65,11 @@ assert.deepEqual(loaded.events.get(first.eventId).worldbookSeed, {
 });
 assert.equal((await importWorldbookSeed(loaded, preview)).imported, false);
 assert.ok(loaded.knowledgeEdges.get('医生').has(first.factId));
+loaded.archiveNpc('医生');
+const copy = new LongTermEpistemicGraph();
+await importGraphJson(exportGraphJson(loaded), copy);
+assert.ok(copy.isNpcArchived('医生'));
+assert.ok(copy.knowledgeEdges.get('医生').has(first.factId));
+assert.deepEqual(copy.events.get(first.eventId).worldbookSeed, loaded.events.get(first.eventId).worldbookSeed);
 console.log('[PASS] 角色世界书绑定、逐条确认、开局时间、知情边界、旧档与持久化');
+import { exportGraphJson, importGraphJson } from '../graph_io.js';
