@@ -704,7 +704,7 @@ async function startBackfill(mode = 'gap') {
         if (!active() || summaryBook(live) !== bookName) throw Error('聊天或总结书已切换');
         const book = bookName ? await live.loadWorldInfo(bookName) : null;
         if (job.stop) throw abortErr();
-        if (bookName && !book) throw Error('无法读取当前聊天的总结书');
+        if (bookName && !book) throw Error('无法读取当前聊天的总结书，请导入并绑定原总结世界书后重试');
         if (!active() || summaryBook(getContext()) !== bookName) throw Error('聊天或总结书已切换');
         const s = getSettings();
         const tailReserve = onlyBook ? 0 : (s.recentWindowSize !== undefined ? Number(s.recentWindowSize) : 16);
@@ -712,13 +712,39 @@ async function startBackfill(mode = 'gap') {
         const storyFilter = currentStoryFilter(s);
         const diagnostics = {};
         const planned = planSources(getContext(), bookName, book, onlyBook, { tailReserve, storyFilter, diagnostics });
+        const savedBookEvents = [...graph.events.values()].filter(event => event.backfill?.book);
+        let regroup = false;
+        if (savedBookEvents.length) {
+            const bookSources = planned.filter(source => source.book);
+            const byKey = new Map(bookSources.map(source => [source.key, source]));
+            const covered = new Map(bookSources.flatMap(source => source.refs));
+            for (const event of savedBookEvents) {
+                const { book: originalBook, refs } = event.backfill;
+                const current = byKey.get(event.id);
+                if (current && originalBook === bookName && (refs?.length
+                    ? JSON.stringify(refs) === JSON.stringify(current.refs)
+                    : current.stamp === event.backfill.stamp)) continue;
+                if (originalBook === bookName && refs?.length &&
+                    refs.every(([floor, stamp]) => covered.has(floor) && covered.get(floor) === stamp)) {
+                    if (!current || JSON.stringify(refs) !== JSON.stringify(current.refs)) regroup = true;
+                    continue;
+                }
+                const bookLabel = typeof originalBook === 'string' ? '《' + originalBook + '》' : '';
+                throw Error('无法核对已有总结记忆的来源，已保留旧记忆。请导入并绑定原总结世界书' + bookLabel + '，确认总结条目与楼层仍匹配后重试');
+            }
+        }
         lastBackfillDiagnostics = diagnostics;
-        return planned;
+        return { sources: planned, regroup };
     }
     let completed = 0;
+    let firstGapBatch = !onlyBook && !graph.coveredFloors.size &&
+        ![...graph.events.values()].some(event => event.backfill);
     let lastHeadKey = '';
     let stagnantHeadCount = 0;
     const skippedKeys = new Set();
+    const replacementItems = new Map();
+    let replacementPlan;
+    const bookSignature = sources => JSON.stringify(sources.filter(s => s.book).map(s => [s.key, s.stamp]));
     let skippedRefusedCount = 0;
     const timeAnchor = graph.ensureBaselineTimeAnchor(getContext()?.chat || []);
     const decodeWithKnown = (rawOut, targetBatch) => {
@@ -766,12 +792,20 @@ async function startBackfill(mode = 'gap') {
     const isRecoverableDecodeError = err => ['MODEL_REFUSAL', 'INVALID_JSON', 'EMPTY_OUTPUT'].includes(err?.code);
     try {
         while (active()) {
-            const sources = await readSources();
-            const eligibleSources = skippedKeys.size ? sources.filter(s => !skippedKeys.has(s.key)) : sources;
-            const batch = nextBatch(eligibleSources, graph, 2, 3600);
+            const { sources, regroup } = await readSources();
+            if (regroup || replacementPlan !== undefined) {
+                const signature = bookSignature(sources);
+                if (replacementPlan !== undefined && (!regroup || replacementPlan !== signature)) throw Error('来源已变化，请重新回填');
+                replacementPlan = signature;
+            }
+            const eligibleSources = sources.filter(s => !skippedKeys.has(s.key) &&
+                (!regroup || (s.book && !replacementItems.has(s.key))));
+            let batch = nextBatch(eligibleSources, graph, firstGapBatch ? 4 : 2, 3600);
+            if (firstGapBatch && batch.some(source => source.book)) batch = batch.slice(0, 2);
+            firstGapBatch = false;
             const keys = new Set(sources.map(s => s.key));
             const obsolete = [...graph.events.values()].filter(e => e.backfill && !keys.has(e.id) && (!onlyBook || e.backfill.book)).map(e => e.id);
-            if (!batch.length && !obsolete.length) {
+            if (!batch.length && !obsolete.length && !replacementItems.size) {
                 if (!sources.length && completed === 0) {
                     if (onlyBook) {
                         setProgress(bookName ? '没有可核对来源的总结条目，可选择世界书优先补缺' : '当前聊天没有绑定大总结世界书，可选择世界书优先补缺');
@@ -829,7 +863,7 @@ async function startBackfill(mode = 'gap') {
                     }
                 }
                 if (lastErr) {
-                    if (lastErr?.code === 'MODEL_REFUSAL' && getSettings().skipRefusedSources === true) {
+                    if (!regroup && lastErr?.code === 'MODEL_REFUSAL' && getSettings().skipRefusedSources === true) {
                         for (const item of activeBatch) skippedKeys.add(item.key);
                         skippedRefusedCount += activeBatch.length;
                         setProgress(`已跳过 ${skippedRefusedCount} 条模型拒答来源，继续提取…`);
@@ -851,6 +885,13 @@ async function startBackfill(mode = 'gap') {
                     stagnantHeadCount = 0;
                 }
             }
+            // Reused keys can point to different floors. Commit the replacement book together.
+            if (regroup && batch.length) {
+                if (decoded.some(item => !item.facts.length)) throw Error('新总结条目未提取到可用记忆，已保留原总结记忆，请检查后重试');
+                for (const item of decoded) replacementItems.set(item.event.id, item);
+                continue;
+            }
+            if (regroup) decoded = [...replacementItems.values()];
             await enqueueGraphWrite(chatId, async () => {
                 if (!active()) return;
                 const staged = new LongTermEpistemicGraph(embedder);
@@ -871,7 +912,8 @@ async function startBackfill(mode = 'gap') {
                     await staged.ensureDistortedEmbeddings();
                 }
                 if (!active()) return;
-                const verified = await readSources();
+                const { sources: verified } = await readSources();
+                if (regroup && bookSignature(verified) !== replacementPlan) throw Error('来源已变化，请重新回填');
                 const stamps = new Map(verified.map(s => [s.key, s.stamp]));
                 if (decoded.some(item => stamps.get(item.event.id) !== item.event.backfill.stamp) || obsolete.some(id => stamps.has(id))) throw Error('来源已变化，请重新回填');
                 updateCoverage(staged, verified);
@@ -881,6 +923,8 @@ async function startBackfill(mode = 'gap') {
                 completed += decoded.length;
                 if (mounted) updateStatus();
             });
+            replacementItems.clear();
+            replacementPlan = undefined;
             await syncGhostHiddenFloors(getContext());
         }
         const finalSkipSummary = formatBackfillSkipSummary(lastBackfillDiagnostics);
