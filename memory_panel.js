@@ -12,6 +12,9 @@ let pendingMetaSave = null;
 let activeTab = 'memories';
 let selectedNpcId = '';
 let seedPreview = null;
+let mergeDraft = null;
+let mergePreview = null;
+let mergePreviewSeq = 0;
 let memorySearchQuery = '';
 let memoryFilter = 'all';
 let clearConfirmArmed = false;
@@ -230,7 +233,11 @@ function memoriesTabHtml() {
           <button class="menu_button egm-btn-sm egm-meta-save" type="button" data-action="saveNpcMeta" title="保存角色信息">保存</button>
         </div>
 
-        <button class="menu_button" type="button" data-action="archiveNpc">移入背景角色</button>
+        <div class="egm-npc-actions">
+          <button class="menu_button" type="button" data-action="archiveNpc">移入背景角色</button>
+          <button class="menu_button" type="button" data-action="openMergeNpc">合并到…</button>
+        </div>
+        <div class="egm-merge-box" data-wb="mergeBox" aria-live="polite" hidden></div>
         <details class="egm-card"><summary>从角色卡世界书初始化</summary>
           <button class="menu_button" data-action="loadCharacterSeed" type="button">读取绑定的世界书</button>
           <div data-wb="seedEditor" aria-live="polite"></div>
@@ -582,6 +589,21 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
         const editor = panel.querySelector('[data-wb="seedEditor"]');
         if (editor) editor.textContent = '';
     }
+    const mergeInvalid = Boolean(
+        (mergeDraft || mergePreview) && (
+            !state.hasChat ||
+            state.running ||
+            (mergeDraft && (mergeDraft.chatId !== inspector.chatId || mergeDraft.sourceId !== selectedNpcId || !npcs.some(n => n.id === mergeDraft.sourceId))) ||
+            (mergePreview && (mergePreview.chatId !== inspector.chatId || mergePreview.sourceId !== selectedNpcId || !npcs.some(n => n.id === mergePreview.targetId)))
+        )
+    );
+    if (mergeInvalid) {
+        clearMergeState(panel);
+    }
+    const openMergeBtn = panel.querySelector('[data-action="openMergeNpc"]');
+    if (openMergeBtn) {
+        openMergeBtn.disabled = !state.hasChat || Boolean(state.running) || npcs.length < 2;
+    }
     const totalFacts = Number(inspector.factCount ?? state.factCount) || 0;
 
     if (totalFacts === 0 && !npcs.length) {
@@ -752,7 +774,10 @@ async function saveNpcMetaFromPanel() {
     const promise = actions.saveNpcMeta(selectedNpcId, { aliases, abilities });
     pendingMetaSave = { key, promise };
     try {
-        await promise;
+        const saved = await promise;
+        if (saved === false) {
+            throw new Error('当前聊天已切换或正在回填，未保存角色信息');
+        }
         setNotice('✓ 已保存角色信息', 'ok');
         return true;
     } finally {
@@ -882,6 +907,119 @@ async function saveApisFromPanel(noticeText = '✓ 接口设置已保存', onlyK
     setNotice(noticeText, 'ok');
 }
 
+function clearMergeState(panel = root()) {
+    mergeDraft = null;
+    mergePreview = null;
+    mergePreviewSeq++;
+    const box = panel?.querySelector('[data-wb="mergeBox"]');
+    if (box) {
+        box.hidden = true;
+        box.innerHTML = '';
+    }
+}
+
+function renderMergePreviewHtml(preview) {
+    const addedAliasesText = Array.isArray(preview.addedAliases) && preview.addedAliases.length
+        ? preview.addedAliases.join('、')
+        : '（保留目标已包含旧称呼）';
+    const abilitiesText = Array.isArray(preview.mergedAbilities) && preview.mergedAbilities.length
+        ? `<div class="egm-merge-meta">合并后专长：${escapeHtml(preview.mergedAbilities.join('、'))}</div>`
+        : '';
+    const overlapNote = preview.overlapMemoryCount > 0 ? `（含重合 ${preview.overlapMemoryCount} 条）` : '';
+    return `<div class="egm-merge-summary">
+      <div class="egm-merge-counts">
+        <span>将被合并：<strong>${escapeHtml(preview.sourceName || preview.sourceId)}</strong>（${preview.sourceMemoryCount} 条记忆）</span>
+        <span>保留目标：<strong>${escapeHtml(preview.targetName || preview.targetId)}</strong>（${preview.targetMemoryCount} 条记忆）</span>
+        <span>迁移后预计：<strong>${preview.mergedMemoryCount} 条记忆</strong>${overlapNote}</span>
+      </div>
+      <div class="egm-merge-meta">旧名自动转为别名：<strong>${escapeHtml(addedAliasesText)}</strong></div>
+      ${abilitiesText}
+      <div class="egm-merge-hint">将在当前聊天原子迁移知识、能力、实体索引、在场参与者、来源/冲突传闻与历史 swipe 分支，不会向旁观角色授权。</div>
+      <label class="egm-checkbox-inline">
+        <input type="checkbox" data-wb="mergeConfirmed">
+        确认将「${escapeHtml(preview.sourceName || preview.sourceId)}」迁移并保留为「${escapeHtml(preview.targetName || preview.targetId)}」
+      </label>
+      <div class="egm-merge-actions">
+        <button class="menu_button egm-btn-sm egm-btn-primary" type="button" data-action="confirmMergeNpc">确认迁移</button>
+        <button class="menu_button egm-btn-sm" type="button" data-action="cancelMergeNpc">取消</button>
+      </div>
+    </div>`;
+}
+
+function renderMergeBox(panel, state = actions?.getState?.() || {}) {
+    const box = panel?.querySelector('[data-wb="mergeBox"]');
+    if (!box) return;
+    if (!mergeDraft) {
+        box.hidden = true;
+        box.innerHTML = '';
+        return;
+    }
+    const inspector = state.inspector || {};
+    const npcs = Array.isArray(inspector.npcs) ? inspector.npcs : [];
+    const sourceNpc = npcs.find(n => n.id === mergeDraft.sourceId);
+    const targets = npcs.filter(n => n.id !== mergeDraft.sourceId);
+    if (!sourceNpc || !targets.length) {
+        clearMergeState(panel);
+        return;
+    }
+    const countOf = id => {
+        const inspected = actions?.inspectNpc?.(id);
+        return Array.isArray(inspected?.items) ? inspected.items.length : 0;
+    };
+    const sourceLabel = sourceNpc.name || sourceNpc.id;
+    box.hidden = false;
+    box.innerHTML = `<div class="egm-merge-head">
+      <strong>合并到…（当前：${escapeHtml(sourceLabel)} · ${countOf(sourceNpc.id)} 条记忆）</strong>
+      <button class="menu_button egm-btn-sm" type="button" data-action="cancelMergeNpc">取消</button>
+    </div>
+    <label class="egm-field">
+      <span>选择保留的目标角色</span>
+      <select class="text_pole" data-wb="mergeTarget">
+        <option value="">请选择要保留的目标角色…</option>
+        ${targets.map(t => `<option value="${escapeHtml(t.id)}" ${t.id === mergeDraft.targetId ? 'selected' : ''}>${escapeHtml(t.name || t.id)}（${countOf(t.id)} 条记忆）</option>`).join('')}
+      </select>
+    </label>
+    <div class="egm-merge-preview" data-wb="mergePreview">
+      ${mergePreview ? renderMergePreviewHtml(mergePreview) : '<p class="egm-merge-hint">请选择保留目标角色以预览双方记忆数；确认前不会修改任何记忆。</p>'}
+    </div>`;
+}
+
+async function handleMergeTargetChange(panel, targetId) {
+    const cleanTarget = String(targetId || '').trim();
+    const state = actions?.getState?.() || {};
+    const chatId = state.inspector?.chatId;
+    if (!mergeDraft || !state.hasChat || !chatId || mergeDraft.chatId !== chatId || mergeDraft.sourceId !== selectedNpcId) {
+        clearMergeState(panel);
+        throw Error('合并预览已失效，请重新点击「合并到…」');
+    }
+    if (state.running) {
+        clearMergeState(panel);
+        throw Error('回填期间不能合并角色，请等待当前记忆任务结束');
+    }
+    mergeDraft.targetId = cleanTarget;
+    mergePreview = null;
+    const seq = ++mergePreviewSeq;
+    const previewNode = panel?.querySelector('[data-wb="mergePreview"]');
+    if (!cleanTarget) {
+        if (previewNode) {
+            previewNode.innerHTML = '<p class="egm-merge-hint">请选择保留目标角色以预览双方记忆数；确认前不会修改任何记忆。</p>';
+        }
+        return null;
+    }
+    if (!actions?.previewMergeNpc) throw Error('当前版本暂不支持角色合并预览');
+    const result = await actions.previewMergeNpc(mergeDraft.sourceId, cleanTarget);
+    const liveChatId = actions.getState()?.inspector?.chatId;
+    if (seq !== mergePreviewSeq || root() !== panel || liveChatId !== chatId || selectedNpcId !== mergeDraft?.sourceId) {
+        return null;
+    }
+    mergePreview = result;
+    mergeDraft.targetId = result.targetId;
+    if (previewNode) {
+        previewNode.innerHTML = renderMergePreviewHtml(result);
+    }
+    return result;
+}
+
 function renderSeedEditor(panel, preview, npcs) {
     const editor = panel.querySelector('[data-wb="seedEditor"]');
     if (!preview.entries.length) {
@@ -926,10 +1064,14 @@ async function handleClick(event) {
             switchTab('backfill');
             return;
         }
-        if (['createNpc', 'archiveNpc', 'restoreNpc', 'loadCharacterSeed', 'importCharacterSeed'].includes(action)) {
+        if (['createNpc', 'archiveNpc', 'restoreNpc', 'loadCharacterSeed', 'importCharacterSeed', 'openMergeNpc', 'cancelMergeNpc', 'confirmMergeNpc'].includes(action)) {
             const panel = root();
             const state = actions.getState();
             const chatId = state.inspector?.chatId;
+            if (action === 'cancelMergeNpc') {
+                clearMergeState(panel);
+                return;
+            }
             if (!state.hasChat || !chatId) throw Error('请先打开聊天');
             const field = key => panel.querySelector('[data-wb="' + key + '"]');
             const npcId = selectedNpcId;
@@ -944,6 +1086,35 @@ async function handleClick(event) {
                 } else if (action === 'restoreNpc') {
                     const result = await actions.restoreNpc(button.dataset.npcId);
                     if (stillHere()) selectedNpcId = result.npcId;
+                } else if (action === 'openMergeNpc') {
+                    if (state.running) throw Error('回填期间不能合并角色，请等待当前记忆任务结束');
+                    const npcs = Array.isArray(state.inspector?.npcs) ? state.inspector.npcs : [];
+                    if (!npcId || !npcs.some(n => n.id === npcId)) throw Error('请先选择当前聊天的活跃角色');
+                    if (npcs.length < 2) throw Error('当前聊天至少需要 2 位活跃角色才能合并');
+                    mergeDraft = { chatId, sourceId: npcId, targetId: '' };
+                    mergePreview = null;
+                    mergePreviewSeq++;
+                    renderMergeBox(panel, state);
+                    return;
+                } else if (action === 'confirmMergeNpc') {
+                    if (state.running) throw Error('回填期间不能合并角色，请等待当前记忆任务结束');
+                    if (!mergePreview || mergePreview.chatId !== chatId || mergePreview.sourceId !== npcId) {
+                        throw Error('请先选择保留目标角色并预览双方记忆数');
+                    }
+                    if (!field('mergeConfirmed')?.checked) {
+                        throw Error('请先勾选确认迁移');
+                    }
+                    if (!actions?.confirmMergeNpc) throw Error('当前版本暂不支持角色合并');
+                    const result = await actions.confirmMergeNpc({
+                        token: mergePreview.token,
+                        sourceId: mergePreview.sourceId,
+                        targetId: mergePreview.targetId
+                    });
+                    if (stillHere()) {
+                        clearMergeState(panel);
+                        selectedNpcId = result.targetId;
+                        setNotice(`✓ 已将「${result.sourceName || result.sourceId}」合并到「${result.targetName || result.targetId}」（共 ${result.mergedMemoryCount} 条记忆）`, 'ok');
+                    }
                 } else if (action === 'loadCharacterSeed') {
                     seedPreview = null;
                     field('seedEditor').textContent = '';
@@ -1182,6 +1353,14 @@ function bindPanel() {
         if (target.matches('[data-wb="npcSelect"]')) {
             selectedNpcId = target.value;
             renderWorkbench(actions?.getState?.());
+            return;
+        }
+        if (target.matches('[data-wb="mergeTarget"]')) {
+            try {
+                await handleMergeTargetChange(panel, target.value);
+            } catch (err) {
+                setNotice(err?.message || String(err), 'error', 0);
+            }
             return;
         }
         if (target.matches('[data-wb="aliases"], [data-wb="abilities"]')) {
@@ -1441,6 +1620,10 @@ export function openMemoryCenter(initialTab = 'memories') {
     apiDirty = { summary: false, vector: false };
     pendingMetaSave = null;
     selectedNpcId = '';
+    seedPreview = null;
+    mergeDraft = null;
+    mergePreview = null;
+    mergePreviewSeq++;
     resetClearConfirm();
     popup = new Popup(panelHtml(actions.getState()), POPUP_TYPE.DISPLAY, '', {
         large: true,
@@ -1451,6 +1634,10 @@ export function openMemoryCenter(initialTab = 'memories') {
         },
         onClose: () => {
             resetClearConfirm();
+            seedPreview = null;
+            mergeDraft = null;
+            mergePreview = null;
+            mergePreviewSeq++;
             popup = null;
             actions?.onPanelStateChange?.(false);
         }
