@@ -454,8 +454,9 @@ function narrativeText(message) {
 }
 
 function isKnownAbsent(npc, floor) {
+    const resolved = graph.resolveNpcId(npc);
     const present = graph.messagePresence.get(floor);
-    return present?.size > 0 && !present.has(npc);
+    return present?.size > 0 && !present.has(resolved);
 }
 
 function buildCleanQuery(chat, floors, npc, isSceneMode = false, storyFilter = null) {
@@ -478,8 +479,9 @@ function resolveSceneNpcs(rawChat) {
         const pres = graph.messagePresence.get(i);
         if (pres?.size) {
             for (const p of pres) {
-                if (isNpcArchivedSafe(p)) continue;
-                picked.add(p);
+                const resolved = graph.resolveNpcId(p);
+                if (!resolved || isNpcArchivedSafe(resolved)) continue;
+                picked.add(resolved);
                 if (picked.size >= 4) break;
             }
         }
@@ -604,7 +606,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
 
     if (type !== 'continue') {
         const useSceneTurnTag = isSceneMode || !graph.npcs.has(resolvedNpc) || looksLikeCardTitleLabel(activeNpc);
-        const turnTag = useSceneTurnTag ? 'scene' : Array.from(activeNpc, char => /[A-Za-z0-9_-]/.test(char) ? char : `u${char.codePointAt(0).toString(16)}`).join('_');
+        const turnTag = useSceneTurnTag ? 'scene' : Array.from(resolvedNpc || activeNpc, char => /[A-Za-z0-9_-]/.test(char) ? char : `u${char.codePointAt(0).toString(16)}`).join('_');
         const anchor = graph.ensureBaselineTimeAnchor(rawChat);
         const timelineConstraint = `[当前剧情时间基准] 起始锚点：${anchor.baseLabel} | 最新已知时间：${anchor.currentLabel}（第${anchor.currentFloor}楼）。请延续该时间线在 storyTime 中写出本回合事件发生的具体时间。`;
         const extraConstraints = [
@@ -690,6 +692,8 @@ async function startBackfill(mode = 'gap') {
     jQuery('#eg_backfill_mode').val(s.backfillMode);
     persistSettings();
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    mergeRequest++;
+    npcMergePreview = null;
     const job = backfillJob = { stop: false, chatId, controller };
     setMemoryProgress('正在核对当前聊天的来源');
     const setProgress = text => {
@@ -1095,7 +1099,7 @@ async function persistSerializedData(chatId, serialized, { syncBackend = true, p
 }
 
 async function persistCurrentGraph(targetChatId = currentChatId(), options = {}) {
-    return persistSerializedData(targetChatId, graph.serialize({ binaryEmbeddings: true }), options);
+    return persistSerializedData(targetChatId, options.serialized ?? graph.serialize({ binaryEmbeddings: true }), options);
 }
 
 function scheduleLegacyProbeIfNeeded(chatId) {
@@ -1454,6 +1458,16 @@ function validateSeedChat(chatId, request) {
     }
 }
 
+/* ---------------------------- 角色合并预览与确认 -------------------- */
+let npcMergePreview = null;
+let mergeRequest = 0;
+
+function validateMergeChat(chatId, request) {
+    if (!chatId || currentChatId() !== chatId || activeGraphChatId !== chatId || request !== mergeRequest) {
+        throw Error('合并预览已失效，请在当前聊天重新选择要合并的角色');
+    }
+}
+
 /* ---------------------------- 面板动作 ------------------------------ */
 const wandActions = {
     getState() {
@@ -1567,18 +1581,40 @@ const wandActions = {
     },
     async saveNpcMeta(npcId, { aliases = [], abilities = [] } = {}) {
         const chatId = currentChatId();
-        if (!npcId || !chatId || chatId !== activeGraphChatId || backfillJob) return false;
-        return enqueueGraphWrite(chatId, async () => {
-            const resolved = graph.registerNpc(npcId, npcId, []);
-            const npcObj = graph.npcs.get(resolved);
-            if (npcObj) {
-                npcObj.aliases = Array.isArray(aliases) ? [...new Set(aliases.map(a => String(a).trim()).filter(Boolean))] : [];
+        if (!npcId || !chatId || chatId !== activeGraphChatId) {
+            throw Error('请先打开聊天');
+        }
+        if (backfillJob) {
+            throw Error('回填期间不能修改角色信息，请等待当前记忆任务结束');
+        }
+        const res = await enqueueGraphWrite(chatId, async () => {
+            if (currentChatId() !== chatId || activeGraphChatId !== chatId) return { cancelled: true };
+            if (backfillJob) throw Error('回填期间不能修改角色信息，请等待当前记忆任务结束');
+            const staged = new LongTermEpistemicGraph(embedder);
+            staged.deserialize(graph.serialize({ binaryEmbeddings: true }));
+            const resolved = staged.resolveNpcId(npcId);
+            if (!staged.npcs.has(resolved) || staged.isNpcArchived(resolved)) {
+                throw Error('请先选择当前聊天的活跃角色');
             }
-            graph.setAbilities(resolved, Array.isArray(abilities) ? abilities : []);
-            await persistCurrentGraph(chatId);
+            const cleanAliases = Array.isArray(aliases) ? aliases.map(a => String(a).trim()).filter(Boolean) : [];
+            const cleanAbilities = Array.isArray(abilities) ? abilities.map(a => String(a).trim()).filter(Boolean) : [];
+            staged.setAliases(resolved, cleanAliases);
+            staged.setAbilities(resolved, cleanAbilities);
+            const nextData = staged.serialize({ binaryEmbeddings: true });
+            await persistCurrentGraph(chatId, { serialized: nextData });
+            if (currentChatId() !== chatId || activeGraphChatId !== chatId || backfillJob) return { cancelled: true };
+            graph.deserialize(nextData);
             updateStatus();
-            return true;
+            return {
+                ok: true,
+                chatId,
+                npcId: resolved,
+                aliases: [...(graph.npcs.get(resolved)?.aliases || [])],
+                abilities: [...(graph.npcs.get(resolved)?.abilities || [])]
+            };
         });
+        if (!res?.ok) throw Error(res?.cancelled ? '当前聊天已切换，角色信息保存已取消' : '保存角色信息失败');
+        return res;
     },
     async archiveNpc(npcId) {
         const chatId = currentChatId();
@@ -1623,14 +1659,20 @@ const wandActions = {
         }
         const res = await enqueueGraphWrite(chatId, async () => {
             if (currentChatId() !== chatId || activeGraphChatId !== chatId) return { cancelled: true };
-            if (graph.npcs.has(graph.resolveNpcId(npcName))) throw Error('角色已存在，可在角色列表查看或恢复');
-            const resolved = graph.registerNpc(npcName, npcName, []);
-            const npc = graph.npcs.get(resolved);
-            if (npc) {
-                npc.aliases = Array.isArray(aliases) ? [...new Set(aliases.map(a => String(a).trim()).filter(Boolean))] : (npc.aliases || []);
+            if (backfillJob) throw Error('回填期间不能新建角色，请等待当前记忆任务结束');
+            const staged = new LongTermEpistemicGraph(embedder);
+            staged.deserialize(graph.serialize({ binaryEmbeddings: true }));
+            if (staged.npcs.has(staged.resolveNpcId(npcName)) || staged.isNpcArchived(npcName)) {
+                throw Error('角色已存在，可在角色列表查看或恢复');
             }
-            if (Array.isArray(abilities) && abilities.length) graph.setAbilities(resolved, abilities);
-            await persistCurrentGraph(chatId);
+            const resolved = staged.registerNpc(npcName, npcName, []);
+            const cleanAliases = Array.isArray(aliases) ? aliases.map(a => String(a).trim()).filter(Boolean) : [];
+            if (cleanAliases.length) staged.setAliases(resolved, cleanAliases);
+            if (Array.isArray(abilities) && abilities.length) staged.setAbilities(resolved, abilities);
+            const nextData = staged.serialize({ binaryEmbeddings: true });
+            await persistCurrentGraph(chatId, { serialized: nextData });
+            if (currentChatId() !== chatId || activeGraphChatId !== chatId || backfillJob) return { cancelled: true };
+            graph.deserialize(nextData);
             updateStatus();
             return { ok: true, chatId, npcId: resolved, name: npcName };
         });
@@ -1638,15 +1680,63 @@ const wandActions = {
         refreshMemoryPanel();
         return res;
     },
+    async previewMergeNpc(sourceNpcId, targetNpcId) {
+        const chatId = currentChatId();
+        const request = ++mergeRequest;
+        npcMergePreview = null;
+        validateMergeChat(chatId, request);
+        if (backfillJob) throw Error('回填期间不能合并角色，请等待当前记忆任务结束');
+        const preview = graph.previewMergeNpc(sourceNpcId, targetNpcId);
+        validateMergeChat(chatId, request);
+        npcMergePreview = { request, chatId, sourceId: preview.sourceId, targetId: preview.targetId };
+        return { token: request, chatId, ...preview };
+    },
+    async confirmMergeNpc({ token, sourceId = '', targetId = '' } = {}) {
+        const cache = npcMergePreview;
+        if (!cache || token !== cache.request) throw Error('请先选择目标角色并预览合并信息');
+        const { chatId } = cache;
+        validateMergeChat(chatId, token);
+        if (backfillJob) throw Error('回填期间不能合并角色，请等待当前记忆任务结束');
+        if (sourceId && graph.resolveNpcId(sourceId) !== cache.sourceId) {
+            throw Error('待合并源角色已变化，请重新预览');
+        }
+        if (targetId && graph.resolveNpcId(targetId) !== cache.targetId) {
+            throw Error('保留目标角色已变化，请重新预览');
+        }
+        const result = await enqueueGraphWrite(chatId, async () => {
+            validateMergeChat(chatId, token);
+            if (backfillJob) throw Error('回填期间不能合并角色，请等待当前记忆任务结束');
+            const staged = new LongTermEpistemicGraph(embedder);
+            staged.deserialize(graph.serialize({ binaryEmbeddings: true }));
+            const merged = staged.mergeNpc(cache.sourceId, cache.targetId);
+            const nextData = staged.serialize({ binaryEmbeddings: true });
+            await persistCurrentGraph(chatId, { serialized: nextData });
+            validateMergeChat(chatId, token);
+            if (backfillJob) throw Error('回填期间不能合并角色，请等待当前记忆任务结束');
+            graph.deserialize(nextData);
+            npcMergePreview = null;
+            mergeRequest++;
+            if (characterSeedPreview?.npcId === merged.sourceId) {
+                characterSeedPreview = null;
+                seedRequest++;
+            }
+            return { ...merged, chatId };
+        });
+        if (!result || result.cancelled) throw Error('当前聊天已切换，合并已取消');
+        updateStatus();
+        refreshMemoryPanel();
+        return result;
+    },
     async previewCharacterSeed(npcId) {
         const chatId = currentChatId();
         const request = ++seedRequest;
         characterSeedPreview = null;
         validateSeedChat(chatId, request);
-        if (!graph.npcs.has(npcId) || isNpcArchivedSafe(npcId)) throw Error('请先选择当前聊天的活跃角色');
+        const resolvedNpcId = graph.resolveNpcId(npcId);
+        if (!graph.npcs.has(resolvedNpcId) || isNpcArchivedSafe(resolvedNpcId)) throw Error('请先选择当前聊天的活跃角色');
         const entries = await listWorldbookSeedEntries(getContext());
         validateSeedChat(chatId, request);
-        characterSeedPreview = { request, chatId, npcId, entries };
+        characterSeedPreview = { request, chatId, npcId: resolvedNpcId, entries };
         return { token: request, chatId, entries };
     },
     async importCharacterSeed({ token, index, excerpt, storyTime, knowers, kind }) {
@@ -1659,9 +1749,11 @@ const wandActions = {
         const preview = previewWorldbookSeed(entry, { subject: npcId, excerpt, storyTime, knowers, kind });
         const result = await enqueueGraphWrite(chatId, async () => {
             validateSeedChat(chatId, token);
-            if (backfillJob || !graph.npcs.has(npcId) || isNpcArchivedSafe(npcId)) throw Error('请等待回填完成并选择活跃角色');
-            if (preview.knowers.some(id => !graph.npcs.has(id) || isNpcArchivedSafe(id))) throw Error('请选择当前聊天的活跃知情角色');
-            const res = await importWorldbookSeed(graph, preview);
+            const resolvedSubject = graph.resolveNpcId(npcId);
+            const resolvedKnowers = preview.knowers.map(id => graph.resolveNpcId(id));
+            if (backfillJob || !graph.npcs.has(resolvedSubject) || isNpcArchivedSafe(resolvedSubject)) throw Error('请等待回填完成并选择活跃角色');
+            if (resolvedKnowers.some(id => !graph.npcs.has(id) || isNpcArchivedSafe(id))) throw Error('请选择当前聊天的活跃知情角色');
+            const res = await importWorldbookSeed(graph, { ...preview, subject: resolvedSubject, knowers: resolvedKnowers });
             if (res.imported) await persistCurrentGraph(chatId);
             validateSeedChat(chatId, token);
             return res;
@@ -2243,6 +2335,8 @@ jQuery(async () => {
                 generationEpoch++;
                 seedRequest++;
                 characterSeedPreview = null;
+                mergeRequest++;
+                npcMergePreview = null;
                 if (backfillJob) {
                     backfillJob.stop = true;
                     try { backfillJob.controller?.abort(); } catch { /* ignore */ }
