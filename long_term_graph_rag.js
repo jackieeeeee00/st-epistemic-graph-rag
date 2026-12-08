@@ -208,7 +208,7 @@ function remapEventRecord(ev, remapFn) {
 
 function escapeXmlCloseTags(text) {
     if (typeof text !== 'string') return '';
-    return text.replace(/<\/(epistemic_long_term_memory|private_memory)\b/gi, '&lt;/$1');
+    return text.replace(/<\/(epistemic_long_term_memory|private_memory|narrator_memory)\b/gi, '&lt;/$1');
 }
 
 function splitBalancedSentences(text) {
@@ -625,6 +625,51 @@ export class LongTermEpistemicGraph {
             if (typeof archivedId === 'string' && archivedId.toLowerCase() === lower) return true;
         }
         return false;
+    }
+
+    /**
+     * 获取旁白背景候选事实列表
+     * 条件：零知情边(含归档) 或 已标记为旁白背景 (narratorBackground === true)
+     */
+    listNarratorCandidates() {
+        const knownFactIds = new Set();
+        for (const npcEdges of this.knowledgeEdges.values()) {
+            if (!npcEdges) continue;
+            for (const factId of npcEdges.keys()) {
+                knownFactIds.add(factId);
+            }
+        }
+
+        const candidates = [];
+        for (const fact of this.facts.values()) {
+            const isMarked = Boolean(fact.narratorBackground);
+            const hasZeroEdges = !knownFactIds.has(fact.id);
+            if (hasZeroEdges || isMarked) {
+                candidates.push({
+                    id: fact.id,
+                    content: fact.content,
+                    isSecret: Boolean(fact.isSecret),
+                    enabled: isMarked
+                });
+            }
+        }
+        return candidates;
+    }
+
+    /**
+     * 设置/修改事实的旁白背景标记 (fact.narratorBackground)
+     */
+    setNarratorBackground(id, enabled) {
+        const fact = this.resolveFactRef(id);
+        if (!fact) {
+            throw new Error(`未找到事实: ${id}`);
+        }
+
+        if (enabled && !fact.narratorBackground && this.hasFactHolderAtFloor(fact.id, Infinity)) {
+            throw new Error(`事实「${id}」已存在角色知情边，无法标记为旁白背景`);
+        }
+        fact.narratorBackground = Boolean(enabled);
+        return fact.narratorBackground;
     }
 
     setAbilities(npcId, values) {
@@ -1120,6 +1165,7 @@ export class LongTermEpistemicGraph {
                 supersededBy: f.supersededBy || null,
                 supersedesFactId,
                 isSecret: Boolean(f.isSecret),
+                narratorBackground: false,
                 subtle: f.subtle === true,
                 inferenceTarget: f.inferenceTarget === true,
                 requiresAbilities: reqAbilities,
@@ -2369,11 +2415,11 @@ export class LongTermEpistemicGraph {
     async buildSceneEpistemicPrompt(sceneNpcs = [], currentMsgId, queryText = '', options = {}) {
         const { topK = 8, maxPromptChars = 3600 } = options;
         const npcs = [...new Set(sceneNpcs.map(n => this.resolveNpcId(n)).filter(n => n && !this.archivedNpcs.has(n)))];
-        if (!npcs.length) return '';
 
+        const safeQueryText = typeof queryText === 'string' ? queryText : '';
         const factHolders = new Map(); // groupKey -> { factId, holders: Set<npc>, items: Map<npc, item> }
         for (const npc of npcs) {
-            const res = await this.retrieveContextForNpc({ npcId: npc, queryText, currentMsgId, topK });
+            const res = await this.retrieveContextForNpc({ npcId: npc, queryText: safeQueryText, currentMsgId, topK });
             const npcEdges = this.knowledgeEdges.get(npc);
             for (const item of res.activeFacts) {
                 const fact = this.facts.get(item.factId);
@@ -2469,8 +2515,6 @@ export class LongTermEpistemicGraph {
             }));
         }
 
-        if (!sharedLines.length && !privateByNpc.size) return '';
-
         const timelineHeader = this.timeAnchor?.baseLabel
             ? `[剧情时间轴] 当前时间（今天）：${escapeXmlCloseTags(currentStoryTime)} | 起始锚点：${escapeXmlCloseTags(this.timeAnchor.baseLabel)}（以下记忆均已自动换算今天/昨天/几天前，按发生先后从早到晚排列）`
             : '';
@@ -2498,9 +2542,11 @@ export class LongTermEpistemicGraph {
                 for (const l of sharedLines) {
                     if (kept.join('\n').length + l.length + 1 <= budget) kept.push(l);
                 }
-                const s = kept.join('\n');
-                bodyParts.push(s);
-                budget -= s.length + 1;
+                if (kept.length > 1) {
+                    const block = kept.join('\n');
+                    bodyParts.push(block);
+                    budget -= block.length + 1;
+                }
             }
         }
 
@@ -2522,7 +2568,73 @@ export class LongTermEpistemicGraph {
             }
         }
 
-        return [header, ...bodyParts, footer].filter(Boolean).join('\n');
+        const occupied = [header, ...bodyParts, footer].filter(Boolean).join('\n').length;
+        const narrator = this.buildNarratorBlock(safeQueryText, currentMsgId, Math.min(budget, maxPromptChars - occupied - 1));
+        if (narrator) bodyParts.push(narrator);
+        return bodyParts.length ? [header, ...bodyParts, footer].join('\n') : '';
+    }
+
+    buildNarratorBlock(query, currentMsgId, budget) {
+        const opening = '<narrator_memory>\nNarration only. NPCs need independent knowledge.';
+        const closing = '</narrator_memory>';
+        let remaining = budget - opening.length - closing.length - 1;
+        if (remaining <= 0 || !query.trim()) return '';
+        const queryTerms = words(query);
+        if (!queryTerms.size) return '';
+
+        const lowerQuery = query.toLowerCase();
+        const currentFacts = [];
+        for (const fact of this.facts.values()) {
+            if (!fact.narratorBackground || fact.messageId > currentMsgId) continue;
+            if (this.isSupersededAtFloor(fact, currentMsgId)) continue;
+            if (fact.isSecret && this.hasFactHolderAtFloor(fact.id, currentMsgId)) continue;
+
+            const metadata = [...new Set([...(fact.entities || []), ...(fact.keywords || [])]
+                .filter(term => typeof term === 'string' && term.trim())
+                .map(term => term.trim().toLowerCase()))];
+            const factTerms = words([fact.content, ...metadata].join(' '));
+            let score = 0;
+            for (const term of queryTerms) {
+                if (factTerms.has(term)) score++;
+            }
+            for (const term of metadata) {
+                if (lowerQuery.includes(term) && words(term).size) score += 0.5;
+            }
+            if (score > 0) currentFacts.push({ fact, score });
+        }
+
+        currentFacts.sort((a, b) => b.score - a.score || compareFactsChronologically(a, b));
+        const lines = [];
+        const storyTime = this.timeAnchor?.currentLabel || this.timeAnchor?.baseLabel || '';
+        const floor = this.timeAnchor?.currentFloor;
+        for (const { fact } of currentFacts) {
+            const time = formatChronologicalLabel(fact, null, storyTime, floor);
+            const line = escapeXmlCloseTags(`- [${time} | 旁白背景 | id=${fact.shortId || fact.id}] ${fact.content}`);
+            if (line.length + 1 > remaining) continue;
+            lines.push(line);
+            remaining -= line.length + 1;
+            if (lines.length === 3) break;
+        }
+        return lines.length ? [opening, ...lines, closing].join('\n') : '';
+    }
+
+    hasFactHolderAtFloor(factId, currentMsgId) {
+        for (const edges of this.knowledgeEdges.values()) {
+            const edge = edges.get(factId);
+            if (edge && !(edge.learnedAtMsg > currentMsgId)) return true;
+        }
+        return false;
+    }
+
+    isSupersededAtFloor(fact, currentMsgId) {
+        const seen = new Set([fact.id]);
+        let next = this.facts.get(fact.supersededBy);
+        while (next && !seen.has(next.id)) {
+            if (!(next.messageId > currentMsgId)) return true;
+            seen.add(next.id);
+            next = this.facts.get(next.supersededBy);
+        }
+        return false;
     }
 
     getLegacyUnboundVectors(expectedDim) {
@@ -2646,6 +2758,7 @@ export class LongTermEpistemicGraph {
                 k,
                 {
                     ...v,
+                    narratorBackground: Boolean(v.narratorBackground),
                     ...(Array.isArray(v.entities) ? { entities: [...v.entities] } : {}),
                     ...(Array.isArray(v.keywords) ? { keywords: [...v.keywords] } : {}),
                     ...(Array.isArray(v.requiresAbilities) ? { requiresAbilities: [...v.requiresAbilities] } : {}),
@@ -2681,6 +2794,7 @@ export class LongTermEpistemicGraph {
                         fid,
                         {
                             ...f,
+                            narratorBackground: Boolean(f.narratorBackground),
                             ...(Array.isArray(f.entities) ? { entities: [...f.entities] } : {}),
                             ...(Array.isArray(f.keywords) ? { keywords: [...f.keywords] } : {}),
                             embedding: f.embedding ? new Float32Array(f.embedding) : null

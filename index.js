@@ -1538,6 +1538,29 @@ const wandActions = {
         updateStatus();
         return { ...s };
     },
+    listNarratorCandidates(chatId) {
+        if (!chatId || chatId !== currentChatId() || chatId !== activeGraphChatId) return [];
+        return graph.listNarratorCandidates();
+    },
+    async setNarratorBackground(chatId, factId, enabled, secretConfirmed = false) {
+        const saved = await enqueueGraphWrite(chatId, async () => {
+            if (backfillJob) throw Error('请等待当前回填完成');
+            if (!graph.facts.has(factId)) throw Error('这条事实已移除，请刷新列表');
+            if (enabled && graph.facts.get(factId).isSecret && !secretConfirmed) {
+                throw Error('请先确认将这条秘密用于旁白');
+            }
+            const staged = new LongTermEpistemicGraph(embedder);
+            staged.deserialize(graph.serialize({ binaryEmbeddings: true }));
+            staged.setNarratorBackground(factId, enabled);
+            const nextData = staged.serialize({ binaryEmbeddings: true });
+            await persistCurrentGraph(chatId, { serialized: nextData });
+            if (chatId !== currentChatId() || chatId !== activeGraphChatId) return false;
+            graph.deserialize(nextData);
+            return true;
+        });
+        if (!saved) throw Error('聊天已切换，请重新打开背景设定');
+        refreshMemoryPanel();
+    },
     inspectNpc(npcId) {
         const target = npcId || resolveActiveNpc() || graph.npcs.keys().next().value || '';
         if (!target) return { npcId: '', name: '', aliases: [], abilities: [], items: [], unauthorizedSecretCount: 0 };

@@ -211,6 +211,11 @@ function memoriesTabHtml() {
         <button class="menu_button" type="button" data-action="createNpc">创建角色</button>
         <div data-wb="archivedNpcList"></div>
       </details>
+      <details class="egm-card" data-wb="narratorBackground">
+        <summary>背景设定</summary>
+        <p>从无人知晓的事实里选取背景。相关场景的旁白可以引用，角色的知情记录保持独立。</p>
+        <div data-wb="narratorCandidates"></div>
+      </details>
       <div class="egm-empty-hero" data-wb="emptyState" hidden>
         <div class="egm-empty-icon" aria-hidden="true">✦</div>
         <p class="egm-empty-title">当前聊天还没有角色记忆</p>
@@ -563,9 +568,27 @@ function updateApiVisibility(section) {
     if (test) test.disabled = mode === 'disabled';
 }
 
+function renderNarratorCandidates(panel, state) {
+    const section = panel.querySelector('[data-wb="narratorBackground"]');
+    if (!section?.open) return;
+    const list = section.querySelector('[data-wb="narratorCandidates"]');
+    const chatId = state.inspector?.chatId;
+    if (!state.hasChat || !chatId) {
+        list.textContent = '请先打开聊天';
+        return;
+    }
+    const candidates = actions.listNarratorCandidates(chatId);
+    list.innerHTML = candidates.map(fact => `<p>${fact.isSecret ? '【秘密】' : ''}${escapeHtml(fact.content)}
+      <button type="button" class="menu_button" data-action="toggleNarratorBackground"
+        data-chat-id="${escapeHtml(chatId)}" data-fact-id="${escapeHtml(fact.id)}"
+        data-enabled="${fact.enabled}" data-secret="${fact.isSecret}" ${state.running ? 'disabled' : ''}>
+        ${fact.enabled ? '撤销背景' : '设为背景'}</button></p>`).join('') || '当前没有未归属或已设为背景的事实';
+}
+
 function renderWorkbench(state = {}, { listOnly = false } = {}) {
     const panel = root();
     if (!panel) return;
+    if (!listOnly) renderNarratorCandidates(panel, state);
     const emptyState = panel.querySelector('[data-wb="emptyState"]');
     const activeState = panel.querySelector('[data-wb="activeState"]');
     const pillsNode = panel.querySelector('[data-wb="npcPills"]');
@@ -1060,6 +1083,20 @@ async function handleClick(event) {
     }
     const action = button.dataset.action;
     try {
+        if (action === 'toggleNarratorBackground') {
+            const { chatId, factId, enabled, secret } = button.dataset;
+            if (chatId !== actions.getState().inspector?.chatId) throw Error('聊天已切换，请重新打开背景设定');
+            const enable = enabled !== 'true';
+            const secretConfirmed = enable && secret === 'true' && window.confirm('将这条秘密设为背景后，相关场景的旁白可能会写出它。确认启用？');
+            if (enable && secret === 'true' && !secretConfirmed) return;
+            button.disabled = true;
+            try {
+                await actions.setNarratorBackground(chatId, factId, enable, secretConfirmed);
+            } finally {
+                if (button.isConnected) button.disabled = false;
+            }
+            return;
+        }
         if (action === 'gotoBackfill') {
             switchTab('backfill');
             return;
@@ -1325,6 +1362,9 @@ function bindPanel() {
     const panel = root();
     if (!panel) return;
     panel.addEventListener('click', handleClick);
+    panel.querySelector('[data-wb="narratorBackground"]')?.addEventListener('toggle', () => {
+        renderNarratorCandidates(panel, actions.getState());
+    });
 
     panel.addEventListener('keydown', event => {
         const tabBtn = event.target.closest('[role="tab"]');
