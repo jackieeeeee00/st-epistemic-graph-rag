@@ -28,10 +28,13 @@ import {
     NARRATIVE_STRIP_RE,
     previewBackfillFloor,
     formatBackfillSkipSummary,
-    formatEmptySmartBackfillMessage
+    formatEmptySmartBackfillMessage,
+    estimateTokens,
+    estimateBatchTokens,
+    resolveBackfillBudget
 } from './backfill.js';
 import { mountMemoryWand, refreshMemoryPanel, openMemoryCenter, toggleMemoryCenter, isOpen as isMemoryCenterOpen } from './memory_panel.js';
-import { generateSummary, normalizeProviderConfig, setSessionApiKey, testProviderApi, fetchProviderModels, detectTransAmKernel, buildBackfillSystemPrompt } from './provider_api.js';
+import { generateSummary, normalizeProviderConfig, setSessionApiKey, testProviderApi, fetchProviderModels, detectTransAmKernel, buildBackfillSystemPrompt, detectProviderModelInfo } from './provider_api.js';
 import { ensureDisplayHideRegex } from './display_regex.js';
 import { createHaroFab } from './haro_fab.js';
 import {
@@ -72,6 +75,7 @@ const defaultSettings = {
     autoSeed: false,
     debugLog: false,
     backfillMode: 'gap',
+    backfillBatchTokens: 0,
     autoHideCoveredFloors: true,
     showHaroFab: true,
     skipRefusedSources: false,
@@ -188,6 +192,12 @@ function toast(msg, level = 'info') {
     } catch { /* ignore */ }
 }
 
+function normalizeBackfillBatchTokens(value) {
+    const num = Number(value);
+    if (!Number.isFinite(num) || num <= 0) return 0;
+    return Math.min(200000, Math.max(1500, Math.round(num)));
+}
+
 function getSettings() {
     if (!extension_settings[EXTENSION_NAME]) extension_settings[EXTENSION_NAME] = { ...defaultSettings };
     for (const k of Object.keys(defaultSettings)) {
@@ -195,6 +205,7 @@ function getSettings() {
             extension_settings[EXTENSION_NAME][k] = defaultSettings[k];
         }
     }
+    extension_settings[EXTENSION_NAME].backfillBatchTokens = normalizeBackfillBatchTokens(extension_settings[EXTENSION_NAME].backfillBatchTokens);
     return extension_settings[EXTENSION_NAME];
 }
 
@@ -741,8 +752,6 @@ async function startBackfill(mode = 'gap') {
         return { sources: planned, regroup };
     }
     let completed = 0;
-    let firstGapBatch = !onlyBook && !graph.coveredFloors.size &&
-        ![...graph.events.values()].some(event => event.backfill);
     let lastHeadKey = '';
     let stagnantHeadCount = 0;
     const skippedKeys = new Set();
@@ -751,6 +760,23 @@ async function startBackfill(mode = 'gap') {
     const bookSignature = sources => JSON.stringify(sources.filter(s => s.book).map(s => [s.key, s.stamp]));
     let skippedRefusedCount = 0;
     const timeAnchor = graph.ensureBaselineTimeAnchor(getContext()?.chat || []);
+    const initialApiCfg = getSettings().summaryApi || { mode: 'tavern' };
+    const modelInfo = detectProviderModelInfo(initialApiCfg, ctx);
+    const budget = resolveBackfillBudget({
+        batchTokens: getSettings().backfillBatchTokens,
+        model: modelInfo.model,
+        maxContext: modelInfo.maxContext
+    });
+    const baseSysForEstimate = buildBackfillSystemPrompt(extractionRules, {
+        mode: initialApiCfg.mode,
+        customSystemPrefix: initialApiCfg.customSystemPrefix
+    });
+    const overheadTokens = estimateTokens(baseSysForEstimate) +
+        estimateTokens(`TIMELINE ANCHOR: baseline="${timeAnchor.baseLabel}", latest="${timeAnchor.currentLabel}"`) + 120;
+    let effectiveInputTokens = budget.inputTokens;
+    let effectiveMaxCount = budget.maxCount;
+    let omitResponseLength = false;
+
     const decodeWithKnown = (rawOut, targetBatch) => {
         const liveAnchor = graph.timeAnchor || timeAnchor;
         return decodeBatch(rawOut, targetBatch, {
@@ -762,6 +788,30 @@ async function startBackfill(mode = 'gap') {
             }
         });
     };
+    const isRateLimitError = err => err?.status === 429 || /429|too many requests|rate limit/i.test(`${err?.message || ''} ${err?.rawMessage || ''}`);
+    const isContextOverflowError = err => err?.status === 413 || ((err?.status === 400 || !err?.status) && /context length|token limit|too many tokens|exceeds|maximum context/i.test(`${err?.message || ''} ${err?.rawMessage || ''}`));
+    const isMaxTokensParamError = err => (err?.status === 400 || !err?.status) && /max_tokens|maxOutputTokens|max_completion_tokens|output token/i.test(`${err?.message || ''} ${err?.rawMessage || ''}`);
+    const isOutputTruncationError = err => err?.code === 'MAX_TOKENS' || /MAX_TOKENS|达到上限被截断|仅返回思考过程/i.test(`${err?.message || ''} ${err?.rawMessage || ''}`);
+    const isRecoverableDecodeError = err => ['MODEL_REFUSAL', 'INVALID_JSON', 'EMPTY_OUTPUT', 'DECODE_VALIDATION'].includes(err?.code);
+    const isSplitableBatchError = err => ['INVALID_JSON', 'EMPTY_OUTPUT', 'DECODE_VALIDATION'].includes(err?.code) || isOutputTruncationError(err) || isContextOverflowError(err);
+
+    const waitWithAbort = (ms, signal) => new Promise((resolve, reject) => {
+        if (signal?.aborted) {
+            reject(abortErr());
+            return;
+        }
+        let timer = null;
+        const onAbort = () => {
+            if (timer !== null) clearTimeout(timer);
+            reject(abortErr());
+        };
+        if (signal) signal.addEventListener('abort', onAbort, { once: true });
+        timer = setTimeout(() => {
+            if (signal) signal.removeEventListener('abort', onAbort);
+            resolve();
+        }, ms);
+    });
+
     const runSingleAttempt = async (targetBatch, { escaped = false } = {}) => {
         const apiCfg = getSettings().summaryApi || { mode: 'tavern' };
         const transAmActive = detectTransAmKernel() && (apiCfg.mode === 'tavern' || apiCfg.mode === 'profile');
@@ -779,21 +829,59 @@ async function startBackfill(mode = 'gap') {
         const liveAnchor = graph.timeAnchor || timeAnchor;
         const anchorHeader = `TIMELINE ANCHOR: baseline="${liveAnchor.baseLabel}", latest="${liveAnchor.currentLabel}"`;
         const prompt = `${anchorHeader}\n\n${rawPrompt}`;
-        const raw = await generateSummary(apiCfg, {
-            systemPrompt: attemptSysPrompt,
-            prompt,
-            signal: controller?.signal,
-            timeoutMs: 300000
-        }, ctx);
+        const callOnce = async () => {
+            const responseLength = omitResponseLength
+                ? undefined
+                : Math.min(budget.maxOutputTokens, Math.max(4096, 2048 + targetBatch.length * 450));
+            return await generateSummary(apiCfg, {
+                systemPrompt: attemptSysPrompt,
+                prompt,
+                ...(responseLength !== undefined ? { responseLength } : {}),
+                signal: controller?.signal,
+                timeoutMs: 300000
+            }, ctx);
+        };
+        let raw;
+        try {
+            raw = await callOnce();
+        } catch (err) {
+            if (!omitResponseLength && isMaxTokensParamError(err)) {
+                omitResponseLength = true;
+                raw = await callOnce();
+            } else {
+                throw err;
+            }
+        }
         if (!active()) return { aborted: true, decoded: [] };
         try {
             return { aborted: false, decoded: decodeWithKnown(raw, targetBatch) };
         } catch (decodeErr) {
             console.error(MODULE, '回填模型原始输出:', raw);
+            if (decodeErr && typeof decodeErr === 'object' && !decodeErr.code) {
+                decodeErr.code = 'DECODE_VALIDATION';
+            }
             throw decodeErr;
         }
     };
-    const isRecoverableDecodeError = err => ['MODEL_REFUSAL', 'INVALID_JSON', 'EMPTY_OUTPUT'].includes(err?.code);
+
+    const runAttemptWithBackoff = async (targetBatch, opts = {}) => {
+        for (let retry = 0; ; retry++) {
+            try {
+                return await runSingleAttempt(targetBatch, opts);
+            } catch (err) {
+                if (!active() || err?.name === 'AbortError') throw err;
+                if (isRateLimitError(err) && retry < 3) {
+                    const delayMs = Number.isFinite(err?.retryAfterMs) ? err.retryAfterMs : (2000 * (2 ** retry));
+                    setProgress(`触发接口限流 (429)，等待 ${Math.max(1, Math.ceil(delayMs / 1000))} 秒后自动重试（第 ${retry + 1}/3 次）…`);
+                    await waitWithAbort(delayMs, controller?.signal);
+                    if (!active()) return { aborted: true, decoded: [] };
+                    continue;
+                }
+                throw err;
+            }
+        }
+    };
+
     try {
         while (active()) {
             const { sources, regroup } = await readSources();
@@ -804,9 +892,12 @@ async function startBackfill(mode = 'gap') {
             }
             const eligibleSources = sources.filter(s => !skippedKeys.has(s.key) &&
                 (!regroup || (s.book && !replacementItems.has(s.key))));
-            let batch = nextBatch(eligibleSources, graph, firstGapBatch ? 4 : 2, 3600);
-            if (firstGapBatch && batch.some(source => source.book)) batch = batch.slice(0, 2);
-            firstGapBatch = false;
+            const batch = nextBatch(eligibleSources, graph, {
+                maxTokens: effectiveInputTokens,
+                overheadTokens,
+                perSourceOverheadTokens: 32,
+                maxCount: effectiveMaxCount
+            });
             const keys = new Set(sources.map(s => s.key));
             const obsolete = [...graph.events.values()].filter(e => e.backfill && !keys.has(e.id) && (!onlyBook || e.backfill.book)).map(e => e.id);
             if (!batch.length && !obsolete.length && !replacementItems.size) {
@@ -825,46 +916,45 @@ async function startBackfill(mode = 'gap') {
                 const savedCount = sources.filter(s => graph.events.get(s.key)?.backfill?.stamp === s.stamp).length;
                 const skipSummary = formatBackfillSkipSummary(lastBackfillDiagnostics);
                 const skipSuffix = skipSummary ? ` · 已跳过: ${skipSummary}` : '';
-                setProgress('提取中：已保存 ' + savedCount + '/' + sources.length + ' 个来源；正在处理本批 ' + batch.length + ' 个…' + skipSuffix);
+                const batchTokensEst = estimateBatchTokens(batch, { overheadTokens, perSourceOverheadTokens: 32 });
+                setProgress(`提取中：已保存 ${savedCount}/${sources.length} 个来源；本批 ${batch.length} 条，约 ${batchTokensEst.toLocaleString('en-US')} tokens…${skipSuffix}`);
                 let activeBatch = batch;
                 let attemptRes = null;
                 let lastErr = null;
-                try {
-                    attemptRes = await runSingleAttempt(activeBatch, { escaped: false });
-                } catch (err) {
-                    lastErr = err;
-                    if (!active() || err?.name === 'AbortError') throw err;
-                    if (isRecoverableDecodeError(err)) {
-                        setProgress('检测到模型拒答/格式异常，正在切换编码防拒答模式重试…');
-                        try {
-                            attemptRes = await runSingleAttempt(activeBatch, { escaped: true });
-                            lastErr = null;
-                        } catch (escErr) {
-                            lastErr = escErr;
-                            if (!active() || escErr?.name === 'AbortError') throw escErr;
+                let didCapacitySplit = false;
+                while (active()) {
+                    try {
+                        attemptRes = await runAttemptWithBackoff(activeBatch, { escaped: false });
+                        lastErr = null;
+                        break;
+                    } catch (err) {
+                        lastErr = err;
+                        if (!active() || err?.name === 'AbortError') throw err;
+                        if (activeBatch.length > 1 && (isSplitableBatchError(err) || err?.code === 'MODEL_REFUSAL')) {
+                            if (isSplitableBatchError(err)) didCapacitySplit = true;
+                            activeBatch = activeBatch.slice(0, Math.ceil(activeBatch.length / 2));
+                            const reasonLabel = err?.code === 'MODEL_REFUSAL' ? '内容拒答' : '截断/超限或格式异常';
+                            setProgress(`检测到${reasonLabel}，本批二分拆分为 ${activeBatch.length} 条继续…`);
+                            continue;
                         }
-                    }
-                    if (!attemptRes && activeBatch.length > 1) {
-                        activeBatch = [batch[0]];
-                        setProgress('本批拆分为单条来源继续尝试…');
-                        try {
-                            attemptRes = await runSingleAttempt(activeBatch, { escaped: false });
-                            lastErr = null;
-                        } catch (singleErr) {
-                            lastErr = singleErr;
-                            if (!active() || singleErr?.name === 'AbortError') throw singleErr;
-                            if (isRecoverableDecodeError(singleErr)) {
-                                setProgress('单条来源切换编码防拒答模式重试…');
-                                try {
-                                    attemptRes = await runSingleAttempt(activeBatch, { escaped: true });
-                                    lastErr = null;
-                                } catch (singleEscErr) {
-                                    lastErr = singleEscErr;
-                                    if (!active() || singleEscErr?.name === 'AbortError') throw singleEscErr;
-                                }
+                        if (activeBatch.length === 1 && isRecoverableDecodeError(err)) {
+                            setProgress('检测到模型拒答/格式异常，正在切换编码防拒答模式重试…');
+                            try {
+                                attemptRes = await runAttemptWithBackoff(activeBatch, { escaped: true });
+                                lastErr = null;
+                            } catch (escErr) {
+                                lastErr = escErr;
+                                if (!active() || escErr?.name === 'AbortError') throw escErr;
                             }
                         }
+                        break;
                     }
+                }
+                if (!lastErr && didCapacitySplit && attemptRes && !attemptRes.aborted) {
+                    const okTokens = estimateBatchTokens(activeBatch, { overheadTokens, perSourceOverheadTokens: 32 });
+                    const targetTokens = Math.max(Math.round(okTokens * 1.2), Math.round(effectiveInputTokens * 0.6));
+                    effectiveInputTokens = Math.max(2500, Math.min(effectiveInputTokens, targetTokens));
+                    effectiveMaxCount = Math.max(2, activeBatch.length);
                 }
                 if (lastErr) {
                     if (!regroup && lastErr?.code === 'MODEL_REFUSAL' && getSettings().skipRefusedSources === true) {
@@ -1508,10 +1598,11 @@ const wandActions = {
     async saveConfig(patch = {}) {
         const s = getSettings();
         const wasAutoHide = Boolean(s.autoHideCoveredFloors);
-        const allowed = ['enabled', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'hideUnresolvedLedger', 'autoHideCoveredFloors', 'showHaroFab', 'skipRefusedSources', 'includeTags', 'includeRegex', 'excludeTags', 'excludeRegex'];
+        const allowed = ['enabled', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'backfillBatchTokens', 'hideUnresolvedLedger', 'autoHideCoveredFloors', 'showHaroFab', 'skipRefusedSources', 'includeTags', 'includeRegex', 'excludeTags', 'excludeRegex'];
         for (const key of allowed) {
             if (patch[key] !== undefined) s[key] = patch[key];
         }
+        s.backfillBatchTokens = normalizeBackfillBatchTokens(s.backfillBatchTokens);
         if (typeof saveSettings === 'function') {
             try {
                 await saveSettings();

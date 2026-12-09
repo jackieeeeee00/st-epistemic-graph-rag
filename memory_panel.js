@@ -266,6 +266,10 @@ function backfillTabHtml(state = {}) {
     const inspector = state.inspector || {};
     const s = state.settings || {};
     const recentWindow = Number(s.recentWindowSize) || 16;
+    const rawBatchTokens = Number(s.backfillBatchTokens);
+    const backfillBatchTokens = Number.isFinite(rawBatchTokens) && rawBatchTokens > 0
+        ? Math.min(200000, Math.max(1500, Math.round(rawBatchTokens)))
+        : 0;
     const vectorEnabled = (state.vectorApi?.mode || 'disabled') !== 'disabled';
     const coveredFloorCount = Number(inspector.coveredFloorCount) || 0;
     const pluginHiddenCount = Number(inspector.pluginHiddenCount) || 0;
@@ -304,6 +308,17 @@ function backfillTabHtml(state = {}) {
         <button class="menu_button egm-btn-primary egm-btn-lg" data-action="start" type="button" ${!state.hasChat || state.running ? 'hidden' : ''}>开始提取旧记忆</button>
         <button class="menu_button egm-btn-stop egm-btn-lg" data-action="stop" type="button" ${state.running ? '' : 'hidden'}>停止提取</button>
       </div>
+
+      <section class="egm-settings-card" style="margin-top:14px;">
+        <h3 class="egm-section-title" style="margin-bottom:8px;">批量与 Token 预算</h3>
+        <label class="egm-field">
+          <span>单批输入 Token 预算（0 = 自动）</span>
+          <input class="text_pole" type="number" min="0" max="200000" step="1000" data-config-field="backfillBatchTokens" value="${escapeHtml(backfillBatchTokens)}" placeholder="0 = 自动（大模型最高 100000）">
+        </label>
+        <div class="egm-hint-text" style="margin-top:6px;font-size:12px;opacity:.78;">
+          填 0 按模型自动分批（主流大模型默认最高 10 万 tokens），也可手动输入 1500～200000；遇截断或限流会自动二分拆小并退避重试。
+        </div>
+      </section>
 
       <section class="egm-settings-card" style="margin-top:14px;">
         <h3 class="egm-section-title" style="margin-bottom:8px;display:flex;align-items:center;justify-content:space-between;">
@@ -846,6 +861,15 @@ async function saveSettingsFromPanel() {
     };
     const includeTagsEl = panel.querySelector('[data-config-field="includeTags"]');
     if (includeTagsEl) patch.includeTags = String(includeTagsEl.value || '');
+    const backfillBatchTokensEl = panel.querySelector('[data-config-field="backfillBatchTokens"]');
+    if (backfillBatchTokensEl) {
+        const rawBatch = Number(backfillBatchTokensEl.value);
+        const backfillBatchTokens = Number.isFinite(rawBatch) && rawBatch > 0
+            ? Math.min(200000, Math.max(1500, Math.round(rawBatch)))
+            : 0;
+        backfillBatchTokensEl.value = String(backfillBatchTokens);
+        patch.backfillBatchTokens = backfillBatchTokens;
+    }
     const includeRegexEl = panel.querySelector('[data-config-field="includeRegex"]');
     if (includeRegexEl) patch.includeRegex = String(includeRegexEl.value || '');
     const excludeTagsEl = panel.querySelector('[data-config-field="excludeTags"]');
@@ -1554,6 +1578,10 @@ export function refreshMemoryPanel() {
     syncField('recentWindowSize', Number(s.recentWindowSize) || 16);
     syncField('topK', Number(s.topK) || 8);
     syncField('maxPromptChars', Number(s.maxPromptChars) || 3200);
+    const rawSyncBatchTokens = Number(s.backfillBatchTokens);
+    syncField('backfillBatchTokens', Number.isFinite(rawSyncBatchTokens) && rawSyncBatchTokens > 0
+        ? Math.min(200000, Math.max(1500, Math.round(rawSyncBatchTokens)))
+        : 0);
     syncField('maskAbsentHistory', s.maskAbsentHistory !== false, true);
     syncField('hideUnresolvedLedger', Boolean(s.hideUnresolvedLedger), true);
     syncField('autoHideCoveredFloors', s.autoHideCoveredFloors !== false, true);

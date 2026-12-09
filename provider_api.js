@@ -264,22 +264,59 @@ async function runWithAbortAndTimeout(fn, { signal, timeoutMs, timeoutMessage })
     }
 }
 
-async function extractSafeErrorStatus(response) {
+function parseRetryAfterMs(response) {
+    try {
+        const raw = response?.headers?.get?.('Retry-After');
+        if (raw === null || raw === undefined) return undefined;
+        const trimmed = String(raw).trim();
+        if (!trimmed) return undefined;
+        const seconds = Number(trimmed);
+        if (Number.isFinite(seconds) && seconds >= 0) {
+            return Math.min(60000, Math.max(500, Math.round(seconds * 1000)));
+        }
+        const targetMs = Date.parse(trimmed);
+        if (Number.isFinite(targetMs)) {
+            const delta = targetMs - Date.now();
+            if (delta > 0) return Math.min(60000, Math.max(500, Math.round(delta)));
+        }
+    } catch { /* ignore header parse errors */ }
+    return undefined;
+}
+
+async function readErrorMeta(response) {
+    let tag = '';
+    let rawMessage = '';
     try {
         const text = await response.text();
-        if (!text || text.length > 16384) return '';
-        const parsed = JSON.parse(text);
-        const status = parsed?.error?.status ?? parsed?.error?.code;
-        if (typeof status === 'string' && /^[A-Z][A-Z0-9_]{1,40}$/.test(status)) {
-            return status;
+        if (text) {
+            const trimmed = text.trim();
+            if (trimmed.length <= 16384) {
+                try {
+                    const parsed = JSON.parse(trimmed);
+                    const status = parsed?.error?.status ?? parsed?.error?.code;
+                    if (typeof status === 'string' && /^[A-Z][A-Z0-9_]{1,40}$/.test(status)) {
+                        tag = status;
+                    }
+                    const msg = parsed?.error?.message ?? parsed?.message ?? parsed?.error;
+                    if (typeof msg === 'string' && msg.trim()) {
+                        rawMessage = msg.trim().slice(0, 500);
+                    }
+                } catch { /* non-JSON body */ }
+            }
+            if (!rawMessage) rawMessage = trimmed.slice(0, 500);
         }
-    } catch { /* ignore non-JSON or read errors */ }
-    return '';
+    } catch { /* ignore read errors */ }
+    return { tag, rawMessage };
 }
 
 async function buildHttpError(prefix, response) {
-    const tag = await extractSafeErrorStatus(response);
-    return new Error(`${prefix} (HTTP ${response.status}${tag ? ' ' + tag : ''})`);
+    const { tag, rawMessage } = await readErrorMeta(response);
+    const err = new Error(`${prefix} (HTTP ${response.status}${tag ? ' ' + tag : ''})`);
+    err.status = response.status;
+    const retryAfterMs = parseRetryAfterMs(response);
+    if (retryAfterMs !== undefined) err.retryAfterMs = retryAfterMs;
+    if (rawMessage) err.rawMessage = rawMessage;
+    return err;
 }
 
 function extractTextFromParts(content) {
@@ -355,7 +392,9 @@ function extractGoogleText(data) {
     }
 
     if (finishReason === 'MAX_TOKENS') {
-        throw new Error('模型输出达到上限被截断，未返回有效正文，请提高最大输出长度或缩小批次后重试');
+        const err = new Error('模型输出达到上限被截断，未返回有效正文，请提高最大输出长度或缩小批次后重试');
+        err.code = 'MAX_TOKENS';
+        throw err;
     }
 
     throw new Error('API 未返回文本');
@@ -607,6 +646,68 @@ export async function embedTexts(config, inputs, keyOverride, signal) {
 export async function embedText(config, text, keyOverride, signal) {
     const vectors = await embedTexts(config, [text], keyOverride, signal);
     return vectors ? vectors[0] : null;
+}
+
+export function detectProviderModelInfo(config = {}, ctx = {}) {
+    try {
+        const mode = config?.mode || 'tavern';
+        if (mode === 'openai-compatible') {
+            return {
+                model: String(config?.model || '').trim(),
+                maxContext: 0,
+            };
+        }
+        if (mode === 'profile') {
+            const profileId = String(config?.profileId || '').trim();
+            const profiles = ctx?.extensionSettings?.connectionManager?.profiles;
+            let found = null;
+            if (Array.isArray(profiles)) {
+                found = profiles.find(p => p && (p.id === profileId || p.name === profileId)) || null;
+            } else if (profiles && typeof profiles === 'object') {
+                found = profiles[profileId] || Object.values(profiles).find(p => p && (p.id === profileId || p.name === profileId)) || null;
+            }
+            const model = String(found?.model || found?.model_id || found?.api_model || '').trim();
+            const rawCtx = Number(found?.max_context ?? found?.maxContext ?? found?.context_length ?? 0);
+            return {
+                model,
+                maxContext: Number.isFinite(rawCtx) && rawCtx > 0 ? Math.floor(rawCtx) : 0,
+            };
+        }
+        const ccs = ctx?.chatCompletionSettings || {};
+        const source = String(ccs?.chat_completion_source || '').toLowerCase();
+        const sourceModelMap = {
+            openai: ccs?.openai_model,
+            claude: ccs?.claude_model,
+            makersuite: ccs?.google_model,
+            vertexai: ccs?.vertexai_model,
+            deepseek: ccs?.deepseek_model,
+            openrouter: ccs?.openrouter_model,
+            custom: ccs?.custom_model,
+        };
+        const model = String(
+            sourceModelMap[source] ||
+            ccs?.model ||
+            ccs?.openai_model ||
+            ccs?.claude_model ||
+            ccs?.google_model ||
+            ccs?.custom_model ||
+            ctx?.model ||
+            ''
+        ).trim();
+        let rawCtx = Number(ctx?.maxContext || 0);
+        if (!(rawCtx > 0) && typeof ctx?.getMaxContextSize === 'function') {
+            rawCtx = Number(ctx.getMaxContextSize() || 0);
+        }
+        if (!(rawCtx > 0)) {
+            rawCtx = Number(ccs?.openai_max_context || 0);
+        }
+        return {
+            model,
+            maxContext: Number.isFinite(rawCtx) && rawCtx > 0 ? Math.floor(rawCtx) : 0,
+        };
+    } catch {
+        return { model: '', maxContext: 0 };
+    }
 }
 
 export async function testProviderApi(kind, config, ctx = {}, keyOverride) {
