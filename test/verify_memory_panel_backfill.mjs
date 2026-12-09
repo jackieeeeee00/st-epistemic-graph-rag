@@ -111,6 +111,7 @@ assert.equal(summary, '1 楼未命中正文包含规则、1 楼排除后为空',
         chat,
         mode = 'gap',
         recentWindowSize = 16,
+        backfillBatchTokens = 0,
         includeTags = '',
         worldInfo = '',
         worldBookData = null,
@@ -126,6 +127,7 @@ assert.equal(summary, '1 楼未命中正文包含规则、1 楼排除后为空',
             'st-epistemic-graph-rag': {
                 enabled: true,
                 recentWindowSize,
+                backfillBatchTokens,
                 includeTags,
                 autoHideCoveredFloors: false,
                 skipRefusedSources: false,
@@ -253,7 +255,7 @@ assert.equal(summary, '1 楼未命中正文包含规则、1 楼排除后为空',
     assert.match(empty20Filtered.panelProgress, /4 楼未命中正文包含规则/, 'filtered 0-candidate progress includes skip diagnostics');
     assert.doesNotMatch(empty20Filtered.panelProgress, /没有绑定.*世界书|无世界书|所有楼层都在最近/, 'must not falsely claim no worldbook or all floors are recent');
 
-    // First backfill can batch four short old floors, followed by regular two-floor batches.
+    // Short old floors fit into a single token-budgeted batch instead of 4+2 fixed micro-batches.
     const chat22 = Array.from({ length: 22 }, (_, i) => ({
         is_user: i % 2 === 1,
         name: i % 2 === 1 ? '访客' : '林岚',
@@ -280,7 +282,7 @@ assert.equal(summary, '1 楼未命中正文包含规则、1 楼排除后为空',
             });
         },
     });
-    assert.deepEqual(firstBackfill.calls.map(call => [...call.prompt.matchAll(/^SOURCE \d+$/gm)].length), [4, 2]);
+    assert.deepEqual(firstBackfill.calls.map(call => [...call.prompt.matchAll(/^SOURCE \d+$/gm)].length), [6]);
     assert.equal(firstBackfill.graphInstance.facts.size, 6);
     assert.equal(firstBackfill.panelProgress, '回填完成；处理 6 个来源');
 
@@ -322,7 +324,8 @@ assert.equal(summary, '1 楼未命中正文包含规则、1 楼排除后为空',
     assert.equal(partial.calls.length, 0);
     assert.ok(partial.graphInstance.events.has('missing'));
 
-    const changedChat = Array.from({ length: 3 }, (_, i) => ({ name: '甲', is_system: true, mes: '甲拿走第' + i + '把钥匙。',
+    const pad = '记录细节。'.repeat(70);
+    const changedChat = Array.from({ length: 3 }, (_, i) => ({ name: '甲', is_system: true, mes: '甲拿走第' + i + '把钥匙。' + pad,
         extra: { ta_big_summary_v1: { batch: 'batch' + i, floor: i } } }));
     const allRefs = changedChat.map((m, i) => [i, backfill.floorStamp(m)]);
     const changedBook = { entries: changedChat.map((m, i) => ({ content: m.mes,
@@ -339,9 +342,9 @@ assert.equal(summary, '1 楼未命中正文包含规则、1 楼排除后为空',
     };
     const reply = opts => JSON.stringify({ items: [...opts.prompt.matchAll(/SOURCE (\d+)\n([^\n]+)/g)].map(([, index, line]) => ({
         source: Number(index), storyTime: '第一天', participants: ['甲'],
-        facts: [{ id: 'key', content: line, quote: line }], grants: [{ npcId: '甲', factId: 'key', sourceType: 'ACTOR', quote: line }],
+        facts: [{ id: 'key', content: line.slice(0, 24), quote: line.slice(0, 24) }], grants: [{ npcId: '甲', factId: 'key', sourceType: 'ACTOR', quote: line.slice(0, 24) }],
     })) });
-    const regroupOptions = { chat: changedChat, mode: 'book', worldInfo: 'Original', worldBookData: changedBook, setupGraph: setupOld };
+    const regroupOptions = { chat: changedChat, mode: 'book', backfillBatchTokens: 2000, worldInfo: 'Original', worldBookData: changedBook, setupGraph: setupOld };
     const interrupted = await runSmartBackfill({ ...regroupOptions, expectedError: /simulated disconnect/,
         handler(opts, n) { if (n >= 2) throw Error('simulated disconnect'); return reply(opts); } });
     assert.equal(interrupted.graphInstance.facts.size, 2);
