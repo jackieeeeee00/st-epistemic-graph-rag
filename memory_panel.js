@@ -785,7 +785,7 @@ function triggerJsonDownload(filename, jsonText) {
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.download = filename || 'epistemic-graph-backup.json';
+    link.download = filename || '哈罗记忆库_备份.json';
     document.body.appendChild(link);
     link.click();
     link.remove();
@@ -1353,7 +1353,7 @@ async function handleClick(event) {
             const res = await actions.exportGraphFile({ includeEmbeddings: false });
             if (!res?.json) throw new Error('导出结果为空');
             triggerJsonDownload(res.filename, res.json);
-            setNotice(`✓ 已导出：${res.filename || 'epistemic-graph-backup.json'}`, 'ok');
+            setNotice(`✓ 已导出：${res.filename || '哈罗记忆库_备份.json'}`, 'ok');
         } else if (action === 'importFile') {
             root()?.querySelector('[data-wb="importFileInput"]')?.click();
             return;

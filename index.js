@@ -10,7 +10,7 @@ import {
 import { GraphStorage } from './db_store.js';
 import { EmbeddingService } from './embedding_service.js';
 import { LongTermEpistemicGraph } from './long_term_graph_rag.js';
-import { importGraphJson as importGraphJsonImpl, exportGraphJson as exportGraphJsonImpl } from './graph_io.js';
+import { importGraphJson as importGraphJsonImpl, exportGraphJson as exportGraphJsonImpl, buildExportFilename } from './graph_io.js';
 import {
     summaryBook,
     planSources,
@@ -19,6 +19,7 @@ import {
     updateCoverage,
     extractionRules,
     extractQueryFloorText,
+    extractAssistantStoryText,
     describeAssistantStoryBody,
     filterConvertedArchive,
     extractJsonPayload,
@@ -484,6 +485,66 @@ function buildCleanQuery(chat, floors, npc, isSceneMode = false, storyFilter = n
     return joined.length > 1500 ? joined.slice(-1500) : joined;
 }
 
+const STRUCTURED_STATUS_PANEL_RE = /<(?:magazine_status|status|hud|panel|location_bar|char_status)\b[^>]*>[\s\S]*?<\/(?:magazine_status|status|hud|panel|location_bar|char_status)>/gi;
+
+export function buildStructuredQuery(chat, floors, npc, isSceneMode = false, storyFilter = null) {
+    const filter = storyFilter || currentStoryFilter();
+    let userQuery = '';
+    let contextQuery = '';
+    for (let i = chat.length - 1; i >= 0; i--) {
+        const m = chat[i];
+        if (!m || m.is_system) continue;
+        const floor = Array.isArray(floors) ? floors[i] : i;
+        if (!isSceneMode && npc && isKnownAbsent(npc, floor)) continue;
+        if (m.is_user && !userQuery) {
+            const resolved = extractQueryFloorText(m, filter);
+            const cleaned = String(resolved?.text || '').replace(/^[\s\r\n]+/, '').trim();
+            if (cleaned) {
+                userQuery = cleaned.length > 600 ? cleaned.slice(-600) : cleaned;
+            }
+        } else if (!m.is_user && !contextQuery) {
+            const resolved = extractQueryFloorText(m, filter);
+            const stripped = String(resolved?.text || '').replace(STRUCTURED_STATUS_PANEL_RE, '').trim();
+            if (stripped) {
+                contextQuery = stripped.length > 400 ? stripped.slice(-400) : stripped;
+            }
+        }
+        if (userQuery && contextQuery) break;
+    }
+    const combinedText = [contextQuery, userQuery].filter(Boolean).join('\n');
+    return { userQuery, contextQuery, combinedText };
+}
+
+export function computeVisibleFullFloors(chat, precomputedFloors, rawChat, cutoff, resolvedNpc, isSceneMode, settings, targetGraph = graph) {
+    const visibleFullFloors = new Set();
+    if (!Array.isArray(chat) || chat.length === 0) return visibleFullFloors;
+    const resolvedTargetNpc = resolvedNpc && targetGraph?.resolveNpcId ? targetGraph.resolveNpcId(resolvedNpc) : resolvedNpc;
+    for (let i = 0; i < chat.length; i++) {
+        const m = chat[i];
+        if (!m) continue;
+        const floorIdx = Array.isArray(precomputedFloors) ? precomputedFloors[i] : i;
+        if (floorIdx == null || floorIdx < 0) continue;
+        if (i < cutoff && targetGraph?.isCoveredFloor?.(floorIdx, m, rawChat)) continue;
+        if (m.is_system || rawChat?.[floorIdx]?.is_system) continue;
+        if (!isSceneMode && settings?.maskAbsentHistory && resolvedTargetNpc) {
+            const absent = typeof targetGraph?.isKnownAbsent === 'function'
+                ? targetGraph.isKnownAbsent(resolvedTargetNpc, floorIdx)
+                : (() => {
+                    const present = targetGraph?.messagePresence?.get(floorIdx);
+                    return Boolean(present?.size > 0 && !present.has(resolvedTargetNpc));
+                })();
+            if (absent) continue;
+        }
+        const isCompressedSummaryFloor = Boolean(
+            (m.extra?.transam_history_window?.compact && m.mes === m.extra.transam_history_window.compact) ||
+            (!m.is_user && /<(?:ta|tw)_record\b/i.test(m.mes || '') && !extractAssistantStoryText(m.mes || '').text.trim())
+        );
+        if (isCompressedSummaryFloor) continue;
+        visibleFullFloors.add(floorIdx);
+    }
+    return visibleFullFloors;
+}
+
 function resolveSceneNpcs(rawChat) {
     const picked = new Set();
     for (let i = rawChat.length - 1; i >= 0 && picked.size < 4; i--) {
@@ -552,7 +613,14 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
         : (rawChat.length || totalMessages);
     const retrievalMsgId = type === 'continue' ? targetFloor : Math.max(0, targetFloor - 1);
 
+    const recentWindow = Math.max(4, Number(s.recentWindowSize) || 16);
+    const rawCutoff = Math.max(0, totalMessages - recentWindow);
+    const cutoff = s.steppedWindow ? Math.floor(rawCutoff / 6) * 6 : rawCutoff;
+    const isolationMode = s.isolationMode === 'cache_friendly' ? 'cache_friendly' : 'strict';
+
     const queryText = buildCleanQuery(chat, precomputedFloors, resolvedNpc, isSceneMode, currentStoryFilter(s));
+    const querySpec = buildStructuredQuery(chat, precomputedFloors, resolvedNpc, isSceneMode, currentStoryFilter(s));
+    const visibleFullFloors = computeVisibleFullFloors(chat, precomputedFloors, rawChat, cutoff, resolvedNpc, isSceneMode, s, graph);
     const topK = Number(s.topK) || 8;
     const maxPromptChars = Number(s.maxPromptChars) || 3200;
 
@@ -562,13 +630,21 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
 
     if (isSceneMode) {
         const sceneNpcs = resolveSceneNpcs(rawChat);
-        scenePrompt = await graph.buildSceneEpistemicPrompt(sceneNpcs, retrievalMsgId, queryText, { topK, maxPromptChars });
+        scenePrompt = await graph.buildSceneEpistemicPrompt(sceneNpcs, retrievalMsgId, queryText, {
+            topK,
+            maxPromptChars,
+            visibleFullFloors,
+            querySpec,
+            userName: context?.name1 || ''
+        });
     } else {
         const res = await graph.retrieveContextForNpc({
             npcId: resolvedNpc,
             queryText,
+            querySpec,
             currentMsgId: retrievalMsgId,
-            topK
+            topK,
+            visibleFullFloors
         });
         activeFacts = res.activeFacts;
         historicalFacts = res.historicalFacts;
@@ -583,11 +659,6 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
         const mes = narrativeText(chat[i]);
         if (mes !== chat[i]?.mes) chat[i] = { ...chat[i], mes };
     }
-
-    const recentWindow = Math.max(4, Number(s.recentWindowSize) || 16);
-    const rawCutoff = Math.max(0, totalMessages - recentWindow);
-    const cutoff = s.steppedWindow ? Math.floor(rawCutoff / 6) * 6 : rawCutoff;
-    const isolationMode = s.isolationMode === 'cache_friendly' ? 'cache_friendly' : 'strict';
 
     if (!isSceneMode) {
         graph.restrictSceneDetails(chat, resolvedNpc, {
@@ -1955,9 +2026,13 @@ const wandActions = {
         return { ...(res || { status: 'skipped' }), ok: false, noticeKind: 'muted', message: '未执行旧向量认领。' };
     },
     exportGraphFile({ includeEmbeddings = false } = {}) {
-        const chatId = currentChatId() || 'epistemic-graph';
+        const ctx = getContext();
+        const isGroup = Boolean(ctx?.groupId);
+        const groupName = isGroup ? (ctx?.groups?.find(g => String(g?.id) === String(ctx.groupId))?.name || '') : '';
+        const characterName = !isGroup ? (ctx?.name2 || ctx?.characters?.[ctx?.characterId]?.name || '') : '';
+        const chatId = currentChatId();
         return {
-            filename: `${chatId.replace(/[^A-Za-z0-9_.-]/g, '_')}.json`,
+            filename: buildExportFilename({ chatId, characterName, groupName, isGroup }),
             json: exportGraphJson({ includeEmbeddings })
         };
     },
@@ -2301,12 +2376,20 @@ function bindPanel() {
         if (!isSceneMode && !npc) { $('#eg_output').text('无法确定发言角色：打开一个角色聊天，或改为手动指定。'); return; }
         const history = chat.slice();
         const floors = graph.sourceFloors(history, chat);
+        const recentWindow = Math.max(4, Number(s.recentWindowSize) || 16);
+        const rawCutoff = Math.max(0, history.length - recentWindow);
+        const cutoff = s.steppedWindow ? Math.floor(rawCutoff / 6) * 6 : rawCutoff;
+        const visibleFullFloors = computeVisibleFullFloors(history, floors, chat, cutoff, resolvedNpc, isSceneMode, s, graph);
         if (isSceneMode) {
             const sceneNpcs = resolveSceneNpcs(chat);
             const query = buildCleanQuery(history, floors, '', true, currentStoryFilter(s));
+            const querySpec = buildStructuredQuery(history, floors, '', true, currentStoryFilter(s));
             const scenePrompt = await graph.buildSceneEpistemicPrompt(sceneNpcs, chat.length, query, {
                 topK: Number(s.topK) || 8,
-                maxPromptChars: Number(s.maxPromptChars) || 3200
+                maxPromptChars: Number(s.maxPromptChars) || 3200,
+                visibleFullFloors,
+                querySpec,
+                userName: ctx?.name1 || ''
             });
             $('#eg_output').text(
                 scenePrompt
@@ -2323,8 +2406,14 @@ function bindPanel() {
             isolationMode: s.isolationMode || 'strict',
             steppedWindow: Boolean(s.steppedWindow)
         });
+        const querySpec = buildStructuredQuery(history, floors, resolvedNpc, false, currentStoryFilter(s));
         const res = await graph.retrieveContextForNpc({
-            npcId: resolvedNpc, queryText: query, currentMsgId: chat.length, topK: Number(s.topK) || 8
+            npcId: resolvedNpc,
+            queryText: query,
+            querySpec,
+            currentMsgId: chat.length,
+            topK: Number(s.topK) || 8,
+            visibleFullFloors
         });
         if (!res.activeFacts.length && !res.historicalFacts.length) {
             $('#eg_output').text(graph.perspectiveFor(resolvedNpc) + '\n当前没有可召回的事实。');
