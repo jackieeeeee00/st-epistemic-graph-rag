@@ -1,4 +1,4 @@
-import { generateSummary } from './provider_api.js';
+import { generateSummary, buildBackfillSystemPrompt } from './provider_api.js';
 import { extractLastJsonPayload } from './backfill.js';
 
 const CONSOLIDATION_SYSTEM_PROMPT = [
@@ -53,6 +53,7 @@ export async function runBatchEpisodeConsolidation({
     visibleFullFloors = null,
     currentMsgId = Infinity,
     providerSettings = { mode: 'tavern' },
+    ctx = {},
     onProgress = null,
     signal = null
 } = {}) {
@@ -69,6 +70,7 @@ export async function runBatchEpisodeConsolidation({
     let foldedFactsCount = 0;
     let skippedCount = 0;
     const errors = [];
+    const createdEpisodes = [];
 
     for (let i = 0; i < groups.length; i++) {
         if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
@@ -97,13 +99,20 @@ export async function runBatchEpisodeConsolidation({
         ].join('\n');
 
         try {
+            const systemPrompt = typeof buildBackfillSystemPrompt === 'function'
+                ? buildBackfillSystemPrompt(CONSOLIDATION_SYSTEM_PROMPT, {
+                    mode: providerSettings?.mode,
+                    customSystemPrefix: providerSettings?.customSystemPrefix
+                })
+                : CONSOLIDATION_SYSTEM_PROMPT;
             const rawText = await requestWithBackoff(
                 () => generateSummary(providerSettings, {
-                    systemPrompt: CONSOLIDATION_SYSTEM_PROMPT,
+                    systemPrompt,
                     prompt,
                     responseLength: 600,
-                    timeoutMs: 60000
-                }, {}, undefined, signal),
+                    timeoutMs: 60000,
+                    signal
+                }, ctx),
                 signal
             );
             const parsed = extractLastJsonPayload(rawText);
@@ -123,6 +132,7 @@ export async function runBatchEpisodeConsolidation({
             if (ep) {
                 consolidatedCount++;
                 foldedFactsCount += ep.childFactIds?.length || 0;
+                createdEpisodes.push(ep);
             } else {
                 skippedCount++;
             }
@@ -130,6 +140,22 @@ export async function runBatchEpisodeConsolidation({
             if (err?.name === 'AbortError' || signal?.aborted) throw err;
             skippedCount++;
             errors.push(`分组 ${group.floorRange[0]}~${group.floorRange[1]} 整理失败：${err?.message || String(err)}`);
+        }
+    }
+
+    if (createdEpisodes.length > 0 && graph.embedder?.enabled !== false && typeof graph.embedder?.embedText === 'function') {
+        for (const ep of createdEpisodes) {
+            if (signal?.aborted) break;
+            if (ep.embedding) continue;
+            try {
+                const vec = await graph.embedder.embedText(ep.content);
+                if (vec && graph.facts.has(ep.id)) {
+                    ep.embedding = new Float32Array(vec);
+                    ep.embeddingSpace = graph.embedder?.spaceId ?? null;
+                }
+            } catch {
+                // 单条向量补齐失败静默降级，不中断批量合并
+            }
         }
     }
 

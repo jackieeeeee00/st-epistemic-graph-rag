@@ -435,7 +435,7 @@ async function runTests() {
         console.log('[PASS] 5. episode_consolidator mock batch + memory_panel expand/unconsolidate click path');
     }
 
-    // 6. 随正文通道冷却机制（连续 2 次未吐自动加入 consolidationCooldownKeys）
+    // 6. 随正文通道冷却机制 + mode:'tavern' ctx.generateRaw 透传 + switchSwipeBranch 跨楼大事件快照恢复
     {
         const g = new LongTermEpistemicGraph(dummyEmbedder);
         g._lastPromptedConsolidationKey = '甲:ACTOR::0::1~4';
@@ -447,7 +447,106 @@ async function runTests() {
             g.consolidationCooldownKeys.add(g._lastPromptedConsolidationKey);
         }
         assert.equal(g.consolidationCooldownKeys.has(g._lastPromptedConsolidationKey), true);
-        console.log('[PASS] 6. Inline consolidation 2-miss auto-cooldown');
+
+        // 6a. mode: 'tavern' with mock ctx.generateRaw + signal
+        const gTav = new LongTermEpistemicGraph(dummyEmbedder);
+        await gTav.ingestEvent({
+            event: { id: 'ev_tav', messageId: 1, timestamp: '第1天', location: '酒馆', participants: ['甲'] },
+            facts: [
+                { id: 't1', content: '甲在酒馆吧台点了一杯黑麦威士忌。', entities: ['甲'] },
+                { id: 't2', content: '甲向酒保打听旧码头的航线。', entities: ['甲'] },
+                { id: 't3', content: '酒保递给甲一张泛黄的航图。', entities: ['甲'] },
+                { id: 't4', content: '甲收起航图起身离开酒馆。', entities: ['甲'] }
+            ],
+            epistemicGrants: ['t1', 't2', 't3', 't4'].map(fid => ({ npcId: '甲', factId: fid, sourceType: 'ACTOR' }))
+        });
+        let capturedRawArgs = null;
+        const mockCtx = {
+            generateRaw: async (opts) => {
+                capturedRawArgs = opts;
+                return JSON.stringify({
+                    summary: '第1天甲在酒馆点酒并向酒保打听旧码头航线，拿到泛黄航图后离开。',
+                    timeRange: '第1天',
+                    location: '酒馆',
+                    keywords: ['航图', '酒馆']
+                });
+            }
+        };
+        const ac = new AbortController();
+        const tavRes = await runBatchEpisodeConsolidation({
+            graph: gTav,
+            currentMsgId: 20,
+            providerSettings: { mode: 'tavern' },
+            ctx: mockCtx,
+            signal: ac.signal
+        });
+        assert.equal(tavRes.consolidatedCount, 1);
+        assert.ok(capturedRawArgs && typeof capturedRawArgs.prompt === 'string' && capturedRawArgs.prompt.includes('黑麦威士忌'));
+        assert.ok(typeof capturedRawArgs.systemPrompt === 'string' && capturedRawArgs.systemPrompt.length > 0);
+        assert.equal(capturedRawArgs.responseLength, 600);
+
+        // Verify AbortSignal passed into generateSummary cancels pending tavern call cleanly
+        const acAbort = new AbortController();
+        const gAbort = new LongTermEpistemicGraph(dummyEmbedder);
+        await gAbort.ingestEvent({
+            event: { id: 'ev_ab', messageId: 1, timestamp: '第1天', location: '酒馆', participants: ['甲'] },
+            facts: [
+                { id: 'ab1', content: '甲在酒馆点酒。', entities: ['甲'] },
+                { id: 'ab2', content: '甲打听航线。', entities: ['甲'] },
+                { id: 'ab3', content: '酒保递出航图。', entities: ['甲'] },
+                { id: 'ab4', content: '甲收起航图。', entities: ['甲'] }
+            ],
+            epistemicGrants: ['ab1', 'ab2', 'ab3', 'ab4'].map(fid => ({ npcId: '甲', factId: fid, sourceType: 'ACTOR' }))
+        });
+        acAbort.abort();
+        await assert.rejects(
+            () => runBatchEpisodeConsolidation({
+                graph: gAbort,
+                currentMsgId: 20,
+                providerSettings: { mode: 'tavern' },
+                ctx: mockCtx,
+                signal: acAbort.signal
+            }),
+            /AbortError|aborted|取消/i
+        );
+
+        // 6b. switchSwipeBranch 跨楼大事件：第 25 楼随正文合并 [10, 12] -> 切到 swipe 2 自动解折 -> 切回 swipe 1 无损恢复
+        const gSw = new LongTermEpistemicGraph(dummyEmbedder);
+        await gSw.ingestEvent({
+            event: { id: 'ev_10', messageId: 10, timestamp: '第1天', location: '书房', participants: ['甲'] },
+            facts: [{ id: 's10', content: '甲在书房打开木盒。', entities: ['甲'] }],
+            epistemicGrants: [{ npcId: '甲', factId: 's10', sourceType: 'ACTOR' }]
+        });
+        await gSw.ingestEvent({
+            event: { id: 'ev_12', messageId: 12, timestamp: '第1天', location: '书房', participants: ['甲'] },
+            facts: [{ id: 's12', content: '甲取出木盒里的铜钥匙。', entities: ['甲'] }],
+            epistemicGrants: [{ npcId: '甲', factId: 's12', sourceType: 'ACTOR' }]
+        });
+        await gSw.ingestEvent({
+            event: { id: 'ev_25', messageId: 25, timestamp: '第2天', location: '走廊', participants: ['甲'] },
+            facts: [{ id: 's25', content: '甲在走廊停下脚步。', entities: ['甲'] }],
+            epistemicGrants: [{ npcId: '甲', factId: 's25', sourceType: 'ACTOR' }]
+        });
+        const epCross = gSw.applyEpisodeConsolidation({
+            childIds: ['s10', 's12'],
+            summary: '第1天甲在书房打开木盒并取出里面的铜钥匙。',
+            createdAtMsgId: 25
+        });
+        assert.ok(epCross);
+        assert.equal(gSw.facts.get('s10').consolidatedInto, epCross.id);
+
+        gSw.switchSwipeBranch(25, '1', '2');
+        assert.equal(gSw.facts.has(epCross.id), false, 'Switching away from swipe 1 must unconsolidate cross-floor episode');
+        assert.equal(gSw.facts.get('s10').consolidatedInto, null);
+        assert.equal(gSw.facts.get('s12').consolidatedInto, null);
+
+        assert.equal(gSw.switchSwipeBranch(25, '2', '1'), true);
+        assert.equal(gSw.facts.has(epCross.id), true, 'Switching back to swipe 1 must restore cross-floor episode');
+        assert.equal(gSw.facts.get('s10').consolidatedInto, epCross.id);
+        assert.equal(gSw.facts.get('s12').consolidatedInto, epCross.id);
+        assert.ok(gSw.knowledgeEdges.get('甲').has(epCross.id));
+
+        console.log('[PASS] 6. Inline cooldown + mode:tavern ctx.generateRaw/signal + switchSwipeBranch cross-floor episode restore');
     }
 
     console.log('=== verify_episode_consolidation: ALL PASSED ===');

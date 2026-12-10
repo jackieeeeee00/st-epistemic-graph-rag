@@ -2093,6 +2093,7 @@ const wandActions = {
                 graph: staged,
                 currentMsgId,
                 providerSettings: s.summaryApi,
+                ctx,
                 onProgress
             });
             if (result.consolidatedCount > 0) {

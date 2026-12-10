@@ -2945,7 +2945,7 @@ export class LongTermEpistemicGraph {
         const snapFacts = [];
         const snapFactIds = new Set();
         for (const [fId, fact] of this.facts) {
-            if (snapEventIds.has(fact.eventId) || (!this.events.get(fact.eventId)?.backfill && fact.messageId === floorIndex)) {
+            if (snapEventIds.has(fact.eventId) || (!this.events.get(fact.eventId)?.backfill && fact.messageId === floorIndex) || (fact.isEpisode && fact.createdAtMsgId === floorIndex)) {
                 snapFactIds.add(fId);
                 snapFacts.push([fId, { ...fact }]);
             }
