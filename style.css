@@ -547,6 +547,17 @@
     background: var(--egm-card);
 }
 
+.egm-memory-card.is-core {
+    border-color: rgba(245, 196, 81, 0.55);
+    background: linear-gradient(135deg, rgba(245, 196, 81, 0.08), var(--egm-card) 60%);
+}
+
+.egm-btn-core.is-active {
+    border-color: rgba(245, 196, 81, 0.6);
+    background: rgba(245, 196, 81, 0.16);
+    color: #f5c451;
+}
+
 .egm-memory-main {
     min-width: 0;
     flex: 1 1 auto;
