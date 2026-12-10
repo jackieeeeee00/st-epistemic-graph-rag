@@ -1,7 +1,15 @@
 import assert from 'node:assert/strict';
+import vm from 'node:vm';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
+import * as backfill from '../backfill.js';
+import * as ghostHide from '../ghost_hide.js';
+import * as backendSync from '../backend_sync.js';
+import * as providerApi from '../provider_api.js';
+import * as worldbookSeed from '../worldbook_seed.js';
+import { EmbeddingService } from '../embedding_service.js';
+import { LongTermEpistemicGraph } from '../long_term_graph_rag.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -93,4 +101,275 @@ const testDiag = {
 const summary = formatBackfillSkipSummary(testDiag);
 assert.equal(summary, '1 楼未命中正文包含规则、1 楼排除后为空', 'formatBackfillSkipSummary works as expected');
 
-console.log('[PASS] verify_memory_panel_backfill: 4 persisted fields, preview raw/text/reason, skip diagnostics, and panel contracts');
+// 3. Integration: startBackfill 0-candidate accurate explanation vs normal path
+{
+    const vmSource = indexSrc
+        .replace(/^import[\s\S]*?;\r?\n/gm, '')
+        .replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)/g, '');
+
+    async function runSmartBackfill({
+        chat,
+        mode = 'gap',
+        recentWindowSize = 16,
+        backfillBatchTokens = 0,
+        includeTags = '',
+        worldInfo = '',
+        worldBookData = null,
+        handler = null,
+        setupGraph = null,
+        expectedError = null,
+    }) {
+        const calls = [];
+        const progressLog = [];
+        let lastProgressDom = '';
+        let panelStateGetter = null;
+        const settings = {
+            'st-epistemic-graph-rag': {
+                enabled: true,
+                recentWindowSize,
+                backfillBatchTokens,
+                includeTags,
+                autoHideCoveredFloors: false,
+                skipRefusedSources: false,
+                summaryApi: { mode: 'tavern' },
+            },
+        };
+        const context = {
+            chatId: 'bf-empty-reason-chat',
+            name2: '林岚',
+            characters: [{ name: '林岚' }],
+            chat,
+            chatMetadata: worldInfo ? { world_info: worldInfo } : {},
+            loadWorldInfo: async (name) => (name === worldInfo ? worldBookData : null),
+            saveMetadata: async () => {},
+            saveChat: async () => {},
+        };
+        const graphInstance = new LongTermEpistemicGraph(new EmbeddingService({ enableRemoteVector: false }));
+        let readyPromise;
+        function jquery(arg) {
+            if (typeof arg === 'function') {
+                readyPromise = Promise.resolve().then(arg);
+                return;
+            }
+            return {
+                length: 0,
+                on() { return this; },
+                val() { return this; },
+                text(val) {
+                    if (arg === '#eg_backfill_progress' && typeof val === 'string') {
+                        lastProgressDom = val;
+                        progressLog.push(val);
+                    }
+                    return this;
+                },
+                prop() { return false; },
+                attr() { return this; },
+                insertAdjacentHTML() {},
+            };
+        }
+        const sandbox = {
+            ...backfill,
+            ...ghostHide,
+            ...backendSync,
+            ...providerApi,
+            ...worldbookSeed,
+            generateSummary: async (_cfg, opts) => {
+                calls.push(opts);
+                if (!handler) throw new Error('unexpected model call');
+                return handler(opts, calls.length);
+            },
+            mountMemoryWand: (actions) => { panelStateGetter = actions.getState; return true; },
+            refreshMemoryPanel: () => {},
+            openMemoryCenter: () => true,
+            toggleMemoryCenter: () => true,
+            isMemoryCenterOpen: () => false,
+            createHaroFab: () => ({ mount: () => true, unmount: () => {}, setVisible: () => {}, sync: () => {} }),
+            ensureDisplayHideRegex: () => false,
+            importGraphJson: async () => ({}),
+            exportGraphJson: () => '{}',
+            console, URL, Map, Set, JSON, Math, Number, Array, String, Boolean, Promise, RegExp, Object, Error,
+            setTimeout: () => 0,
+            clearTimeout: () => {},
+            toastr: undefined,
+            document: { getElementById: () => null, querySelector: () => null },
+            jQuery: jquery,
+            extension_settings: settings,
+            eventSource: { on: () => {} },
+            event_types: { CHAT_CHANGED: 'chat_changed' },
+            extension_prompt_types: { IN_CHAT: 1 },
+            setExtensionPrompt: () => {},
+            saveSettings: async () => {},
+            saveSettingsDebounced: () => {},
+            getContext: () => context,
+            GraphStorage: class {
+                async loadGraph() { return null; }
+                async saveGraph() {}
+                async saveGraphWithUid() {}
+                async loadGraphByMeta() { return null; }
+                async deleteGraph() {}
+            },
+            EmbeddingService,
+            LongTermEpistemicGraph: class extends LongTermEpistemicGraph {
+                constructor() { return graphInstance; }
+            },
+        };
+        vm.createContext(sandbox);
+        vm.runInContext(vmSource, sandbox);
+        await readyPromise;
+        await setupGraph?.(graphInstance);
+        if (expectedError) await assert.rejects(sandbox.startBackfill(mode), expectedError);
+        else await sandbox.startBackfill(mode);
+        const panelState = panelStateGetter ? panelStateGetter() : null;
+        return { calls, lastProgressDom, progressLog, panelProgress: panelState?.progress || '', graphInstance };
+    }
+
+    // 3a. 10 floors <= recentWindowSize(16): 0 candidates, 0 model calls, accurate message with recent 16 floors
+    const chat10 = Array.from({ length: 10 }, (_, i) => ({
+        is_user: i % 2 === 1,
+        name: i % 2 === 1 ? '访客' : '林岚',
+        mes: `第${i}楼剧情内容。`,
+    }));
+    const empty10 = await runSmartBackfill({ chat: chat10, recentWindowSize: 16 });
+    assert.equal(empty10.calls.length, 0, '0-candidate smart backfill must not call summary model');
+    assert.equal(empty10.lastProgressDom, empty10.panelProgress, 'drawer and panel progress stay synced');
+    assert.match(empty10.panelProgress, /暂无可提取的旧记忆来源/, '0-candidate progress explains empty source list');
+    assert.match(empty10.panelProgress, /设置为保留最近 16 楼原文/, '0-candidate progress states recent N-floor reserve setting');
+    assert.doesNotMatch(empty10.panelProgress, /回填完成；处理 0 个来源/, 'must not show misleading 0-source completion');
+    assert.doesNotMatch(empty10.panelProgress, /所有楼层都在最近|全部.*最近|没有绑定.*世界书|无世界书/, 'must not overclaim');
+
+    // 3b. 20 floors > recentWindowSize(16), bound summary book with 0 valid entries, and outside-window floors skipped by includeTags
+    const chat20Filtered = Array.from({ length: 20 }, (_, i) => ({
+        is_user: false,
+        name: '林岚',
+        mes: `<ta_status>{"turn":${i}}</ta_status>没有正文标签的回复${i}`,
+    }));
+    const empty20Filtered = await runSmartBackfill({
+        chat: chat20Filtered,
+        recentWindowSize: 16,
+        includeTags: 'story',
+        worldInfo: 'BoundBook',
+        worldBookData: { entries: {} },
+    });
+    assert.equal(empty20Filtered.calls.length, 0, 'filtered 0-candidate smart backfill must not call summary model');
+    assert.match(empty20Filtered.panelProgress, /设置为保留最近 16 楼原文/, 'filtered 0-candidate progress includes recent N-floor reserve setting');
+    assert.match(empty20Filtered.panelProgress, /4 楼未命中正文包含规则/, 'filtered 0-candidate progress includes skip diagnostics');
+    assert.doesNotMatch(empty20Filtered.panelProgress, /没有绑定.*世界书|无世界书|所有楼层都在最近/, 'must not falsely claim no worldbook or all floors are recent');
+
+    // Short old floors fit into a single token-budgeted batch instead of 4+2 fixed micro-batches.
+    const chat22 = Array.from({ length: 22 }, (_, i) => ({
+        is_user: i % 2 === 1,
+        name: i % 2 === 1 ? '访客' : '林岚',
+        mes: `第${i}楼：林岚检查了编号K${i}的钥匙。`,
+    }));
+    const firstBackfill = await runSmartBackfill({
+        chat: chat22,
+        recentWindowSize: 16,
+        handler: async (opts) => {
+            const matches = [...opts.prompt.matchAll(/SOURCE (\d+)\n([\s\S]*?)(?=\n\nSOURCE \d+\n|$)/g)];
+            return JSON.stringify({
+                items: matches.map((m) => {
+                    const idx = Number(m[1]);
+                    const line = m[2].trim();
+                    const floor = line.match(/第(\d+)楼/)?.[1] || String(idx);
+                    return {
+                        source: idx,
+                        storyTime: `第1天·第${floor}楼`,
+                        facts: [{ id: `f${idx}`, content: `林岚在第${floor}楼检查了钥匙。`, quote: line.slice(0, 24) }],
+                        participants: ['林岚'],
+                        grants: [{ npcId: '林岚', factId: `f${idx}`, sourceType: 'ACTOR', quote: line.slice(0, 24) }],
+                    };
+                }),
+            });
+        },
+    });
+    assert.deepEqual(firstBackfill.calls.map(call => [...call.prompt.matchAll(/^SOURCE \d+$/gm)].length), [6]);
+    assert.equal(firstBackfill.graphInstance.facts.size, 6);
+    assert.equal(firstBackfill.panelProgress, '回填完成；处理 6 个来源');
+
+    for (const worldInfo of ['', 'Original', 'Other']) {
+        const oldId = 'eg-backfill:["book","Original","old",0]:0';
+        const result = await runSmartBackfill({
+            chat: chat22, worldInfo, worldBookData: { entries: {} }, expectedError: /原总结世界书/,
+            setupGraph(graph) {
+                graph.events.set(oldId, { id: oldId, backfill: { book: 'Original', refs: [[0, 'stamp']] } });
+                graph.facts.set('remembered', { id: 'remembered', eventId: oldId });
+            },
+        });
+        assert.equal(result.calls.length, 0);
+        assert.match(result.panelProgress, /原总结世界书/);
+        assert.ok(result.graphInstance.facts.has('remembered'));
+        assert.ok(result.graphInstance.events.has(oldId));
+    }
+
+    const bookChat = [{ is_system: true, name: '甲', mes: '钥匙收在书房。',
+        extra: { ta_big_summary_v1: { batch: 'kept', floor: 0 } } }];
+    const refs = [[0, backfill.floorStamp(bookChat[0])]];
+    const worldBookData = { entries: { 0: { content: '书房有钥匙。',
+        extra: { ta_big_summary_v1: { batch: 'kept', index: 0, source: refs } } } } };
+    const [currentSource] = backfill.planSources({ chat: bookChat, chatId: 'chat', chatMetadata: { world_info: 'Original' } },
+        'Original', worldBookData, true);
+    const saveCurrent = graph => graph.events.set(currentSource.key, {
+        id: currentSource.key, backfill: { book: 'Original', refs, stamp: currentSource.stamp },
+    });
+    const current = await runSmartBackfill({ chat: bookChat, mode: 'book', worldInfo: 'Original', worldBookData, setupGraph: saveCurrent });
+    assert.equal(current.calls.length, 0);
+    assert.match(current.panelProgress, /回填完成/);
+    const partial = await runSmartBackfill({
+        chat: bookChat, mode: 'book', worldInfo: 'Original', worldBookData, expectedError: /原总结世界书/,
+        setupGraph(graph) {
+            saveCurrent(graph);
+            graph.events.set('missing', { id: 'missing', backfill: { book: 'Original', refs: [[4, 'missing']] } });
+        },
+    });
+    assert.equal(partial.calls.length, 0);
+    assert.ok(partial.graphInstance.events.has('missing'));
+
+    const pad = '记录细节。'.repeat(70);
+    const changedChat = Array.from({ length: 3 }, (_, i) => ({ name: '甲', is_system: true, mes: '甲拿走第' + i + '把钥匙。' + pad,
+        extra: { ta_big_summary_v1: { batch: 'batch' + i, floor: i } } }));
+    const allRefs = changedChat.map((m, i) => [i, backfill.floorStamp(m)]);
+    const changedBook = { entries: changedChat.map((m, i) => ({ content: m.mes,
+        extra: { ta_big_summary_v1: { batch: 'batch' + i, index: 0, source: [allRefs[i]] } } })) };
+    const reused = 'eg-backfill:["book","Original","batch0",0]:0';
+    const retired = 'eg-backfill:["book","Original","retired",0]:0';
+    const setupOld = async graph => {
+        for (const [i, id] of [reused, retired].entries()) {
+            await graph.ingestEvent({ event: { id, messageId: 2, participants: ['甲'],
+                backfill: { book: 'Original', refs: allRefs, stamp: 'old', usable: true } },
+                facts: [{ id: 'old' + i, content: '原来的钥匙记录', entities: ['甲'] }],
+                epistemicGrants: [{ npcId: '甲', factId: 'old' + i, sourceType: 'ACTOR' }] });
+        }
+    };
+    const reply = opts => JSON.stringify({ items: [...opts.prompt.matchAll(/SOURCE (\d+)\n([^\n]+)/g)].map(([, index, line]) => ({
+        source: Number(index), storyTime: '第一天', participants: ['甲'],
+        facts: [{ id: 'key', content: line.slice(0, 24), quote: line.slice(0, 24) }], grants: [{ npcId: '甲', factId: 'key', sourceType: 'ACTOR', quote: line.slice(0, 24) }],
+    })) });
+    const regroupOptions = { chat: changedChat, mode: 'book', backfillBatchTokens: 2000, worldInfo: 'Original', worldBookData: changedBook, setupGraph: setupOld };
+    const interrupted = await runSmartBackfill({ ...regroupOptions, expectedError: /simulated disconnect/,
+        handler(opts, n) { if (n >= 2) throw Error('simulated disconnect'); return reply(opts); } });
+    assert.equal(interrupted.graphInstance.facts.size, 2);
+    assert.ok(interrupted.graphInstance.facts.has('old0') && interrupted.graphInstance.facts.has('old1'));
+    assert.equal(interrupted.graphInstance.events.get(reused).backfill.refs.length, 3);
+    assert.ok(interrupted.graphInstance.events.has(retired));
+    const emptyReplacement = await runSmartBackfill({ ...regroupOptions, expectedError: /未提取到可用记忆/,
+        handler(opts, n) { return n === 1 ? reply(opts) : JSON.stringify({ items: [{ source: 0, facts: [], grants: [], participants: [] }] }); } });
+    assert.ok(emptyReplacement.graphInstance.facts.has('old0') && emptyReplacement.graphInstance.facts.has('old1'));
+    const replaced = await runSmartBackfill({ ...regroupOptions, handler: reply });
+    assert.equal(replaced.calls.length, 2);
+    assert.equal(replaced.graphInstance.facts.size, 3);
+    assert.ok(!replaced.graphInstance.events.has(retired) && !replaced.graphInstance.facts.has('old0'));
+    assert.equal(replaced.graphInstance.events.get(reused).backfill.refs.length, 1);
+    const mismatched = await runSmartBackfill({ ...regroupOptions, expectedError: /原总结世界书/, setupGraph: async graph => {
+        await setupOld(graph);
+        graph.events.get(reused).backfill.refs = [[0, 'different-floor-stamp']];
+    } });
+    assert.equal(mismatched.calls.length, 0);
+    assert.ok(mismatched.graphInstance.facts.has('old0'));
+
+    // 3d. Book-only mode with 0 candidates keeps existing guidance
+    const bookEmpty = await runSmartBackfill({ chat: chat10, mode: 'book' });
+    assert.equal(bookEmpty.calls.length, 0);
+    assert.equal(bookEmpty.panelProgress, '当前聊天没有绑定大总结世界书，可选择世界书优先补缺');
+}
+
+console.log('[PASS] verify_memory_panel_backfill: 4 persisted fields, preview raw/text/reason, skip diagnostics, empty smart-backfill reason, and panel contracts');

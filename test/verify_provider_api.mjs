@@ -153,8 +153,7 @@ try {
         ...Array.from({ length: 16 }, (_, i) => ({ is_user: i % 2 === 0, name: i % 2 === 0 ? 'Player' : 'Alice', mes: `后续日常 ${i}` }))
     ];
 
-    const runBackfillScenario = async ({ skipRefusedSources, handler }) => {
-        const chat = makeChat();
+    const runBackfillScenario = async ({ skipRefusedSources, handler, chat = makeChat() }) => {
         const calls = [];
         const settings = {
             'st-epistemic-graph-rag': {
@@ -228,29 +227,29 @@ try {
         return { calls, graphInstance };
     };
 
-    // 5a. Batch refuses on raw prompt -> auto-retries with buildEscapedBackfillPrompt and succeeds
+    // 5a. Single-item batch refuses on raw prompt -> auto-retries with buildEscapedBackfillPrompt and succeeds
     const res5a = await runBackfillScenario({
         skipRefusedSources: false,
+        chat: [makeChat()[0], ...makeChat().slice(2)],
         handler: async (opts, n) => {
             if (n === 1) return 'Sorry, I cannot assist with this request.';
             assert.ok(opts.prompt.includes('ARCHIVE ENCODING NOTICE'), 'retry must use escaped prompt');
             return JSON.stringify({
                 items: [
-                    { source: 0, facts: [{ id: 'f0', content: '小王走进东侧仓库。', quote: '小王走进东侧仓库。' }], participants: ['小王'], grants: [{ npcId: '小王', factId: 'f0', sourceType: 'ACTOR', quote: '小王走进东侧仓库。' }] },
-                    { source: 1, facts: [{ id: 'f1', content: '小李锁上了大门。', quote: '小李锁上了大门。' }], participants: ['小李'], grants: [{ npcId: '小李', factId: 'f1', sourceType: 'ACTOR', quote: '小李锁上了大门。' }] }
+                    { source: 0, facts: [{ id: 'f0', content: '小王走进东侧仓库。', quote: '小王走进东侧仓库。' }], participants: ['小王'], grants: [{ npcId: '小王', factId: 'f0', sourceType: 'ACTOR', quote: '小王走进东侧仓库。' }] }
                 ]
             });
         }
     });
     assert.equal(res5a.calls.length, 2);
-    assert.equal(res5a.graphInstance.facts.size, 2);
+    assert.equal(res5a.graphInstance.facts.size, 1);
 
     // 5b. Batch fails even on escaped retry -> splits to single [batch[0]] and succeeds, then processes batch[1]
     const res5b = await runBackfillScenario({
         skipRefusedSources: false,
         handler: async (opts, n) => {
             if (n <= 2) return 'I cannot fulfill this request.';
-            if (opts.prompt.includes('小王走进东侧仓库')) {
+            if (opts.prompt.includes('小王走进东侧仓库') || opts.prompt.includes('\\u5c0f\\u738b')) {
                 return JSON.stringify({
                     items: [{ source: 0, facts: [{ id: 'f0', content: '小王走进东侧仓库。', quote: '小王走进东侧仓库。' }], participants: ['小王'], grants: [{ npcId: '小王', factId: 'f0', sourceType: 'ACTOR', quote: '小王走进东侧仓库。' }] }]
                 });
@@ -284,6 +283,7 @@ try {
     try {
         const res5d = await runBackfillScenario({
             skipRefusedSources: false,
+            chat: [makeChat()[0], ...makeChat().slice(2)],
             handler: async (opts, n) => {
                 assert.ok(opts.systemPrompt.startsWith('[TRANS-AM BIG SUMMARY REQUEST]\n'));
                 if (n === 1) return 'Sorry, I cannot assist with this request.';
@@ -292,14 +292,13 @@ try {
                 assert.ok(opts.prompt.includes('小王走进东侧仓库'), 'raw Chinese text preserved for 8f4a4500 single-pass escape');
                 return JSON.stringify({
                     items: [
-                        { source: 0, facts: [{ id: 'f0', content: '小王走进东侧仓库。', quote: '小王走进东侧仓库。' }], participants: ['小王'], grants: [{ npcId: '小王', factId: 'f0', sourceType: 'ACTOR', quote: '小王走进东侧仓库。' }] },
-                        { source: 1, facts: [{ id: 'f1', content: '小李锁上了大门。', quote: '小李锁上了大门。' }], participants: ['小李'], grants: [{ npcId: '小李', factId: 'f1', sourceType: 'ACTOR', quote: '小李锁上了大门。' }] }
+                        { source: 0, facts: [{ id: 'f0', content: '小王走进东侧仓库。', quote: '小王走进东侧仓库。' }], participants: ['小王'], grants: [{ npcId: '小王', factId: 'f0', sourceType: 'ACTOR', quote: '小王走进东侧仓库。' }] }
                     ]
                 });
             }
         });
         assert.equal(res5d.calls.length, 2);
-        assert.equal(res5d.graphInstance.facts.size, 2);
+        assert.equal(res5d.graphInstance.facts.size, 1);
     } finally {
         if (prevKernel === undefined) delete globalThis.__taCoreKernel__;
         else globalThis.__taCoreKernel__ = prevKernel;
@@ -704,7 +703,6 @@ try {
             setSessionApiKey('summary', gBackfillCfg, 'goog-test-key');
             const chat = [
                 { is_user: true, name: 'Player', mes: '小王走进东侧仓库。' },
-                { is_user: false, name: 'Alice', mes: '小李锁上了大门。' },
                 ...Array.from({ length: 16 }, (_, i) => ({ is_user: i % 2 === 0, name: i % 2 === 0 ? 'Player' : 'Alice', mes: `后续日常 ${i}` }))
             ];
             const context = {
@@ -774,7 +772,7 @@ try {
             await sandbox.startBackfill('gap');
             const bfReqs = gRequests.slice(beforeBfReqs).filter(r => r.pathname === '/v1beta/models/gemini-bf-retry:generateContent');
             assert.equal(bfReqs.length, 2, 'Google Native SAFETY block must trigger auto-escaped retry and succeed on attempt 2');
-            assert.equal(graphInstance.facts.size, 2);
+            assert.equal(graphInstance.facts.size, 1);
             setSessionApiKey('summary', gBackfillCfg, null);
         }
     } finally {

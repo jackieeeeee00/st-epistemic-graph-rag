@@ -228,10 +228,23 @@ import { stripEmbeddingsFromSerialized } from '../backend_sync.js';
     );
     assert.ok(compareFactsChronologically(g.facts.get('f12'), g.facts.get('f30')) < 0);
 
-    // 6. 群像场景共知行：后获知的 甲(第40楼听说) 排在先目击的 乙(第12楼) 之前时，共知行仍按事件本身第12楼标注，不借用个人第40楼获知
+    // 6. 群像场景共知行：同一事实未失真转述时，后获知的 甲(第40楼听说) 排在先目击的 乙(第12楼) 之前仍按事件本身第12楼标注；不同说法(distortedContent)则各自隔离
+    await g.ingestEvent({
+        event: { id: 'e12_shared', messageId: 12, timestamp: '第12楼', participants: ['乙'] },
+        facts: [{ id: 'f12_shared', content: '仓库西门铁链已经生锈', entities: ['仓库', '铁链'], keywords: ['仓库'] }],
+        epistemicGrants: [{ npcId: '乙', factId: 'f12_shared', sourceType: 'ACTOR' }]
+    });
+    g.applyGrants([{
+        npcId: '甲',
+        factId: 'f12_shared',
+        sourceType: 'HEARSAY',
+        sourceNpc: '乙',
+        learnedAtMsg: 40
+    }]);
     const sceneDelayed = await g.buildSceneEpistemicPrompt(['甲', '乙'], 45, '仓库');
-    assert.ok(sceneDelayed.includes('[第12楼 | 甲、乙 共知'), `共知行应标注第12楼:\n${sceneDelayed}`);
+    assert.match(sceneDelayed, /\[第12楼 \| 甲、乙 共知 \| id=[^\]]+\] 仓库西门铁链已经生锈/, `未失真共知行应标注第12楼:\n${sceneDelayed}`);
     assert.ok(!sceneDelayed.includes('第12楼事件·第40楼获知 | 甲、乙 共知'), `共知行不应误标单人第40楼获知:\n${sceneDelayed}`);
+    assert.ok(!sceneDelayed.includes('甲、乙 共知 | id=f12]'), `含不同说法的 f12 不应合并为共知:\n${sceneDelayed}`);
 }
 
 // 7. 时间锚点工具函数与开场自动建锚（无时间 -> 第1天·初始；有时间 -> 提取基准）
@@ -415,8 +428,7 @@ import { stripEmbeddingsFromSerialized } from '../backend_sync.js';
         factId: 'rf1',
         sourceType: 'HEARSAY',
         sourceNpc: '乙',
-        learnedAtMsg: 40,
-        distortedContent: '乙转告甲三天前雨夜发现了旧账本'
+        learnedAtMsg: 40
     }]);
 
     const retJia = await gRel.retrieveContextForNpc({ npcId: '甲', queryText: '账本', currentMsgId: 45 });

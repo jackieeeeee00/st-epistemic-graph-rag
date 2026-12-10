@@ -557,6 +557,18 @@ export function formatBackfillSkipSummary(diagnostics) {
     return parts.join('、');
 }
 
+export function formatEmptySmartBackfillMessage({ tailReserve = 0, diagnostics = null } = {}) {
+    const reserve = Number.isFinite(Number(tailReserve)) && Number(tailReserve) > 0
+        ? Math.floor(Number(tailReserve))
+        : 0;
+    const skipSummary = formatBackfillSkipSummary(diagnostics);
+    const details = [];
+    if (reserve > 0) details.push(`设置为保留最近 ${reserve} 楼原文`);
+    details.push('当前没有可提取的旧楼或可核对总结条目');
+    if (skipSummary) details.push(`跳过：${skipSummary}`);
+    return `暂无可提取的旧记忆来源（${details.join('；')}）`;
+}
+
 function stripThinkingBlocks(raw) {
     let text = String(raw || '').replace(/<(think|thinking|thought|reasoning|antThinking|ta_plan|scratchpad)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '');
     text = text.replace(/<(think|thinking|thought|reasoning|antThinking|ta_plan|scratchpad)\b[^>]*>[\s\S]*?(?=```|\{|\[)/gi, '');
@@ -1033,8 +1045,97 @@ function splitSource(s, book) {
     return units;
 }
 
-export function nextBatch(sources, graph, maxCount = 2, maxChars = 3600) {
+const CJK_CHAR_RE = /[\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef]/;
+const ASCII_ALNUM_RE = /[A-Za-z0-9]/;
+
+function clampInt(value, min, max) {
+    return Math.min(max, Math.max(min, Math.round(value)));
+}
+
+export function estimateTokens(text) {
+    if (typeof text !== 'string' || !text) return 0;
+    let total = 0;
+    for (let i = 0; i < text.length; i++) {
+        const ch = text[i];
+        if (CJK_CHAR_RE.test(ch)) total += 1.0;
+        else if (ASCII_ALNUM_RE.test(ch)) total += 0.28;
+        else total += 0.5;
+    }
+    return Math.ceil(total);
+}
+
+export function resolveBackfillBudget({ batchTokens = 0, model = '', maxContext = 0 } = {}) {
+    const rawManual = Number(batchTokens);
+    const isManual = Number.isFinite(rawManual) && rawManual > 0;
+    const modelLower = String(model || '').trim().toLowerCase();
+    const rawMaxContext = Number(maxContext);
+    const validMaxContext = Number.isFinite(rawMaxContext) && rawMaxContext > 0 ? Math.floor(rawMaxContext) : 0;
+
+    let inputTokens;
+    if (isManual) {
+        inputTokens = clampInt(rawManual, 1500, 200000);
+    } else {
+        if (/gemini-2\.5|gemini-3|gemini-4|gemini-pro|gemini-flash|claude-3\.5|claude-3-5|claude-3\.7|claude-4|claude-sonnet-4|claude-opus-4|gpt-4\.1|gpt-5/.test(modelLower)) {
+            inputTokens = 100000;
+        } else if (/deepseek|gpt-4o|qwen|glm-4|moonshot|kimi/.test(modelLower)) {
+            inputTokens = 48000;
+        } else if (validMaxContext > 0) {
+            inputTokens = clampInt(Math.floor(validMaxContext * 0.65), 2000, 100000);
+        } else {
+            inputTokens = 32000;
+        }
+        if (validMaxContext > 0) {
+            inputTokens = Math.min(inputTokens, Math.max(1500, Math.floor(validMaxContext * 0.7)));
+        }
+    }
+
+    const maxCount = clampInt(Math.floor(inputTokens / 1200), 4, 80);
+
+    let maxOutputTokens = 16384;
+    if (/gemini-2\.5|gemini-3|gemini-4/.test(modelLower)) {
+        maxOutputTokens = 32768;
+    } else if (/claude-3\.5|claude-3-5|claude-3\.7|claude-4|claude-sonnet-4|claude-opus-4|gpt-4\.1|gpt-5/.test(modelLower)) {
+        maxOutputTokens = 16384;
+    } else if (/deepseek/.test(modelLower)) {
+        maxOutputTokens = 8192;
+    }
+
+    return {
+        inputTokens,
+        maxCount,
+        maxOutputTokens,
+        mode: isManual ? 'manual' : 'auto',
+    };
+}
+
+export function estimateBatchTokens(batch, { overheadTokens = 900, perSourceOverheadTokens = 32 } = {}) {
+    if (!Array.isArray(batch) || !batch.length) return 0;
+    let total = Number(overheadTokens) || 0;
+    const perItem = Number(perSourceOverheadTokens) || 0;
+    for (const s of batch) {
+        total += estimateTokens(s?.text) + perItem;
+    }
+    return Math.ceil(total);
+}
+
+export function nextBatch(sources, graph, maxCountOrOptions = 2, maxChars = 3600) {
     const batch = [];
+    if (maxCountOrOptions && typeof maxCountOrOptions === 'object') {
+        const maxTokens = Math.max(1, Number(maxCountOrOptions.maxTokens) || 32000);
+        const overheadTokens = Math.max(0, Number(maxCountOrOptions.overheadTokens ?? 900) || 0);
+        const perSourceOverheadTokens = Math.max(0, Number(maxCountOrOptions.perSourceOverheadTokens ?? 32) || 0);
+        const maxCount = Math.max(1, Number(maxCountOrOptions.maxCount ?? 64) || 64);
+        let usedTokens = overheadTokens;
+        for (const s of sources) {
+            if (graph.events.get(s.key)?.backfill?.stamp === s.stamp) continue;
+            const itemTokens = estimateTokens(s.text) + perSourceOverheadTokens;
+            if (batch.length && (batch.length >= maxCount || usedTokens + itemTokens > maxTokens)) break;
+            batch.push(s);
+            usedTokens += itemTokens;
+        }
+        return batch;
+    }
+    const maxCount = maxCountOrOptions;
     let chars = 0;
     for (const s of sources) {
         if (graph.events.get(s.key)?.backfill?.stamp === s.stamp) continue;
@@ -1056,6 +1157,7 @@ Grant only explicit ACTOR, WITNESS, HEARSAY, INFERRED or RUMOR_FALSE knowledge. 
 For HEARSAY and RUMOR_FALSE, quote the passage naming both the teller and recipient. Set sourceNpc to the teller and copy only the words conveyed from that quote verbatim into distortedContent.
 For ACTOR and WITNESS, list actual participants. For a subtle or ability-dependent observation, copy the words describing how this participant noticed the detail from the grant quote verbatim into noticedCue.
 INFERRED needs basisFactIds for facts the character already knew. It remains a hypothesis. Preserve uncertainty and distinguish old from current states.
+Optional "core":true on a fact ONLY for lasting turning points in character relationships/attitudes (emotional setback, confession/rejection, breakup/reconciliation, major vow, decisive leverage; 0-1 per source, never routine dialogue or ordinary actions).
 Never promote a plan, rumor or worldbook overview to everyone's knowledge.`;
 
 function normalizeQuoteText(str) {
@@ -1172,6 +1274,7 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime } = {}
                 subtle: f.subtle,
                 requiresAbilities: f.requiresAbilities,
                 isSecret: Boolean(f.isSecret),
+                ...((f.isCore || f.core || f.importance === 'core') ? { isCore: true } : {}),
                 anchor: typeof f.anchor === 'string' ? f.anchor.trim() : '',
             });
         }

@@ -11,6 +11,10 @@ let apiDirty = { summary: false, vector: false };
 let pendingMetaSave = null;
 let activeTab = 'memories';
 let selectedNpcId = '';
+let seedPreview = null;
+let mergeDraft = null;
+let mergePreview = null;
+let mergePreviewSeq = 0;
 let memorySearchQuery = '';
 let memoryFilter = 'all';
 let clearConfirmArmed = false;
@@ -29,6 +33,7 @@ function parseTagList(raw) {
 }
 
 function sourceTypeLabel(sourceType, sourceNpc) {
+    if (sourceType === 'WORLD_BOOK') return '世界书开局设定';
     if (sourceType === 'ACTOR') return '亲身经历';
     if (sourceType === 'WITNESS') return '亲眼目击';
     if (sourceType === 'INFERRED') return '线索推测';
@@ -200,6 +205,17 @@ function legacyVectorBarHtml(inspector = {}) {
 
 function memoriesTabHtml() {
     return `<section class="egm-tabpanel" data-tabpanel="memories" role="tabpanel">
+      <details class="egm-card">
+        <summary>当前聊天的角色管理</summary>
+        <label>新角色姓名<input class="text_pole" data-wb="newNpcName" type="text"></label>
+        <button class="menu_button" type="button" data-action="createNpc">创建角色</button>
+        <div data-wb="archivedNpcList"></div>
+      </details>
+      <details class="egm-card" data-wb="narratorBackground">
+        <summary>背景设定</summary>
+        <p>从无人知晓的事实里选取背景。相关场景的旁白可以引用，角色的知情记录保持独立。</p>
+        <div data-wb="narratorCandidates"></div>
+      </details>
       <div class="egm-empty-hero" data-wb="emptyState" hidden>
         <div class="egm-empty-icon" aria-hidden="true">✦</div>
         <p class="egm-empty-title">当前聊天还没有角色记忆</p>
@@ -222,10 +238,20 @@ function memoriesTabHtml() {
           <button class="menu_button egm-btn-sm egm-meta-save" type="button" data-action="saveNpcMeta" title="保存角色信息">保存</button>
         </div>
 
+        <div class="egm-npc-actions">
+          <button class="menu_button" type="button" data-action="archiveNpc">移入背景角色</button>
+          <button class="menu_button" type="button" data-action="openMergeNpc">合并到…</button>
+        </div>
+        <div class="egm-merge-box" data-wb="mergeBox" aria-live="polite" hidden></div>
+        <details class="egm-card"><summary>从角色卡世界书初始化</summary>
+          <button class="menu_button" data-action="loadCharacterSeed" type="button">读取绑定的世界书</button>
+          <div data-wb="seedEditor" aria-live="polite"></div>
+        </details>
         <div class="egm-filter-bar">
           <input class="text_pole egm-search-input" type="search" data-wb="search" value="${escapeHtml(memorySearchQuery)}" placeholder="搜索当前角色记忆关键词…">
           <div class="egm-filter-pills" role="group" aria-label="筛选记忆类型">
             <button type="button" class="egm-pill-btn ${memoryFilter === 'all' ? 'is-active' : ''}" data-action="setFilter" data-filter="all">全部</button>
+            <button type="button" class="egm-pill-btn ${memoryFilter === 'core' ? 'is-active' : ''}" data-action="setFilter" data-filter="core">仅核心 ⭐</button>
             <button type="button" class="egm-pill-btn ${memoryFilter === 'secret' ? 'is-active' : ''}" data-action="setFilter" data-filter="secret">仅秘密 🔒</button>
             <button type="button" class="egm-pill-btn ${memoryFilter === 'rumor' ? 'is-active' : ''}" data-action="setFilter" data-filter="rumor">传闻与存疑</button>
           </div>
@@ -241,6 +267,10 @@ function backfillTabHtml(state = {}) {
     const inspector = state.inspector || {};
     const s = state.settings || {};
     const recentWindow = Number(s.recentWindowSize) || 16;
+    const rawBatchTokens = Number(s.backfillBatchTokens);
+    const backfillBatchTokens = Number.isFinite(rawBatchTokens) && rawBatchTokens > 0
+        ? Math.min(200000, Math.max(1500, Math.round(rawBatchTokens)))
+        : 0;
     const vectorEnabled = (state.vectorApi?.mode || 'disabled') !== 'disabled';
     const coveredFloorCount = Number(inspector.coveredFloorCount) || 0;
     const pluginHiddenCount = Number(inspector.pluginHiddenCount) || 0;
@@ -279,6 +309,17 @@ function backfillTabHtml(state = {}) {
         <button class="menu_button egm-btn-primary egm-btn-lg" data-action="start" type="button" ${!state.hasChat || state.running ? 'hidden' : ''}>开始提取旧记忆</button>
         <button class="menu_button egm-btn-stop egm-btn-lg" data-action="stop" type="button" ${state.running ? '' : 'hidden'}>停止提取</button>
       </div>
+
+      <section class="egm-settings-card" style="margin-top:14px;">
+        <h3 class="egm-section-title" style="margin-bottom:8px;">批量与 Token 预算</h3>
+        <label class="egm-field">
+          <span>单批输入 Token 预算（0 = 自动）</span>
+          <input class="text_pole" type="number" min="0" max="200000" step="1000" data-config-field="backfillBatchTokens" value="${escapeHtml(backfillBatchTokens)}" placeholder="0 = 自动（大模型最高 100000）">
+        </label>
+        <div class="egm-hint-text" style="margin-top:6px;font-size:12px;opacity:.78;">
+          填 0 按模型自动分批（主流大模型默认最高 10 万 tokens），也可手动输入 1500～200000；遇截断或限流会自动二分拆小并退避重试。
+        </div>
+      </section>
 
       <section class="egm-settings-card" style="margin-top:14px;">
         <h3 class="egm-section-title" style="margin-bottom:8px;display:flex;align-items:center;justify-content:space-between;">
@@ -543,9 +584,27 @@ function updateApiVisibility(section) {
     if (test) test.disabled = mode === 'disabled';
 }
 
+function renderNarratorCandidates(panel, state) {
+    const section = panel.querySelector('[data-wb="narratorBackground"]');
+    if (!section?.open) return;
+    const list = section.querySelector('[data-wb="narratorCandidates"]');
+    const chatId = state.inspector?.chatId;
+    if (!state.hasChat || !chatId) {
+        list.textContent = '请先打开聊天';
+        return;
+    }
+    const candidates = actions.listNarratorCandidates(chatId);
+    list.innerHTML = candidates.map(fact => `<p>${fact.isSecret ? '【秘密】' : ''}${escapeHtml(fact.content)}
+      <button type="button" class="menu_button" data-action="toggleNarratorBackground"
+        data-chat-id="${escapeHtml(chatId)}" data-fact-id="${escapeHtml(fact.id)}"
+        data-enabled="${fact.enabled}" data-secret="${fact.isSecret}" ${state.running ? 'disabled' : ''}>
+        ${fact.enabled ? '撤销背景' : '设为背景'}</button></p>`).join('') || '当前没有未归属或已设为背景的事实';
+}
+
 function renderWorkbench(state = {}, { listOnly = false } = {}) {
     const panel = root();
     if (!panel) return;
+    if (!listOnly) renderNarratorCandidates(panel, state);
     const emptyState = panel.querySelector('[data-wb="emptyState"]');
     const activeState = panel.querySelector('[data-wb="activeState"]');
     const pillsNode = panel.querySelector('[data-wb="npcPills"]');
@@ -557,6 +616,33 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
 
     const inspector = state.inspector || {};
     const npcs = Array.isArray(inspector.npcs) ? inspector.npcs : [];
+    const archiveList = panel.querySelector('[data-wb="archivedNpcList"]');
+    if (archiveList) {
+        const archived = inspector.archivedNpcs || [];
+        archiveList.innerHTML = archived.length ? '<p>背景角色（保留已有记忆）</p>' + archived.map(n =>
+            `<button class="menu_button" type="button" data-action="restoreNpc" data-npc-id="${escapeHtml(n.id)}">恢复 ${escapeHtml(n.name || n.id)}</button>`
+        ).join(' ') : '';
+    }
+    if (seedPreview && (seedPreview.chatId !== inspector.chatId || seedPreview.npcId !== selectedNpcId || !npcs.some(n => n.id === selectedNpcId))) {
+        seedPreview = null;
+        const editor = panel.querySelector('[data-wb="seedEditor"]');
+        if (editor) editor.textContent = '';
+    }
+    const mergeInvalid = Boolean(
+        (mergeDraft || mergePreview) && (
+            !state.hasChat ||
+            state.running ||
+            (mergeDraft && (mergeDraft.chatId !== inspector.chatId || mergeDraft.sourceId !== selectedNpcId || !npcs.some(n => n.id === mergeDraft.sourceId))) ||
+            (mergePreview && (mergePreview.chatId !== inspector.chatId || mergePreview.sourceId !== selectedNpcId || !npcs.some(n => n.id === mergePreview.targetId)))
+        )
+    );
+    if (mergeInvalid) {
+        clearMergeState(panel);
+    }
+    const openMergeBtn = panel.querySelector('[data-action="openMergeNpc"]');
+    if (openMergeBtn) {
+        openMergeBtn.disabled = !state.hasChat || Boolean(state.running) || npcs.length < 2;
+    }
     const totalFacts = Number(inspector.factCount ?? state.factCount) || 0;
 
     if (totalFacts === 0 && !npcs.length) {
@@ -648,6 +734,7 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
     const rawItems = Array.isArray(inspected?.items) ? inspected.items : [];
     const q = memorySearchQuery.trim().toLowerCase();
     const items = rawItems.filter(item => {
+        if (memoryFilter === 'core' && !item.isCore) return false;
         if (memoryFilter === 'secret' && !item.isSecret) return false;
         if (memoryFilter === 'rumor' && !item.distortedContent && !item.conflictRumor && item.sourceType !== 'HEARSAY' && item.sourceType !== 'RUMOR_FALSE') return false;
         if (!q) return true;
@@ -677,17 +764,18 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
         const isDistorted = Boolean(item.distortedContent);
         const displayText = item.distortedContent || item.content || '';
         const conflict = item.conflictRumor;
-        return `<article class="egm-memory-card">
+        return `<article class="egm-memory-card${item.isCore ? ' is-core' : ''}">
           <div class="egm-memory-main">
             <div class="egm-memory-text">${escapeHtml(displayText)}</div>
             ${isDistorted ? `<div class="egm-rumor-box"><span class="egm-badge egm-badge-distorted">失真传闻</span> 该角色记住的是局部或失真版本</div>` : ''}
             ${conflict ? `<div class="egm-rumor-box egm-conflict-rumor"><span class="egm-badge egm-badge-conflict">冲突传言存疑</span> 来自 ${escapeHtml(conflict.sourceNpc || '他人')}：${escapeHtml(conflict.distortedContent || '')}</div>` : ''}
             <div class="egm-memory-meta">
-              <span>第 ${floorNum} 楼${item.storyTime ? ` · ${escapeHtml(item.storyTime)}` : ''} · ${escapeHtml(srcLabel)} · ${escapeHtml(shortId)}</span>
+              <span>${floorNum === -1 ? '开局设定' : `第 ${floorNum} 楼`}${item.storyTime ? ` · ${escapeHtml(item.storyTime)}` : ''} · ${escapeHtml(srcLabel)} · ${escapeHtml(shortId)}</span>
               ${item.isSecret ? '<span class="egm-badge egm-badge-secret" title="秘密事实">🔒 秘密</span>' : ''}
             </div>
           </div>
           <div class="egm-memory-actions">
+            <button class="menu_button egm-btn-sm egm-btn-core${item.isCore ? ' is-active' : ''}" type="button" data-action="toggleFactCore" data-fact-id="${escapeHtml(item.factId)}" data-is-core="${item.isCore ? '1' : '0'}" title="标为核心记忆：相关角色在场时常驻提示词顶部">${item.isCore ? '⭐' : '☆'}</button>
             <button class="menu_button egm-btn-sm" type="button" data-action="revokeFact" data-fact-id="${escapeHtml(item.factId)}">忘却</button>
             <button class="menu_button egm-btn-sm egm-btn-danger" type="button" data-action="deleteFact" data-fact-id="${escapeHtml(item.factId)}">删除</button>
           </div>
@@ -700,7 +788,7 @@ function triggerJsonDownload(filename, jsonText) {
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.download = filename || 'epistemic-graph-backup.json';
+    link.download = filename || '哈罗记忆库_备份.json';
     document.body.appendChild(link);
     link.click();
     link.remove();
@@ -727,7 +815,10 @@ async function saveNpcMetaFromPanel() {
     const promise = actions.saveNpcMeta(selectedNpcId, { aliases, abilities });
     pendingMetaSave = { key, promise };
     try {
-        await promise;
+        const saved = await promise;
+        if (saved === false) {
+            throw new Error('当前聊天已切换或正在回填，未保存角色信息');
+        }
         setNotice('✓ 已保存角色信息', 'ok');
         return true;
     } finally {
@@ -773,6 +864,15 @@ async function saveSettingsFromPanel() {
     };
     const includeTagsEl = panel.querySelector('[data-config-field="includeTags"]');
     if (includeTagsEl) patch.includeTags = String(includeTagsEl.value || '');
+    const backfillBatchTokensEl = panel.querySelector('[data-config-field="backfillBatchTokens"]');
+    if (backfillBatchTokensEl) {
+        const rawBatch = Number(backfillBatchTokensEl.value);
+        const backfillBatchTokens = Number.isFinite(rawBatch) && rawBatch > 0
+            ? Math.min(200000, Math.max(1500, Math.round(rawBatch)))
+            : 0;
+        backfillBatchTokensEl.value = String(backfillBatchTokens);
+        patch.backfillBatchTokens = backfillBatchTokens;
+    }
     const includeRegexEl = panel.querySelector('[data-config-field="includeRegex"]');
     if (includeRegexEl) patch.includeRegex = String(includeRegexEl.value || '');
     const excludeTagsEl = panel.querySelector('[data-config-field="excludeTags"]');
@@ -857,6 +957,145 @@ async function saveApisFromPanel(noticeText = '✓ 接口设置已保存', onlyK
     setNotice(noticeText, 'ok');
 }
 
+function clearMergeState(panel = root()) {
+    mergeDraft = null;
+    mergePreview = null;
+    mergePreviewSeq++;
+    const box = panel?.querySelector('[data-wb="mergeBox"]');
+    if (box) {
+        box.hidden = true;
+        box.innerHTML = '';
+    }
+}
+
+function renderMergePreviewHtml(preview) {
+    const addedAliasesText = Array.isArray(preview.addedAliases) && preview.addedAliases.length
+        ? preview.addedAliases.join('、')
+        : '（保留目标已包含旧称呼）';
+    const abilitiesText = Array.isArray(preview.mergedAbilities) && preview.mergedAbilities.length
+        ? `<div class="egm-merge-meta">合并后专长：${escapeHtml(preview.mergedAbilities.join('、'))}</div>`
+        : '';
+    const overlapNote = preview.overlapMemoryCount > 0 ? `（含重合 ${preview.overlapMemoryCount} 条）` : '';
+    return `<div class="egm-merge-summary">
+      <div class="egm-merge-counts">
+        <span>将被合并：<strong>${escapeHtml(preview.sourceName || preview.sourceId)}</strong>（${preview.sourceMemoryCount} 条记忆）</span>
+        <span>保留目标：<strong>${escapeHtml(preview.targetName || preview.targetId)}</strong>（${preview.targetMemoryCount} 条记忆）</span>
+        <span>迁移后预计：<strong>${preview.mergedMemoryCount} 条记忆</strong>${overlapNote}</span>
+      </div>
+      <div class="egm-merge-meta">旧名自动转为别名：<strong>${escapeHtml(addedAliasesText)}</strong></div>
+      ${abilitiesText}
+      <div class="egm-merge-hint">将在当前聊天原子迁移知识、能力、实体索引、在场参与者、来源/冲突传闻与历史 swipe 分支，不会向旁观角色授权。</div>
+      <label class="egm-checkbox-inline">
+        <input type="checkbox" data-wb="mergeConfirmed">
+        确认将「${escapeHtml(preview.sourceName || preview.sourceId)}」迁移并保留为「${escapeHtml(preview.targetName || preview.targetId)}」
+      </label>
+      <div class="egm-merge-actions">
+        <button class="menu_button egm-btn-sm egm-btn-primary" type="button" data-action="confirmMergeNpc">确认迁移</button>
+        <button class="menu_button egm-btn-sm" type="button" data-action="cancelMergeNpc">取消</button>
+      </div>
+    </div>`;
+}
+
+function renderMergeBox(panel, state = actions?.getState?.() || {}) {
+    const box = panel?.querySelector('[data-wb="mergeBox"]');
+    if (!box) return;
+    if (!mergeDraft) {
+        box.hidden = true;
+        box.innerHTML = '';
+        return;
+    }
+    const inspector = state.inspector || {};
+    const npcs = Array.isArray(inspector.npcs) ? inspector.npcs : [];
+    const sourceNpc = npcs.find(n => n.id === mergeDraft.sourceId);
+    const targets = npcs.filter(n => n.id !== mergeDraft.sourceId);
+    if (!sourceNpc || !targets.length) {
+        clearMergeState(panel);
+        return;
+    }
+    const countOf = id => {
+        const inspected = actions?.inspectNpc?.(id);
+        return Array.isArray(inspected?.items) ? inspected.items.length : 0;
+    };
+    const sourceLabel = sourceNpc.name || sourceNpc.id;
+    box.hidden = false;
+    box.innerHTML = `<div class="egm-merge-head">
+      <strong>合并到…（当前：${escapeHtml(sourceLabel)} · ${countOf(sourceNpc.id)} 条记忆）</strong>
+      <button class="menu_button egm-btn-sm" type="button" data-action="cancelMergeNpc">取消</button>
+    </div>
+    <label class="egm-field">
+      <span>选择保留的目标角色</span>
+      <select class="text_pole" data-wb="mergeTarget">
+        <option value="">请选择要保留的目标角色…</option>
+        ${targets.map(t => `<option value="${escapeHtml(t.id)}" ${t.id === mergeDraft.targetId ? 'selected' : ''}>${escapeHtml(t.name || t.id)}（${countOf(t.id)} 条记忆）</option>`).join('')}
+      </select>
+    </label>
+    <div class="egm-merge-preview" data-wb="mergePreview">
+      ${mergePreview ? renderMergePreviewHtml(mergePreview) : '<p class="egm-merge-hint">请选择保留目标角色以预览双方记忆数；确认前不会修改任何记忆。</p>'}
+    </div>`;
+}
+
+async function handleMergeTargetChange(panel, targetId) {
+    const cleanTarget = String(targetId || '').trim();
+    const state = actions?.getState?.() || {};
+    const chatId = state.inspector?.chatId;
+    if (!mergeDraft || !state.hasChat || !chatId || mergeDraft.chatId !== chatId || mergeDraft.sourceId !== selectedNpcId) {
+        clearMergeState(panel);
+        throw Error('合并预览已失效，请重新点击「合并到…」');
+    }
+    if (state.running) {
+        clearMergeState(panel);
+        throw Error('回填期间不能合并角色，请等待当前记忆任务结束');
+    }
+    mergeDraft.targetId = cleanTarget;
+    mergePreview = null;
+    const seq = ++mergePreviewSeq;
+    const previewNode = panel?.querySelector('[data-wb="mergePreview"]');
+    if (!cleanTarget) {
+        if (previewNode) {
+            previewNode.innerHTML = '<p class="egm-merge-hint">请选择保留目标角色以预览双方记忆数；确认前不会修改任何记忆。</p>';
+        }
+        return null;
+    }
+    if (!actions?.previewMergeNpc) throw Error('当前版本暂不支持角色合并预览');
+    const result = await actions.previewMergeNpc(mergeDraft.sourceId, cleanTarget);
+    const liveChatId = actions.getState()?.inspector?.chatId;
+    if (seq !== mergePreviewSeq || root() !== panel || liveChatId !== chatId || selectedNpcId !== mergeDraft?.sourceId) {
+        return null;
+    }
+    mergePreview = result;
+    mergeDraft.targetId = result.targetId;
+    if (previewNode) {
+        previewNode.innerHTML = renderMergePreviewHtml(result);
+    }
+    return result;
+}
+
+function renderSeedEditor(panel, preview, npcs) {
+    const editor = panel.querySelector('[data-wb="seedEditor"]');
+    if (!preview.entries.length) {
+        editor.textContent = '当前角色卡没有可读取的绑定世界书条目';
+        return;
+    }
+    editor.innerHTML = `<label>来源条目<select class="text_pole" data-wb="seedEntry">${preview.entries.map((e, i) =>
+        `<option value="${i}">${escapeHtml(e.book)} · ${escapeHtml(e.title)}</option>`).join('')}</select></label>
+        <details open><summary>条目原文</summary><pre data-wb="seedSource"></pre></details>
+        <label>原文摘录<textarea class="text_pole" data-wb="seedExcerpt" placeholder="从原文摘录一条已成立的设定"></textarea></label>
+        <label>剧情时间<input class="text_pole" data-wb="seedTime" placeholder="例如 第1天·清晨"></label>
+        <fieldset><legend>开局知情人（留空仅作作者设定）</legend>${npcs.map(n =>
+          `<label><input type="checkbox" data-wb="seedKnower" value="${escapeHtml(n.id)}">${escapeHtml(n.name || n.id)}</label>`).join(' ')}</fieldset>
+        <label><input type="checkbox" data-wb="seedConfirmed">确认摘录是开局已成立的事实；条件、计划和未来事件应留在世界书中</label>
+        <button class="menu_button" type="button" data-action="importCharacterSeed">确认导入当前聊天</button>`;
+    const source = editor.querySelector('[data-wb="seedEntry"]');
+    const refresh = () => {
+        editor.querySelector('[data-wb="seedSource"]').textContent = preview.entries[Number(source.value)].content;
+        editor.querySelector('[data-wb="seedExcerpt"]').value = '';
+        editor.querySelector('[data-wb="seedConfirmed"]').checked = false;
+        editor.querySelectorAll('[data-wb="seedKnower"]').forEach(box => { box.checked = false; });
+    };
+    source.addEventListener('change', refresh);
+    refresh();
+}
+
 async function handleClick(event) {
     const tabBtn = event.target.closest('[role="tab"]');
     if (tabBtn) {
@@ -871,8 +1110,98 @@ async function handleClick(event) {
     }
     const action = button.dataset.action;
     try {
+        if (action === 'toggleNarratorBackground') {
+            const { chatId, factId, enabled, secret } = button.dataset;
+            if (chatId !== actions.getState().inspector?.chatId) throw Error('聊天已切换，请重新打开背景设定');
+            const enable = enabled !== 'true';
+            const secretConfirmed = enable && secret === 'true' && window.confirm('将这条秘密设为背景后，相关场景的旁白可能会写出它。确认启用？');
+            if (enable && secret === 'true' && !secretConfirmed) return;
+            button.disabled = true;
+            try {
+                await actions.setNarratorBackground(chatId, factId, enable, secretConfirmed);
+            } finally {
+                if (button.isConnected) button.disabled = false;
+            }
+            return;
+        }
         if (action === 'gotoBackfill') {
             switchTab('backfill');
+            return;
+        }
+        if (['createNpc', 'archiveNpc', 'restoreNpc', 'loadCharacterSeed', 'importCharacterSeed', 'openMergeNpc', 'cancelMergeNpc', 'confirmMergeNpc'].includes(action)) {
+            const panel = root();
+            const state = actions.getState();
+            const chatId = state.inspector?.chatId;
+            if (action === 'cancelMergeNpc') {
+                clearMergeState(panel);
+                return;
+            }
+            if (!state.hasChat || !chatId) throw Error('请先打开聊天');
+            const field = key => panel.querySelector('[data-wb="' + key + '"]');
+            const npcId = selectedNpcId;
+            const stillHere = () => root() === panel && actions.getState().inspector?.chatId === chatId;
+            button.disabled = true;
+            try {
+                if (action === 'createNpc') {
+                    const result = await actions.createNpc({ name: field('newNpcName').value.trim() });
+                    if (stillHere()) { selectedNpcId = result.npcId; field('newNpcName').value = ''; }
+                } else if (action === 'archiveNpc') {
+                    if (npcId) await actions.archiveNpc(npcId);
+                } else if (action === 'restoreNpc') {
+                    const result = await actions.restoreNpc(button.dataset.npcId);
+                    if (stillHere()) selectedNpcId = result.npcId;
+                } else if (action === 'openMergeNpc') {
+                    if (state.running) throw Error('回填期间不能合并角色，请等待当前记忆任务结束');
+                    const npcs = Array.isArray(state.inspector?.npcs) ? state.inspector.npcs : [];
+                    if (!npcId || !npcs.some(n => n.id === npcId)) throw Error('请先选择当前聊天的活跃角色');
+                    if (npcs.length < 2) throw Error('当前聊天至少需要 2 位活跃角色才能合并');
+                    mergeDraft = { chatId, sourceId: npcId, targetId: '' };
+                    mergePreview = null;
+                    mergePreviewSeq++;
+                    renderMergeBox(panel, state);
+                    return;
+                } else if (action === 'confirmMergeNpc') {
+                    if (state.running) throw Error('回填期间不能合并角色，请等待当前记忆任务结束');
+                    if (!mergePreview || mergePreview.chatId !== chatId || mergePreview.sourceId !== npcId) {
+                        throw Error('请先选择保留目标角色并预览双方记忆数');
+                    }
+                    if (!field('mergeConfirmed')?.checked) {
+                        throw Error('请先勾选确认迁移');
+                    }
+                    if (!actions?.confirmMergeNpc) throw Error('当前版本暂不支持角色合并');
+                    const result = await actions.confirmMergeNpc({
+                        token: mergePreview.token,
+                        sourceId: mergePreview.sourceId,
+                        targetId: mergePreview.targetId
+                    });
+                    if (stillHere()) {
+                        clearMergeState(panel);
+                        selectedNpcId = result.targetId;
+                        setNotice(`✓ 已将「${result.sourceName || result.sourceId}」合并到「${result.targetName || result.targetId}」（共 ${result.mergedMemoryCount} 条记忆）`, 'ok');
+                    }
+                } else if (action === 'loadCharacterSeed') {
+                    seedPreview = null;
+                    field('seedEditor').textContent = '';
+                    const result = await actions.previewCharacterSeed(npcId);
+                    if (!stillHere() || npcId !== selectedNpcId) return;
+                    seedPreview = { ...result, npcId };
+                    renderSeedEditor(panel, seedPreview, state.inspector.npcs);
+                } else {
+                    if (!seedPreview || seedPreview.chatId !== chatId || seedPreview.npcId !== npcId) throw Error('请先重新读取世界书');
+                    if (!field('seedConfirmed').checked) throw Error('请先确认摘录是开局已成立的事实');
+                    const result = await actions.importCharacterSeed({
+                        token: seedPreview.token, index: Number(field('seedEntry').value),
+                        excerpt: field('seedExcerpt').value.trim(), storyTime: field('seedTime').value.trim(),
+                        knowers: [...panel.querySelectorAll('[data-wb="seedKnower"]:checked')].map(box => box.value), kind: 'fact'
+                    });
+                    if (stillHere()) setNotice(result.imported ? '已导入开局设定' : '这条设定已导入', 'ok');
+                }
+                if (stillHere()) renderWorkbench(actions.getState());
+            } catch (error) {
+                if (stillHere()) throw error;
+            } finally {
+                if (button.isConnected) button.disabled = false;
+            }
             return;
         }
         if (action === 'selectNpc') {
@@ -988,6 +1317,15 @@ async function handleClick(event) {
             }
         } else if (action === 'saveNpcMeta') {
             await saveNpcMetaFromPanel();
+        } else if (action === 'toggleFactCore') {
+            const factId = button.dataset.factId;
+            const cur = button.dataset.isCore === '1';
+            if (!factId || !actions?.toggleFactCore) return;
+            const res = await actions.toggleFactCore(factId, !cur);
+            if (res?.ok) {
+                refreshMemoryPanel();
+                setNotice(res.isCore ? '⭐ 已标为核心记忆（常驻提示词顶部）' : '☆ 已取消核心记忆标记', 'ok');
+            }
         } else if (action === 'revokeFact') {
             const factId = button.dataset.factId;
             if (!selectedNpcId || !factId || !actions?.revokeNpcFact) return;
@@ -1027,7 +1365,7 @@ async function handleClick(event) {
             const res = await actions.exportGraphFile({ includeEmbeddings: false });
             if (!res?.json) throw new Error('导出结果为空');
             triggerJsonDownload(res.filename, res.json);
-            setNotice(`✓ 已导出：${res.filename || 'epistemic-graph-backup.json'}`, 'ok');
+            setNotice(`✓ 已导出：${res.filename || '哈罗记忆库_备份.json'}`, 'ok');
         } else if (action === 'importFile') {
             root()?.querySelector('[data-wb="importFileInput"]')?.click();
             return;
@@ -1060,6 +1398,9 @@ function bindPanel() {
     const panel = root();
     if (!panel) return;
     panel.addEventListener('click', handleClick);
+    panel.querySelector('[data-wb="narratorBackground"]')?.addEventListener('toggle', () => {
+        renderNarratorCandidates(panel, actions.getState());
+    });
 
     panel.addEventListener('keydown', event => {
         const tabBtn = event.target.closest('[role="tab"]');
@@ -1088,6 +1429,14 @@ function bindPanel() {
         if (target.matches('[data-wb="npcSelect"]')) {
             selectedNpcId = target.value;
             renderWorkbench(actions?.getState?.());
+            return;
+        }
+        if (target.matches('[data-wb="mergeTarget"]')) {
+            try {
+                await handleMergeTargetChange(panel, target.value);
+            } catch (err) {
+                setNotice(err?.message || String(err), 'error', 0);
+            }
             return;
         }
         if (target.matches('[data-wb="aliases"], [data-wb="abilities"]')) {
@@ -1241,6 +1590,10 @@ export function refreshMemoryPanel() {
     syncField('recentWindowSize', Number(s.recentWindowSize) || 16);
     syncField('topK', Number(s.topK) || 8);
     syncField('maxPromptChars', Number(s.maxPromptChars) || 3200);
+    const rawSyncBatchTokens = Number(s.backfillBatchTokens);
+    syncField('backfillBatchTokens', Number.isFinite(rawSyncBatchTokens) && rawSyncBatchTokens > 0
+        ? Math.min(200000, Math.max(1500, Math.round(rawSyncBatchTokens)))
+        : 0);
     syncField('maskAbsentHistory', s.maskAbsentHistory !== false, true);
     syncField('hideUnresolvedLedger', Boolean(s.hideUnresolvedLedger), true);
     syncField('autoHideCoveredFloors', s.autoHideCoveredFloors !== false, true);
@@ -1347,6 +1700,10 @@ export function openMemoryCenter(initialTab = 'memories') {
     apiDirty = { summary: false, vector: false };
     pendingMetaSave = null;
     selectedNpcId = '';
+    seedPreview = null;
+    mergeDraft = null;
+    mergePreview = null;
+    mergePreviewSeq++;
     resetClearConfirm();
     popup = new Popup(panelHtml(actions.getState()), POPUP_TYPE.DISPLAY, '', {
         large: true,
@@ -1357,6 +1714,10 @@ export function openMemoryCenter(initialTab = 'memories') {
         },
         onClose: () => {
             resetClearConfirm();
+            seedPreview = null;
+            mergeDraft = null;
+            mergePreview = null;
+            mergePreviewSeq++;
             popup = null;
             actions?.onPanelStateChange?.(false);
         }

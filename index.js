@@ -1,3 +1,4 @@
+import { listWorldbookSeedEntries, previewWorldbookSeed, importWorldbookSeed } from './worldbook_seed.js';
 import { getContext, extension_settings } from '../../../extensions.js';
 import {
     eventSource,
@@ -9,7 +10,7 @@ import {
 import { GraphStorage } from './db_store.js';
 import { EmbeddingService } from './embedding_service.js';
 import { LongTermEpistemicGraph } from './long_term_graph_rag.js';
-import { importGraphJson as importGraphJsonImpl, exportGraphJson as exportGraphJsonImpl } from './graph_io.js';
+import { importGraphJson as importGraphJsonImpl, exportGraphJson as exportGraphJsonImpl, buildExportFilename } from './graph_io.js';
 import {
     summaryBook,
     planSources,
@@ -18,6 +19,7 @@ import {
     updateCoverage,
     extractionRules,
     extractQueryFloorText,
+    extractAssistantStoryText,
     describeAssistantStoryBody,
     filterConvertedArchive,
     extractJsonPayload,
@@ -26,10 +28,14 @@ import {
     floorStamp,
     NARRATIVE_STRIP_RE,
     previewBackfillFloor,
-    formatBackfillSkipSummary
+    formatBackfillSkipSummary,
+    formatEmptySmartBackfillMessage,
+    estimateTokens,
+    estimateBatchTokens,
+    resolveBackfillBudget
 } from './backfill.js';
 import { mountMemoryWand, refreshMemoryPanel, openMemoryCenter, toggleMemoryCenter, isOpen as isMemoryCenterOpen } from './memory_panel.js';
-import { generateSummary, normalizeProviderConfig, setSessionApiKey, testProviderApi, fetchProviderModels, detectTransAmKernel, buildBackfillSystemPrompt } from './provider_api.js';
+import { generateSummary, normalizeProviderConfig, setSessionApiKey, testProviderApi, fetchProviderModels, detectTransAmKernel, buildBackfillSystemPrompt, detectProviderModelInfo } from './provider_api.js';
 import { ensureDisplayHideRegex } from './display_regex.js';
 import { createHaroFab } from './haro_fab.js';
 import {
@@ -70,6 +76,7 @@ const defaultSettings = {
     autoSeed: false,
     debugLog: false,
     backfillMode: 'gap',
+    backfillBatchTokens: 0,
     autoHideCoveredFloors: true,
     showHaroFab: true,
     skipRefusedSources: false,
@@ -186,6 +193,12 @@ function toast(msg, level = 'info') {
     } catch { /* ignore */ }
 }
 
+function normalizeBackfillBatchTokens(value) {
+    const num = Number(value);
+    if (!Number.isFinite(num) || num <= 0) return 0;
+    return Math.min(200000, Math.max(1500, Math.round(num)));
+}
+
 function getSettings() {
     if (!extension_settings[EXTENSION_NAME]) extension_settings[EXTENSION_NAME] = { ...defaultSettings };
     for (const k of Object.keys(defaultSettings)) {
@@ -193,6 +206,7 @@ function getSettings() {
             extension_settings[EXTENSION_NAME][k] = defaultSettings[k];
         }
     }
+    extension_settings[EXTENSION_NAME].backfillBatchTokens = normalizeBackfillBatchTokens(extension_settings[EXTENSION_NAME].backfillBatchTokens);
     return extension_settings[EXTENSION_NAME];
 }
 
@@ -320,6 +334,7 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
                 return {
                     ...f,
                     id: finalId,
+                    ...((f.isCore || f.core || f.importance === 'core') ? { isCore: true } : {}),
                     ...(factStoryTime ? { timestamp: factStoryTime } : {}),
                     supersedesFactId: f.supersedesFactId
                         ? (idMap.get(f.supersedesFactId) ?? f.supersedesFactId)
@@ -437,9 +452,11 @@ function resolveActiveNpc() {
     const context = getContext();
     const settings = getSettings();
     if (settings.speakerMode === 'scene') return '';
-    if (settings.speakerMode === 'manual' && settings.activeSpeaker) return settings.activeSpeaker.trim();
-    if (context?.name2) return context.name2;
-    return context?.characters?.[context.characterId]?.name || '';
+    const candidate = settings.speakerMode === 'manual'
+        ? String(settings.activeSpeaker || '').trim()
+        : (context?.name2 || context?.characters?.[context.characterId]?.name || '');
+    // 已移入背景的角色不再参与任何自动选角/自动注入，必须由用户在记忆面板显式恢复。
+    return candidate && !isNpcArchivedSafe(candidate) ? candidate : '';
 }
 
 /* ---------------------------- 拦截器 ------------------------------ */
@@ -450,8 +467,9 @@ function narrativeText(message) {
 }
 
 function isKnownAbsent(npc, floor) {
+    const resolved = graph.resolveNpcId(npc);
     const present = graph.messagePresence.get(floor);
-    return present?.size > 0 && !present.has(npc);
+    return present?.size > 0 && !present.has(resolved);
 }
 
 function buildCleanQuery(chat, floors, npc, isSceneMode = false, storyFilter = null) {
@@ -468,19 +486,82 @@ function buildCleanQuery(chat, floors, npc, isSceneMode = false, storyFilter = n
     return joined.length > 1500 ? joined.slice(-1500) : joined;
 }
 
+const STRUCTURED_STATUS_PANEL_RE = /<(?:magazine_status|status|hud|panel|location_bar|char_status)\b[^>]*>[\s\S]*?<\/(?:magazine_status|status|hud|panel|location_bar|char_status)>/gi;
+
+export function buildStructuredQuery(chat, floors, npc, isSceneMode = false, storyFilter = null) {
+    const filter = storyFilter || currentStoryFilter();
+    let userQuery = '';
+    let contextQuery = '';
+    for (let i = chat.length - 1; i >= 0; i--) {
+        const m = chat[i];
+        if (!m || m.is_system) continue;
+        const floor = Array.isArray(floors) ? floors[i] : i;
+        if (!isSceneMode && npc && isKnownAbsent(npc, floor)) continue;
+        if (m.is_user && !userQuery) {
+            const resolved = extractQueryFloorText(m, filter);
+            const cleaned = String(resolved?.text || '').replace(/^[\s\r\n]+/, '').trim();
+            if (cleaned) {
+                userQuery = cleaned.length > 600 ? cleaned.slice(-600) : cleaned;
+            }
+        } else if (!m.is_user && !contextQuery) {
+            const resolved = extractQueryFloorText(m, filter);
+            const stripped = String(resolved?.text || '').replace(STRUCTURED_STATUS_PANEL_RE, '').trim();
+            if (stripped) {
+                contextQuery = stripped.length > 400 ? stripped.slice(-400) : stripped;
+            }
+        }
+        if (userQuery && contextQuery) break;
+    }
+    const combinedText = [contextQuery, userQuery].filter(Boolean).join('\n');
+    return { userQuery, contextQuery, combinedText };
+}
+
+export function computeVisibleFullFloors(chat, precomputedFloors, rawChat, cutoff, resolvedNpc, isSceneMode, settings, targetGraph = graph) {
+    const visibleFullFloors = new Set();
+    if (!Array.isArray(chat) || chat.length === 0) return visibleFullFloors;
+    const resolvedTargetNpc = resolvedNpc && targetGraph?.resolveNpcId ? targetGraph.resolveNpcId(resolvedNpc) : resolvedNpc;
+    for (let i = 0; i < chat.length; i++) {
+        const m = chat[i];
+        if (!m) continue;
+        const floorIdx = Array.isArray(precomputedFloors) ? precomputedFloors[i] : i;
+        if (floorIdx == null || floorIdx < 0) continue;
+        if (i < cutoff && targetGraph?.isCoveredFloor?.(floorIdx, m, rawChat)) continue;
+        if (m.is_system || rawChat?.[floorIdx]?.is_system) continue;
+        if (!isSceneMode && settings?.maskAbsentHistory && resolvedTargetNpc) {
+            const absent = typeof targetGraph?.isKnownAbsent === 'function'
+                ? targetGraph.isKnownAbsent(resolvedTargetNpc, floorIdx)
+                : (() => {
+                    const present = targetGraph?.messagePresence?.get(floorIdx);
+                    return Boolean(present?.size > 0 && !present.has(resolvedTargetNpc));
+                })();
+            if (absent) continue;
+        }
+        const isCompressedSummaryFloor = Boolean(
+            (m.extra?.transam_history_window?.compact && m.mes === m.extra.transam_history_window.compact) ||
+            (!m.is_user && /<(?:ta|tw)_record\b/i.test(m.mes || '') && !extractAssistantStoryText(m.mes || '').text.trim())
+        );
+        if (isCompressedSummaryFloor) continue;
+        visibleFullFloors.add(floorIdx);
+    }
+    return visibleFullFloors;
+}
+
 function resolveSceneNpcs(rawChat) {
     const picked = new Set();
     for (let i = rawChat.length - 1; i >= 0 && picked.size < 4; i--) {
         const pres = graph.messagePresence.get(i);
         if (pres?.size) {
             for (const p of pres) {
-                picked.add(p);
+                const resolved = graph.resolveNpcId(p);
+                if (!resolved || isNpcArchivedSafe(resolved)) continue;
+                picked.add(resolved);
                 if (picked.size >= 4) break;
             }
         }
     }
     if (!picked.size) {
         for (const id of graph.npcs.keys()) {
+            if (isNpcArchivedSafe(id)) continue;
             picked.add(id);
             if (picked.size >= 4) break;
         }
@@ -533,7 +614,14 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
         : (rawChat.length || totalMessages);
     const retrievalMsgId = type === 'continue' ? targetFloor : Math.max(0, targetFloor - 1);
 
+    const recentWindow = Math.max(4, Number(s.recentWindowSize) || 16);
+    const rawCutoff = Math.max(0, totalMessages - recentWindow);
+    const cutoff = s.steppedWindow ? Math.floor(rawCutoff / 6) * 6 : rawCutoff;
+    const isolationMode = s.isolationMode === 'cache_friendly' ? 'cache_friendly' : 'strict';
+
     const queryText = buildCleanQuery(chat, precomputedFloors, resolvedNpc, isSceneMode, currentStoryFilter(s));
+    const querySpec = buildStructuredQuery(chat, precomputedFloors, resolvedNpc, isSceneMode, currentStoryFilter(s));
+    const visibleFullFloors = computeVisibleFullFloors(chat, precomputedFloors, rawChat, cutoff, resolvedNpc, isSceneMode, s, graph);
     const topK = Number(s.topK) || 8;
     const maxPromptChars = Number(s.maxPromptChars) || 3200;
 
@@ -543,13 +631,21 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
 
     if (isSceneMode) {
         const sceneNpcs = resolveSceneNpcs(rawChat);
-        scenePrompt = await graph.buildSceneEpistemicPrompt(sceneNpcs, retrievalMsgId, queryText, { topK, maxPromptChars });
+        scenePrompt = await graph.buildSceneEpistemicPrompt(sceneNpcs, retrievalMsgId, queryText, {
+            topK,
+            maxPromptChars,
+            visibleFullFloors,
+            querySpec,
+            userName: context?.name1 || ''
+        });
     } else {
         const res = await graph.retrieveContextForNpc({
             npcId: resolvedNpc,
             queryText,
+            querySpec,
             currentMsgId: retrievalMsgId,
-            topK
+            topK,
+            visibleFullFloors
         });
         activeFacts = res.activeFacts;
         historicalFacts = res.historicalFacts;
@@ -564,11 +660,6 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
         const mes = narrativeText(chat[i]);
         if (mes !== chat[i]?.mes) chat[i] = { ...chat[i], mes };
     }
-
-    const recentWindow = Math.max(4, Number(s.recentWindowSize) || 16);
-    const rawCutoff = Math.max(0, totalMessages - recentWindow);
-    const cutoff = s.steppedWindow ? Math.floor(rawCutoff / 6) * 6 : rawCutoff;
-    const isolationMode = s.isolationMode === 'cache_friendly' ? 'cache_friendly' : 'strict';
 
     if (!isSceneMode) {
         graph.restrictSceneDetails(chat, resolvedNpc, {
@@ -598,7 +689,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
 
     if (type !== 'continue') {
         const useSceneTurnTag = isSceneMode || !graph.npcs.has(resolvedNpc) || looksLikeCardTitleLabel(activeNpc);
-        const turnTag = useSceneTurnTag ? 'scene' : Array.from(activeNpc, char => /[A-Za-z0-9_-]/.test(char) ? char : `u${char.codePointAt(0).toString(16)}`).join('_');
+        const turnTag = useSceneTurnTag ? 'scene' : Array.from(resolvedNpc || activeNpc, char => /[A-Za-z0-9_-]/.test(char) ? char : `u${char.codePointAt(0).toString(16)}`).join('_');
         const anchor = graph.ensureBaselineTimeAnchor(rawChat);
         const timelineConstraint = `[当前剧情时间基准] 起始锚点：${anchor.baseLabel} | 最新已知时间：${anchor.currentLabel}（第${anchor.currentFloor}楼）。请延续该时间线在 storyTime 中写出本回合事件发生的具体时间。`;
         const extraConstraints = [
@@ -607,9 +698,9 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
         if (activeNpc && !context.groupId && s.speakerMode === 'follow' && looksLikeCardTitleLabel(activeNpc)) {
             extraConstraints.push(`- Note: "${activeNpc}" is a card/edition title, NOT a character name. NEVER output "${activeNpc}" in "present", "userPresent", or "grants[].npcId"; always use each character's actual in-story name.`);
         }
-        if (graph.npcs.size > 0) {
-            const knownNames = [...graph.npcs.keys()].slice(0, 20).join(', ');
-            extraConstraints.push(`- Known NPCs already in this graph: ${knownNames}. Reuse these exact names for returning characters instead of inventing aliases or using card titles.`);
+        const activeNpcNames = [...graph.npcs.keys()].filter(id => !isNpcArchivedSafe(id));
+        if (activeNpcNames.length > 0) {
+            extraConstraints.push('- Do not generate or inject a cast/roster list. Only name characters who are actually present in this turn; archived/background characters must stay out unless the scene explicitly brings them back.');
         }
         extraConstraints.push(
             `- Grant each fact only to named characters who directly experienced it or learned it through an explicit in-story source. A card or world name is not itself evidence that everyone knows its contents.`,
@@ -684,6 +775,8 @@ async function startBackfill(mode = 'gap') {
     jQuery('#eg_backfill_mode').val(s.backfillMode);
     persistSettings();
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    mergeRequest++;
+    npcMergePreview = null;
     const job = backfillJob = { stop: false, chatId, controller };
     setMemoryProgress('正在核对当前聊天的来源');
     const setProgress = text => {
@@ -691,28 +784,71 @@ async function startBackfill(mode = 'gap') {
     };
     const active = () => !job.stop && backfillJob === job && activeGraphChatId === chatId && getContext()?.chatId === chatId;
     const abortErr = () => Object.assign(new Error('已停止生成'), { name: 'AbortError' });
+    let lastTailReserve = onlyBook ? 0 : (s.recentWindowSize !== undefined ? Number(s.recentWindowSize) : 16);
     async function readSources() {
         const live = getContext();
         if (job.stop) throw abortErr();
         if (!active() || summaryBook(live) !== bookName) throw Error('聊天或总结书已切换');
         const book = bookName ? await live.loadWorldInfo(bookName) : null;
         if (job.stop) throw abortErr();
-        if (bookName && !book) throw Error('无法读取当前聊天的总结书');
+        if (bookName && !book) throw Error('无法读取当前聊天的总结书，请导入并绑定原总结世界书后重试');
         if (!active() || summaryBook(getContext()) !== bookName) throw Error('聊天或总结书已切换');
         const s = getSettings();
         const tailReserve = onlyBook ? 0 : (s.recentWindowSize !== undefined ? Number(s.recentWindowSize) : 16);
+        lastTailReserve = tailReserve;
         const storyFilter = currentStoryFilter(s);
         const diagnostics = {};
         const planned = planSources(getContext(), bookName, book, onlyBook, { tailReserve, storyFilter, diagnostics });
+        const savedBookEvents = [...graph.events.values()].filter(event => event.backfill?.book);
+        let regroup = false;
+        if (savedBookEvents.length) {
+            const bookSources = planned.filter(source => source.book);
+            const byKey = new Map(bookSources.map(source => [source.key, source]));
+            const covered = new Map(bookSources.flatMap(source => source.refs));
+            for (const event of savedBookEvents) {
+                const { book: originalBook, refs } = event.backfill;
+                const current = byKey.get(event.id);
+                if (current && originalBook === bookName && (refs?.length
+                    ? JSON.stringify(refs) === JSON.stringify(current.refs)
+                    : current.stamp === event.backfill.stamp)) continue;
+                if (originalBook === bookName && refs?.length &&
+                    refs.every(([floor, stamp]) => covered.has(floor) && covered.get(floor) === stamp)) {
+                    if (!current || JSON.stringify(refs) !== JSON.stringify(current.refs)) regroup = true;
+                    continue;
+                }
+                const bookLabel = typeof originalBook === 'string' ? '《' + originalBook + '》' : '';
+                throw Error('无法核对已有总结记忆的来源，已保留旧记忆。请导入并绑定原总结世界书' + bookLabel + '，确认总结条目与楼层仍匹配后重试');
+            }
+        }
         lastBackfillDiagnostics = diagnostics;
-        return planned;
+        return { sources: planned, regroup };
     }
     let completed = 0;
     let lastHeadKey = '';
     let stagnantHeadCount = 0;
     const skippedKeys = new Set();
+    const replacementItems = new Map();
+    let replacementPlan;
+    const bookSignature = sources => JSON.stringify(sources.filter(s => s.book).map(s => [s.key, s.stamp]));
     let skippedRefusedCount = 0;
     const timeAnchor = graph.ensureBaselineTimeAnchor(getContext()?.chat || []);
+    const initialApiCfg = getSettings().summaryApi || { mode: 'tavern' };
+    const modelInfo = detectProviderModelInfo(initialApiCfg, ctx);
+    const budget = resolveBackfillBudget({
+        batchTokens: getSettings().backfillBatchTokens,
+        model: modelInfo.model,
+        maxContext: modelInfo.maxContext
+    });
+    const baseSysForEstimate = buildBackfillSystemPrompt(extractionRules, {
+        mode: initialApiCfg.mode,
+        customSystemPrefix: initialApiCfg.customSystemPrefix
+    });
+    const overheadTokens = estimateTokens(baseSysForEstimate) +
+        estimateTokens(`TIMELINE ANCHOR: baseline="${timeAnchor.baseLabel}", latest="${timeAnchor.currentLabel}"`) + 120;
+    let effectiveInputTokens = budget.inputTokens;
+    let effectiveMaxCount = budget.maxCount;
+    let omitResponseLength = false;
+
     const decodeWithKnown = (rawOut, targetBatch) => {
         const liveAnchor = graph.timeAnchor || timeAnchor;
         return decodeBatch(rawOut, targetBatch, {
@@ -724,6 +860,30 @@ async function startBackfill(mode = 'gap') {
             }
         });
     };
+    const isRateLimitError = err => err?.status === 429 || /429|too many requests|rate limit/i.test(`${err?.message || ''} ${err?.rawMessage || ''}`);
+    const isContextOverflowError = err => err?.status === 413 || ((err?.status === 400 || !err?.status) && /context length|token limit|too many tokens|exceeds|maximum context/i.test(`${err?.message || ''} ${err?.rawMessage || ''}`));
+    const isMaxTokensParamError = err => (err?.status === 400 || !err?.status) && /max_tokens|maxOutputTokens|max_completion_tokens|output token/i.test(`${err?.message || ''} ${err?.rawMessage || ''}`);
+    const isOutputTruncationError = err => err?.code === 'MAX_TOKENS' || /MAX_TOKENS|达到上限被截断|仅返回思考过程/i.test(`${err?.message || ''} ${err?.rawMessage || ''}`);
+    const isRecoverableDecodeError = err => ['MODEL_REFUSAL', 'INVALID_JSON', 'EMPTY_OUTPUT', 'DECODE_VALIDATION'].includes(err?.code);
+    const isSplitableBatchError = err => ['INVALID_JSON', 'EMPTY_OUTPUT', 'DECODE_VALIDATION'].includes(err?.code) || isOutputTruncationError(err) || isContextOverflowError(err);
+
+    const waitWithAbort = (ms, signal) => new Promise((resolve, reject) => {
+        if (signal?.aborted) {
+            reject(abortErr());
+            return;
+        }
+        let timer = null;
+        const onAbort = () => {
+            if (timer !== null) clearTimeout(timer);
+            reject(abortErr());
+        };
+        if (signal) signal.addEventListener('abort', onAbort, { once: true });
+        timer = setTimeout(() => {
+            if (signal) signal.removeEventListener('abort', onAbort);
+            resolve();
+        }, ms);
+    });
+
     const runSingleAttempt = async (targetBatch, { escaped = false } = {}) => {
         const apiCfg = getSettings().summaryApi || { mode: 'tavern' };
         const transAmActive = detectTransAmKernel() && (apiCfg.mode === 'tavern' || apiCfg.mode === 'profile');
@@ -741,31 +901,84 @@ async function startBackfill(mode = 'gap') {
         const liveAnchor = graph.timeAnchor || timeAnchor;
         const anchorHeader = `TIMELINE ANCHOR: baseline="${liveAnchor.baseLabel}", latest="${liveAnchor.currentLabel}"`;
         const prompt = `${anchorHeader}\n\n${rawPrompt}`;
-        const raw = await generateSummary(apiCfg, {
-            systemPrompt: attemptSysPrompt,
-            prompt,
-            signal: controller?.signal,
-            timeoutMs: 300000
-        }, ctx);
+        const callOnce = async () => {
+            const responseLength = omitResponseLength
+                ? undefined
+                : Math.min(budget.maxOutputTokens, Math.max(4096, 2048 + targetBatch.length * 450));
+            return await generateSummary(apiCfg, {
+                systemPrompt: attemptSysPrompt,
+                prompt,
+                ...(responseLength !== undefined ? { responseLength } : {}),
+                signal: controller?.signal,
+                timeoutMs: 300000
+            }, ctx);
+        };
+        let raw;
+        try {
+            raw = await callOnce();
+        } catch (err) {
+            if (!omitResponseLength && isMaxTokensParamError(err)) {
+                omitResponseLength = true;
+                raw = await callOnce();
+            } else {
+                throw err;
+            }
+        }
         if (!active()) return { aborted: true, decoded: [] };
         try {
             return { aborted: false, decoded: decodeWithKnown(raw, targetBatch) };
         } catch (decodeErr) {
             console.error(MODULE, '回填模型原始输出:', raw);
+            if (decodeErr && typeof decodeErr === 'object' && !decodeErr.code) {
+                decodeErr.code = 'DECODE_VALIDATION';
+            }
             throw decodeErr;
         }
     };
-    const isRecoverableDecodeError = err => ['MODEL_REFUSAL', 'INVALID_JSON', 'EMPTY_OUTPUT'].includes(err?.code);
+
+    const runAttemptWithBackoff = async (targetBatch, opts = {}) => {
+        for (let retry = 0; ; retry++) {
+            try {
+                return await runSingleAttempt(targetBatch, opts);
+            } catch (err) {
+                if (!active() || err?.name === 'AbortError') throw err;
+                if (isRateLimitError(err) && retry < 3) {
+                    const delayMs = Number.isFinite(err?.retryAfterMs) ? err.retryAfterMs : (2000 * (2 ** retry));
+                    setProgress(`触发接口限流 (429)，等待 ${Math.max(1, Math.ceil(delayMs / 1000))} 秒后自动重试（第 ${retry + 1}/3 次）…`);
+                    await waitWithAbort(delayMs, controller?.signal);
+                    if (!active()) return { aborted: true, decoded: [] };
+                    continue;
+                }
+                throw err;
+            }
+        }
+    };
+
     try {
         while (active()) {
-            const sources = await readSources();
-            const eligibleSources = skippedKeys.size ? sources.filter(s => !skippedKeys.has(s.key)) : sources;
-            const batch = nextBatch(eligibleSources, graph, 2, 3600);
+            const { sources, regroup } = await readSources();
+            if (regroup || replacementPlan !== undefined) {
+                const signature = bookSignature(sources);
+                if (replacementPlan !== undefined && (!regroup || replacementPlan !== signature)) throw Error('来源已变化，请重新回填');
+                replacementPlan = signature;
+            }
+            const eligibleSources = sources.filter(s => !skippedKeys.has(s.key) &&
+                (!regroup || (s.book && !replacementItems.has(s.key))));
+            const batch = nextBatch(eligibleSources, graph, {
+                maxTokens: effectiveInputTokens,
+                overheadTokens,
+                perSourceOverheadTokens: 32,
+                maxCount: effectiveMaxCount
+            });
             const keys = new Set(sources.map(s => s.key));
             const obsolete = [...graph.events.values()].filter(e => e.backfill && !keys.has(e.id) && (!onlyBook || e.backfill.book)).map(e => e.id);
-            if (!batch.length && !obsolete.length) {
-                if (onlyBook && !sources.length) {
-                    setProgress(bookName ? '没有可核对来源的总结条目，可选择世界书优先补缺' : '当前聊天没有绑定大总结世界书，可选择世界书优先补缺');
+            if (!batch.length && !obsolete.length && !replacementItems.size) {
+                if (!sources.length && completed === 0) {
+                    if (onlyBook) {
+                        setProgress(bookName ? '没有可核对来源的总结条目，可选择世界书优先补缺' : '当前聊天没有绑定大总结世界书，可选择世界书优先补缺');
+                    } else {
+                        setProgress(formatEmptySmartBackfillMessage({ tailReserve: lastTailReserve, diagnostics: lastBackfillDiagnostics }));
+                    }
                     return;
                 }
                 break;
@@ -775,49 +988,48 @@ async function startBackfill(mode = 'gap') {
                 const savedCount = sources.filter(s => graph.events.get(s.key)?.backfill?.stamp === s.stamp).length;
                 const skipSummary = formatBackfillSkipSummary(lastBackfillDiagnostics);
                 const skipSuffix = skipSummary ? ` · 已跳过: ${skipSummary}` : '';
-                setProgress('提取中：已保存 ' + savedCount + '/' + sources.length + ' 个来源；正在处理本批 ' + batch.length + ' 个…' + skipSuffix);
+                const batchTokensEst = estimateBatchTokens(batch, { overheadTokens, perSourceOverheadTokens: 32 });
+                setProgress(`提取中：已保存 ${savedCount}/${sources.length} 个来源；本批 ${batch.length} 条，约 ${batchTokensEst.toLocaleString('en-US')} tokens…${skipSuffix}`);
                 let activeBatch = batch;
                 let attemptRes = null;
                 let lastErr = null;
-                try {
-                    attemptRes = await runSingleAttempt(activeBatch, { escaped: false });
-                } catch (err) {
-                    lastErr = err;
-                    if (!active() || err?.name === 'AbortError') throw err;
-                    if (isRecoverableDecodeError(err)) {
-                        setProgress('检测到模型拒答/格式异常，正在切换编码防拒答模式重试…');
-                        try {
-                            attemptRes = await runSingleAttempt(activeBatch, { escaped: true });
-                            lastErr = null;
-                        } catch (escErr) {
-                            lastErr = escErr;
-                            if (!active() || escErr?.name === 'AbortError') throw escErr;
+                let didCapacitySplit = false;
+                while (active()) {
+                    try {
+                        attemptRes = await runAttemptWithBackoff(activeBatch, { escaped: false });
+                        lastErr = null;
+                        break;
+                    } catch (err) {
+                        lastErr = err;
+                        if (!active() || err?.name === 'AbortError') throw err;
+                        if (activeBatch.length > 1 && (isSplitableBatchError(err) || err?.code === 'MODEL_REFUSAL')) {
+                            if (isSplitableBatchError(err)) didCapacitySplit = true;
+                            activeBatch = activeBatch.slice(0, Math.ceil(activeBatch.length / 2));
+                            const reasonLabel = err?.code === 'MODEL_REFUSAL' ? '内容拒答' : '截断/超限或格式异常';
+                            setProgress(`检测到${reasonLabel}，本批二分拆分为 ${activeBatch.length} 条继续…`);
+                            continue;
                         }
-                    }
-                    if (!attemptRes && activeBatch.length > 1) {
-                        activeBatch = [batch[0]];
-                        setProgress('本批拆分为单条来源继续尝试…');
-                        try {
-                            attemptRes = await runSingleAttempt(activeBatch, { escaped: false });
-                            lastErr = null;
-                        } catch (singleErr) {
-                            lastErr = singleErr;
-                            if (!active() || singleErr?.name === 'AbortError') throw singleErr;
-                            if (isRecoverableDecodeError(singleErr)) {
-                                setProgress('单条来源切换编码防拒答模式重试…');
-                                try {
-                                    attemptRes = await runSingleAttempt(activeBatch, { escaped: true });
-                                    lastErr = null;
-                                } catch (singleEscErr) {
-                                    lastErr = singleEscErr;
-                                    if (!active() || singleEscErr?.name === 'AbortError') throw singleEscErr;
-                                }
+                        if (activeBatch.length === 1 && isRecoverableDecodeError(err)) {
+                            setProgress('检测到模型拒答/格式异常，正在切换编码防拒答模式重试…');
+                            try {
+                                attemptRes = await runAttemptWithBackoff(activeBatch, { escaped: true });
+                                lastErr = null;
+                            } catch (escErr) {
+                                lastErr = escErr;
+                                if (!active() || escErr?.name === 'AbortError') throw escErr;
                             }
                         }
+                        break;
                     }
                 }
+                if (!lastErr && didCapacitySplit && attemptRes && !attemptRes.aborted) {
+                    const okTokens = estimateBatchTokens(activeBatch, { overheadTokens, perSourceOverheadTokens: 32 });
+                    const targetTokens = Math.max(Math.round(okTokens * 1.2), Math.round(effectiveInputTokens * 0.6));
+                    effectiveInputTokens = Math.max(2500, Math.min(effectiveInputTokens, targetTokens));
+                    effectiveMaxCount = Math.max(2, activeBatch.length);
+                }
                 if (lastErr) {
-                    if (lastErr?.code === 'MODEL_REFUSAL' && getSettings().skipRefusedSources === true) {
+                    if (!regroup && lastErr?.code === 'MODEL_REFUSAL' && getSettings().skipRefusedSources === true) {
                         for (const item of activeBatch) skippedKeys.add(item.key);
                         skippedRefusedCount += activeBatch.length;
                         setProgress(`已跳过 ${skippedRefusedCount} 条模型拒答来源，继续提取…`);
@@ -839,19 +1051,37 @@ async function startBackfill(mode = 'gap') {
                     stagnantHeadCount = 0;
                 }
             }
+            // Reused keys can point to different floors. Commit the replacement book together.
+            if (regroup && batch.length) {
+                if (decoded.some(item => !item.facts.length)) throw Error('新总结条目未提取到可用记忆，已保留原总结记忆，请检查后重试');
+                for (const item of decoded) replacementItems.set(item.event.id, item);
+                continue;
+            }
+            if (regroup) decoded = [...replacementItems.values()];
             await enqueueGraphWrite(chatId, async () => {
                 if (!active()) return;
                 const staged = new LongTermEpistemicGraph(embedder);
                 staged.deserialize(graph.serialize({ binaryEmbeddings: true }));
                 const replace = new Set([...obsolete, ...decoded.map(item => item.event.id)]);
+                const preservedCoreIds = new Set();
+                const preservedCoreByContent = new Set();
                 for (const [id, fact] of staged.facts) {
                     if (!replace.has(fact.eventId)) continue;
+                    if (fact.isCore) {
+                        preservedCoreIds.add(id);
+                        preservedCoreByContent.add(`${fact.eventId}::${String(fact.content || '').trim()}`);
+                    }
                     staged.facts.delete(id);
                     for (const entity of fact.entities) staged.entities.get(entity)?.delete(id);
                     for (const edges of staged.knowledgeEdges.values()) edges.delete(id);
                 }
                 for (const id of replace) staged.events.delete(id);
                 for (const item of decoded) {
+                    for (const f of (item.facts || [])) {
+                        if (preservedCoreIds.has(f.id) || preservedCoreByContent.has(`${item.event.id}::${String(f.content || '').trim()}`)) {
+                            f.isCore = true;
+                        }
+                    }
                     item.event.backfill.usable = item.facts.length > 0;
                     await staged.ingestEvent(item);
                 }
@@ -859,7 +1089,8 @@ async function startBackfill(mode = 'gap') {
                     await staged.ensureDistortedEmbeddings();
                 }
                 if (!active()) return;
-                const verified = await readSources();
+                const { sources: verified } = await readSources();
+                if (regroup && bookSignature(verified) !== replacementPlan) throw Error('来源已变化，请重新回填');
                 const stamps = new Map(verified.map(s => [s.key, s.stamp]));
                 if (decoded.some(item => stamps.get(item.event.id) !== item.event.backfill.stamp) || obsolete.some(id => stamps.has(id))) throw Error('来源已变化，请重新回填');
                 updateCoverage(staged, verified);
@@ -869,6 +1100,8 @@ async function startBackfill(mode = 'gap') {
                 completed += decoded.length;
                 if (mounted) updateStatus();
             });
+            replacementItems.clear();
+            replacementPlan = undefined;
             await syncGhostHiddenFloors(getContext());
         }
         const finalSkipSummary = formatBackfillSkipSummary(lastBackfillDiagnostics);
@@ -1039,7 +1272,7 @@ async function persistSerializedData(chatId, serialized, { syncBackend = true, p
 }
 
 async function persistCurrentGraph(targetChatId = currentChatId(), options = {}) {
-    return persistSerializedData(targetChatId, graph.serialize({ binaryEmbeddings: true }), options);
+    return persistSerializedData(targetChatId, options.serialized ?? graph.serialize({ binaryEmbeddings: true }), options);
 }
 
 function scheduleLegacyProbeIfNeeded(chatId) {
@@ -1219,7 +1452,7 @@ Write fact content, entities, and keywords in the story's primary language.
  "location":"<place>",
  "facts":[{"id":"fact_<n>","storyTime":"<optional per-fact story time if flashback/time-skip>","content":"<one concrete sentence of what objectively happened>",
            "entities":["<character|object|place>"],"keywords":["<retrieval keywords>"],
-           "isSecret":<true|false>,"anchor":"<3-6 char exact phrase from prose, optional for sensitive facts>",
+           "isSecret":<true|false>,"core":<optional true for lasting turning points>,"anchor":"<3-6 char exact phrase from prose, optional for sensitive facts>",
            "supersedesFactId":"<id or shortId (e.g. f1) of the fact this new one replaces, or null>"}],
  "grants":[{"npcId":"<character>","factId":"fact_<n>","sourceType":"ACTOR|WITNESS|HEARSAY|INFERRED|RUMOR_FALSE",
             "sourceNpc":"<who told them, null if direct>","confidence":<0-1>}]}
@@ -1234,7 +1467,8 @@ Rules:
 <graph_op>{"type":"TELL","from":"<speaker>","to":"<listener>","factId":"<fact id or shortId>","text":"<what was actually said>","isFalseRumor":<true|false>}</graph_op>
 6. For any setting, split a plainly perceptible cue from its interpretation. On a fact, mark easy-to-miss cues with "subtle":true and set "requiresAbilities" to the exact established ability names needed to perceive or interpret it. Ordinary observations need no ability. Names are story-specific. Never invent a skill or grant everyone a detail just because they share a scene.
 7. For a subtle or skilled direct observation, include "noticedCue" on the grant: the concrete opportunity, access and attention during this scene. For INFERRED, list the IDs (or shortIds like "f1") of clues already known to that character in "basisFactIds". Keep uncertain interpretations as guesses in prose. Mere presence, profession, a narrator's statement or the correct answer itself cannot supply a premise. Grant testimony separately as what the listener heard.
-8. If nothing graph-worthy happened, still emit the block with empty arrays.`;
+8. Optional "core":true on a fact ONLY for lasting relationship/attitude turning points (usually 0-1 per scene; never routine dialogue).
+9. If nothing graph-worthy happened, still emit the block with empty arrays.`;
 
 function buildGraphRulesText(settings = getSettings()) {
     return `${GRAPH_RULES_TEXT}\n\n${describeAssistantStoryBody(currentStoryFilter(settings))}`;
@@ -1322,18 +1556,57 @@ async function restorePluginHiddenFloors() {
 }
 
 /* ---------------------------- 面板 -------------------------------- */
+/* ---------------------------- 角色背景归档 ------------------------- */
+function isNpcArchivedSafe(npcId) {
+    if (!npcId) return false;
+    if (typeof graph.isNpcArchived === 'function') {
+        try { return Boolean(graph.isNpcArchived(npcId)); } catch { /* fall through */ }
+    }
+    const resolved = typeof graph.resolveNpcId === 'function' ? graph.resolveNpcId(npcId) : npcId;
+    if (graph.archivedNpcs instanceof Set) return graph.archivedNpcs.has(resolved);
+    return Boolean(graph.npcs?.get(resolved)?.archived);
+}
+
+function archivedNpcEntries() {
+    const entries = [];
+    for (const [id, npc] of graph.npcs || []) {
+        if (!isNpcArchivedSafe(id)) continue;
+        entries.push({
+            id,
+            name: npc?.name || id,
+            aliases: Array.isArray(npc?.aliases) ? [...npc.aliases] : [],
+            abilities: Array.isArray(npc?.abilities) ? [...npc.abilities] : [],
+            factCount: graph.knowledgeEdges?.get(id)?.size || 0
+        });
+    }
+    return entries;
+}
+
+function activeNpcEntries() {
+    const entries = [];
+    for (const [id, npc] of graph.npcs || []) {
+        if (isNpcArchivedSafe(id)) continue;
+        entries.push({
+            id,
+            name: npc?.name || id,
+            aliases: Array.isArray(npc?.aliases) ? [...npc.aliases] : [],
+            abilities: Array.isArray(npc?.abilities) ? [...npc.abilities] : []
+        });
+    }
+    return entries;
+}
+
 function buildInspectorState() {
     const rawChat = getContext()?.chat;
     const { pluginHidden, totalHidden } = countGhostHiddenFloors(rawChat);
+    const activeNpcs = activeNpcEntries();
+    const archivedNpcs = archivedNpcEntries();
     return {
         chatId: currentChatId(),
         activeSpeaker: resolveActiveNpc(),
-        npcs: Array.from(graph.npcs.values()).map(n => ({
-            id: n.id,
-            name: n.name,
-            aliases: n.aliases || [],
-            abilities: n.abilities || []
-        })),
+        npcs: activeNpcs,
+        archivedNpcs,
+        archivedNpcCount: archivedNpcs.length,
         factCount: graph.facts.size,
         eventCount: graph.events.size,
         legacyVectorCount: graph.getLegacyUnboundVectors().length,
@@ -1349,6 +1622,27 @@ function buildInspectorState() {
     };
 }
 
+/* ---------------------------- 角色卡世界书种子 ---------------------- */
+let characterSeedPreview = null;
+let seedRequest = 0;
+
+function validateSeedChat(chatId, request) {
+    if (!chatId || currentChatId() !== chatId || activeGraphChatId !== chatId || request !== seedRequest) {
+        throw Error('预览已失效，请在当前聊天重新读取角色卡世界书');
+    }
+}
+
+/* ---------------------------- 角色合并预览与确认 -------------------- */
+let npcMergePreview = null;
+let mergeRequest = 0;
+
+function validateMergeChat(chatId, request) {
+    if (!chatId || currentChatId() !== chatId || activeGraphChatId !== chatId || request !== mergeRequest) {
+        throw Error('合并预览已失效，请在当前聊天重新选择要合并的角色');
+    }
+}
+
+/* ---------------------------- 面板动作 ------------------------------ */
 const wandActions = {
     getState() {
         const ctx = getContext();
@@ -1375,7 +1669,8 @@ const wandActions = {
             summaryKey: s.summaryApi?.mode || 'tavern',
             vectorKey: s.vectorApi?.mode || 'disabled',
             inspector: hasChat ? Object.assign(buildInspectorState(), { skipSummary }) : {
-                chatId: '', activeSpeaker: '', npcs: [], factCount: 0, eventCount: 0, legacyVectorCount: 0,
+                chatId: '', activeSpeaker: '', npcs: [], archivedNpcs: [], archivedNpcCount: 0,
+                factCount: 0, eventCount: 0, legacyVectorCount: 0,
                 coveredFloorCount: 0, pluginHiddenCount: 0, totalHiddenCount: 0,
                 autoHideCoveredFloors: Boolean(s.autoHideCoveredFloors),
                 backendSyncStatus: 'idle', backendSyncBytes: 0, backendSyncError: '',
@@ -1387,10 +1682,11 @@ const wandActions = {
     async saveConfig(patch = {}) {
         const s = getSettings();
         const wasAutoHide = Boolean(s.autoHideCoveredFloors);
-        const allowed = ['enabled', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'hideUnresolvedLedger', 'autoHideCoveredFloors', 'showHaroFab', 'skipRefusedSources', 'includeTags', 'includeRegex', 'excludeTags', 'excludeRegex'];
+        const allowed = ['enabled', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'backfillBatchTokens', 'hideUnresolvedLedger', 'autoHideCoveredFloors', 'showHaroFab', 'skipRefusedSources', 'includeTags', 'includeRegex', 'excludeTags', 'excludeRegex'];
         for (const key of allowed) {
             if (patch[key] !== undefined) s[key] = patch[key];
         }
+        s.backfillBatchTokens = normalizeBackfillBatchTokens(s.backfillBatchTokens);
         if (typeof saveSettings === 'function') {
             try {
                 await saveSettings();
@@ -1417,6 +1713,29 @@ const wandActions = {
         updateStatus();
         return { ...s };
     },
+    listNarratorCandidates(chatId) {
+        if (!chatId || chatId !== currentChatId() || chatId !== activeGraphChatId) return [];
+        return graph.listNarratorCandidates();
+    },
+    async setNarratorBackground(chatId, factId, enabled, secretConfirmed = false) {
+        const saved = await enqueueGraphWrite(chatId, async () => {
+            if (backfillJob) throw Error('请等待当前回填完成');
+            if (!graph.facts.has(factId)) throw Error('这条事实已移除，请刷新列表');
+            if (enabled && graph.facts.get(factId).isSecret && !secretConfirmed) {
+                throw Error('请先确认将这条秘密用于旁白');
+            }
+            const staged = new LongTermEpistemicGraph(embedder);
+            staged.deserialize(graph.serialize({ binaryEmbeddings: true }));
+            staged.setNarratorBackground(factId, enabled);
+            const nextData = staged.serialize({ binaryEmbeddings: true });
+            await persistCurrentGraph(chatId, { serialized: nextData });
+            if (chatId !== currentChatId() || chatId !== activeGraphChatId) return false;
+            graph.deserialize(nextData);
+            return true;
+        });
+        if (!saved) throw Error('聊天已切换，请重新打开背景设定');
+        refreshMemoryPanel();
+    },
     inspectNpc(npcId) {
         const target = npcId || resolveActiveNpc() || graph.npcs.keys().next().value || '';
         if (!target) return { npcId: '', name: '', aliases: [], abilities: [], items: [], unauthorizedSecretCount: 0 };
@@ -1436,6 +1755,7 @@ const wandActions = {
                 content: fact.content,
                 distortedContent: edge.distortedContent || null,
                 isSecret: Boolean(fact.isSecret),
+                isCore: Boolean(fact.isCore),
                 sourceType: edge.sourceType,
                 sourceNpc: edge.sourceNpc || null,
                 learnedAtMsg: edge.learnedAtMsg,
@@ -1460,18 +1780,187 @@ const wandActions = {
     },
     async saveNpcMeta(npcId, { aliases = [], abilities = [] } = {}) {
         const chatId = currentChatId();
-        if (!npcId || !chatId || chatId !== activeGraphChatId || backfillJob) return false;
-        return enqueueGraphWrite(chatId, async () => {
-            const resolved = graph.registerNpc(npcId, npcId, []);
-            const npcObj = graph.npcs.get(resolved);
-            if (npcObj) {
-                npcObj.aliases = Array.isArray(aliases) ? [...new Set(aliases.map(a => String(a).trim()).filter(Boolean))] : [];
+        if (!npcId || !chatId || chatId !== activeGraphChatId) {
+            throw Error('请先打开聊天');
+        }
+        if (backfillJob) {
+            throw Error('回填期间不能修改角色信息，请等待当前记忆任务结束');
+        }
+        const res = await enqueueGraphWrite(chatId, async () => {
+            if (currentChatId() !== chatId || activeGraphChatId !== chatId) return { cancelled: true };
+            if (backfillJob) throw Error('回填期间不能修改角色信息，请等待当前记忆任务结束');
+            const staged = new LongTermEpistemicGraph(embedder);
+            staged.deserialize(graph.serialize({ binaryEmbeddings: true }));
+            const resolved = staged.resolveNpcId(npcId);
+            if (!staged.npcs.has(resolved) || staged.isNpcArchived(resolved)) {
+                throw Error('请先选择当前聊天的活跃角色');
             }
-            graph.setAbilities(resolved, Array.isArray(abilities) ? abilities : []);
+            const cleanAliases = Array.isArray(aliases) ? aliases.map(a => String(a).trim()).filter(Boolean) : [];
+            const cleanAbilities = Array.isArray(abilities) ? abilities.map(a => String(a).trim()).filter(Boolean) : [];
+            staged.setAliases(resolved, cleanAliases);
+            staged.setAbilities(resolved, cleanAbilities);
+            const nextData = staged.serialize({ binaryEmbeddings: true });
+            await persistCurrentGraph(chatId, { serialized: nextData });
+            if (currentChatId() !== chatId || activeGraphChatId !== chatId || backfillJob) return { cancelled: true };
+            graph.deserialize(nextData);
+            updateStatus();
+            return {
+                ok: true,
+                chatId,
+                npcId: resolved,
+                aliases: [...(graph.npcs.get(resolved)?.aliases || [])],
+                abilities: [...(graph.npcs.get(resolved)?.abilities || [])]
+            };
+        });
+        if (!res?.ok) throw Error(res?.cancelled ? '当前聊天已切换，角色信息保存已取消' : '保存角色信息失败');
+        return res;
+    },
+    async archiveNpc(npcId) {
+        const chatId = currentChatId();
+        if (!npcId || !chatId || chatId !== activeGraphChatId || backfillJob) {
+            throw Error('请先打开聊天并等待当前记忆任务结束');
+        }
+        const res = await enqueueGraphWrite(chatId, async () => {
+            if (currentChatId() !== chatId || activeGraphChatId !== chatId) return { cancelled: true };
+            const resolved = typeof graph.archiveNpc === 'function' ? graph.archiveNpc(npcId) : null;
+            if (!resolved) return { ok: false, message: '角色不存在或无法归档' };
             await persistCurrentGraph(chatId);
             updateStatus();
-            return true;
+            return { ok: true, chatId, npcId: resolved };
         });
+        if (!res?.ok) throw Error(res?.cancelled ? '当前聊天已切换，归档已取消' : (res?.message || '归档失败'));
+        refreshMemoryPanel();
+        return res;
+    },
+    async restoreNpc(npcId) {
+        const chatId = currentChatId();
+        if (!npcId || !chatId || chatId !== activeGraphChatId || backfillJob) {
+            throw Error('请先打开聊天并等待当前记忆任务结束');
+        }
+        const res = await enqueueGraphWrite(chatId, async () => {
+            if (currentChatId() !== chatId || activeGraphChatId !== chatId) return { cancelled: true };
+            const resolved = typeof graph.restoreNpc === 'function' ? graph.restoreNpc(npcId) : null;
+            if (!resolved) return { ok: false, message: '角色未归档或不存在' };
+            await persistCurrentGraph(chatId);
+            updateStatus();
+            return { ok: true, chatId, npcId: resolved };
+        });
+        if (!res?.ok) throw Error(res?.cancelled ? '当前聊天已切换，恢复已取消' : (res?.message || '恢复失败'));
+        refreshMemoryPanel();
+        return res;
+    },
+    async createNpc({ name = '', aliases = [], abilities = [] } = {}) {
+        const chatId = currentChatId();
+        const npcName = String(name || '').trim();
+        if (!npcName) throw Error('请填写角色名');
+        if (!chatId || chatId !== activeGraphChatId || backfillJob) {
+            throw Error('请先打开聊天并等待当前记忆任务结束');
+        }
+        const res = await enqueueGraphWrite(chatId, async () => {
+            if (currentChatId() !== chatId || activeGraphChatId !== chatId) return { cancelled: true };
+            if (backfillJob) throw Error('回填期间不能新建角色，请等待当前记忆任务结束');
+            const staged = new LongTermEpistemicGraph(embedder);
+            staged.deserialize(graph.serialize({ binaryEmbeddings: true }));
+            if (staged.npcs.has(staged.resolveNpcId(npcName)) || staged.isNpcArchived(npcName)) {
+                throw Error('角色已存在，可在角色列表查看或恢复');
+            }
+            const resolved = staged.registerNpc(npcName, npcName, []);
+            const cleanAliases = Array.isArray(aliases) ? aliases.map(a => String(a).trim()).filter(Boolean) : [];
+            if (cleanAliases.length) staged.setAliases(resolved, cleanAliases);
+            if (Array.isArray(abilities) && abilities.length) staged.setAbilities(resolved, abilities);
+            const nextData = staged.serialize({ binaryEmbeddings: true });
+            await persistCurrentGraph(chatId, { serialized: nextData });
+            if (currentChatId() !== chatId || activeGraphChatId !== chatId || backfillJob) return { cancelled: true };
+            graph.deserialize(nextData);
+            updateStatus();
+            return { ok: true, chatId, npcId: resolved, name: npcName };
+        });
+        if (!res?.ok) throw Error(res?.cancelled ? '当前聊天已切换，新建角色已取消' : '新建角色失败');
+        refreshMemoryPanel();
+        return res;
+    },
+    async previewMergeNpc(sourceNpcId, targetNpcId) {
+        const chatId = currentChatId();
+        const request = ++mergeRequest;
+        npcMergePreview = null;
+        validateMergeChat(chatId, request);
+        if (backfillJob) throw Error('回填期间不能合并角色，请等待当前记忆任务结束');
+        const preview = graph.previewMergeNpc(sourceNpcId, targetNpcId);
+        validateMergeChat(chatId, request);
+        npcMergePreview = { request, chatId, sourceId: preview.sourceId, targetId: preview.targetId };
+        return { token: request, chatId, ...preview };
+    },
+    async confirmMergeNpc({ token, sourceId = '', targetId = '' } = {}) {
+        const cache = npcMergePreview;
+        if (!cache || token !== cache.request) throw Error('请先选择目标角色并预览合并信息');
+        const { chatId } = cache;
+        validateMergeChat(chatId, token);
+        if (backfillJob) throw Error('回填期间不能合并角色，请等待当前记忆任务结束');
+        if (sourceId && graph.resolveNpcId(sourceId) !== cache.sourceId) {
+            throw Error('待合并源角色已变化，请重新预览');
+        }
+        if (targetId && graph.resolveNpcId(targetId) !== cache.targetId) {
+            throw Error('保留目标角色已变化，请重新预览');
+        }
+        const result = await enqueueGraphWrite(chatId, async () => {
+            validateMergeChat(chatId, token);
+            if (backfillJob) throw Error('回填期间不能合并角色，请等待当前记忆任务结束');
+            const staged = new LongTermEpistemicGraph(embedder);
+            staged.deserialize(graph.serialize({ binaryEmbeddings: true }));
+            const merged = staged.mergeNpc(cache.sourceId, cache.targetId);
+            const nextData = staged.serialize({ binaryEmbeddings: true });
+            await persistCurrentGraph(chatId, { serialized: nextData });
+            validateMergeChat(chatId, token);
+            if (backfillJob) throw Error('回填期间不能合并角色，请等待当前记忆任务结束');
+            graph.deserialize(nextData);
+            npcMergePreview = null;
+            mergeRequest++;
+            if (characterSeedPreview?.npcId === merged.sourceId) {
+                characterSeedPreview = null;
+                seedRequest++;
+            }
+            return { ...merged, chatId };
+        });
+        if (!result || result.cancelled) throw Error('当前聊天已切换，合并已取消');
+        updateStatus();
+        refreshMemoryPanel();
+        return result;
+    },
+    async previewCharacterSeed(npcId) {
+        const chatId = currentChatId();
+        const request = ++seedRequest;
+        characterSeedPreview = null;
+        validateSeedChat(chatId, request);
+        const resolvedNpcId = graph.resolveNpcId(npcId);
+        if (!graph.npcs.has(resolvedNpcId) || isNpcArchivedSafe(resolvedNpcId)) throw Error('请先选择当前聊天的活跃角色');
+        const entries = await listWorldbookSeedEntries(getContext());
+        validateSeedChat(chatId, request);
+        characterSeedPreview = { request, chatId, npcId: resolvedNpcId, entries };
+        return { token: request, chatId, entries };
+    },
+    async importCharacterSeed({ token, index, excerpt, storyTime, knowers, kind }) {
+        const cache = characterSeedPreview;
+        if (!cache || token !== cache.request) throw Error('请重新预览当前角色的世界书');
+        const { chatId, npcId } = cache;
+        validateSeedChat(chatId, token);
+        const entry = cache.entries[index];
+        if (!entry || !Number.isInteger(index)) throw Error('请选择要导入的世界书条目');
+        const preview = previewWorldbookSeed(entry, { subject: npcId, excerpt, storyTime, knowers, kind });
+        const result = await enqueueGraphWrite(chatId, async () => {
+            validateSeedChat(chatId, token);
+            const resolvedSubject = graph.resolveNpcId(npcId);
+            const resolvedKnowers = preview.knowers.map(id => graph.resolveNpcId(id));
+            if (backfillJob || !graph.npcs.has(resolvedSubject) || isNpcArchivedSafe(resolvedSubject)) throw Error('请等待回填完成并选择活跃角色');
+            if (resolvedKnowers.some(id => !graph.npcs.has(id) || isNpcArchivedSafe(id))) throw Error('请选择当前聊天的活跃知情角色');
+            const res = await importWorldbookSeed(graph, { ...preview, subject: resolvedSubject, knowers: resolvedKnowers });
+            if (res.imported) await persistCurrentGraph(chatId);
+            validateSeedChat(chatId, token);
+            return res;
+        });
+        if (!result || result.cancelled) throw Error('聊天已切换，导入已取消');
+        updateStatus();
+        refreshMemoryPanel();
+        return result;
     },
     async deleteFact(factId) {
         const chatId = currentChatId();
@@ -1491,6 +1980,17 @@ const wandActions = {
             if (ok) await persistCurrentGraph(chatId);
             updateStatus();
             return ok;
+        });
+    },
+    async toggleFactCore(factId, isCore) {
+        const chatId = currentChatId();
+        if (!factId || !chatId || chatId !== activeGraphChatId || backfillJob) return { ok: false, factId, isCore: false };
+        return enqueueGraphWrite(chatId, async () => {
+            const nextCore = Boolean(isCore);
+            const ok = graph.setFactCore(factId, nextCore);
+            if (ok) await persistCurrentGraph(chatId);
+            updateStatus();
+            return { ok, factId, isCore: ok ? nextCore : false };
         });
     },
     async bindLegacyVectors({ force = false } = {}) {
@@ -1551,9 +2051,13 @@ const wandActions = {
         return { ...(res || { status: 'skipped' }), ok: false, noticeKind: 'muted', message: '未执行旧向量认领。' };
     },
     exportGraphFile({ includeEmbeddings = false } = {}) {
-        const chatId = currentChatId() || 'epistemic-graph';
+        const ctx = getContext();
+        const isGroup = Boolean(ctx?.groupId);
+        const groupName = isGroup ? (ctx?.groups?.find(g => String(g?.id) === String(ctx.groupId))?.name || '') : '';
+        const characterName = !isGroup ? (ctx?.name2 || ctx?.characters?.[ctx?.characterId]?.name || '') : '';
+        const chatId = currentChatId();
         return {
-            filename: `${chatId.replace(/[^A-Za-z0-9_.-]/g, '_')}.json`,
+            filename: buildExportFilename({ chatId, characterName, groupName, isGroup }),
             json: exportGraphJson({ includeEmbeddings })
         };
     },
@@ -1897,12 +2401,20 @@ function bindPanel() {
         if (!isSceneMode && !npc) { $('#eg_output').text('无法确定发言角色：打开一个角色聊天，或改为手动指定。'); return; }
         const history = chat.slice();
         const floors = graph.sourceFloors(history, chat);
+        const recentWindow = Math.max(4, Number(s.recentWindowSize) || 16);
+        const rawCutoff = Math.max(0, history.length - recentWindow);
+        const cutoff = s.steppedWindow ? Math.floor(rawCutoff / 6) * 6 : rawCutoff;
+        const visibleFullFloors = computeVisibleFullFloors(history, floors, chat, cutoff, resolvedNpc, isSceneMode, s, graph);
         if (isSceneMode) {
             const sceneNpcs = resolveSceneNpcs(chat);
             const query = buildCleanQuery(history, floors, '', true, currentStoryFilter(s));
+            const querySpec = buildStructuredQuery(history, floors, '', true, currentStoryFilter(s));
             const scenePrompt = await graph.buildSceneEpistemicPrompt(sceneNpcs, chat.length, query, {
                 topK: Number(s.topK) || 8,
-                maxPromptChars: Number(s.maxPromptChars) || 3200
+                maxPromptChars: Number(s.maxPromptChars) || 3200,
+                visibleFullFloors,
+                querySpec,
+                userName: ctx?.name1 || ''
             });
             $('#eg_output').text(
                 scenePrompt
@@ -1919,8 +2431,14 @@ function bindPanel() {
             isolationMode: s.isolationMode || 'strict',
             steppedWindow: Boolean(s.steppedWindow)
         });
+        const querySpec = buildStructuredQuery(history, floors, resolvedNpc, false, currentStoryFilter(s));
         const res = await graph.retrieveContextForNpc({
-            npcId: resolvedNpc, queryText: query, currentMsgId: chat.length, topK: Number(s.topK) || 8
+            npcId: resolvedNpc,
+            queryText: query,
+            querySpec,
+            currentMsgId: chat.length,
+            topK: Number(s.topK) || 8,
+            visibleFullFloors
         });
         if (!res.activeFacts.length && !res.historicalFacts.length) {
             $('#eg_output').text(graph.perspectiveFor(resolvedNpc) + '\n当前没有可召回的事实。');
@@ -2043,6 +2561,10 @@ jQuery(async () => {
         if (event_types.CHAT_CHANGED) {
             eventSource.on(event_types.CHAT_CHANGED, async () => {
                 generationEpoch++;
+                seedRequest++;
+                characterSeedPreview = null;
+                mergeRequest++;
+                npcMergePreview = null;
                 if (backfillJob) {
                     backfillJob.stop = true;
                     try { backfillJob.controller?.abort(); } catch { /* ignore */ }
