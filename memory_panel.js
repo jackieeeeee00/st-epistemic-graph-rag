@@ -1323,7 +1323,7 @@ async function handleClick(event) {
             if (!factId || !actions?.toggleFactCore) return;
             const res = await actions.toggleFactCore(factId, !cur);
             if (res?.ok) {
-                refresh();
+                refreshMemoryPanel();
                 setNotice(res.isCore ? '⭐ 已标为核心记忆（常驻提示词顶部）' : '☆ 已取消核心记忆标记', 'ok');
             }
         } else if (action === 'revokeFact') {

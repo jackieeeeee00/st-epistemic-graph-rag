@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import vm from 'node:vm';
 import { LongTermEpistemicGraph } from '../long_term_graph_rag.js';
 import { exportGraphJson, importGraphJson } from '../graph_io.js';
 import { decodeBatch } from '../backfill.js';
@@ -322,6 +324,65 @@ async function runTests() {
         assert.ok(!resB.activeFacts.some(f => f.factId === 'f164'), 'unauthorized f164 must NOT leak to B');
         assert.ok(!resB.activeFacts.some(f => f.factId === 'wb_1'), 'worldbook -1 must NOT trigger sibling pull-in or leak');
         console.log('[PASS] 5. Sibling fact pull-in (f162->f163), zero leak, and -1 worldbook guard');
+    }
+
+    // 6. memory_panel.js toggleFactCore 点击路径回归（防 refresh is not defined）
+    {
+        const panelSrc = fs.readFileSync(new URL('../memory_panel.js', import.meta.url), 'utf8');
+        const toggleBlockMatch = panelSrc.match(/action === 'toggleFactCore'[\s\S]*?else if \(action === 'revokeFact'\)/);
+        assert.ok(toggleBlockMatch, 'toggleFactCore branch must exist in memory_panel.js');
+        assert.equal(/\brefresh\s*\(/.test(toggleBlockMatch[0]), false, 'toggleFactCore must not call undefined refresh()');
+        assert.ok(/\brefreshMemoryPanel\s*\(/.test(toggleBlockMatch[0]), 'toggleFactCore must call refreshMemoryPanel()');
+        assert.ok(/\bfunction refreshMemoryPanel\s*\(/.test(panelSrc), 'refreshMemoryPanel must be defined in memory_panel.js');
+
+        const cleanedSrc = panelSrc
+            .replace(/^import[\s\S]*?;\r?\n/gm, '')
+            .replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)/g, '');
+        const notices = [];
+        const calls = [];
+        let refreshCount = 0;
+        const stubPanel = {
+            querySelector() { return null; },
+            querySelectorAll() { return []; },
+            classList: { toggle() {} }
+        };
+        const mockState = { hasChat: true, inspector: { chatId: 'chat_1', npcs: [] }, settings: {} };
+        const ui = vm.runInNewContext(cleanedSrc + `
+            popup = { dlg: { querySelector: () => stubPanel } };
+            actions = mockActions;
+            setNotice = captureNotice;
+            const origRefresh = refreshMemoryPanel;
+            refreshMemoryPanel = () => { countRefresh(); return origRefresh(); };
+            ({ handleClick })
+        `, {
+            stubPanel,
+            mockActions: {
+                getState: () => mockState,
+                toggleFactCore: async (factId, nextCore) => {
+                    calls.push({ factId, nextCore });
+                    return { ok: true, factId, isCore: nextCore };
+                }
+            },
+            captureNotice: (text, kind) => notices.push({ text, kind }),
+            countRefresh: () => { refreshCount++; },
+            document: { activeElement: null },
+            console
+        });
+
+        const btnOn = { dataset: { action: 'toggleFactCore', factId: 'fact_star_1', isCore: '0' }, matches: () => false, isConnected: true };
+        await ui.handleClick({ target: { closest: sel => sel.includes('data-action') ? btnOn : null } });
+        assert.deepEqual(calls[0], { factId: 'fact_star_1', nextCore: true });
+        assert.equal(notices[0]?.kind, 'ok');
+        assert.match(notices[0]?.text || '', /已标为核心记忆/);
+        assert.ok(refreshCount >= 1, 'refreshMemoryPanel must execute without ReferenceError');
+
+        const btnOff = { dataset: { action: 'toggleFactCore', factId: 'fact_star_1', isCore: '1' }, matches: () => false, isConnected: true };
+        await ui.handleClick({ target: { closest: sel => sel.includes('data-action') ? btnOff : null } });
+        assert.deepEqual(calls[1], { factId: 'fact_star_1', nextCore: false });
+        assert.equal(notices[1]?.kind, 'ok');
+        assert.match(notices[1]?.text || '', /已取消核心记忆标记/);
+        assert.equal(notices.some(n => n.kind === 'error'), false, 'must not emit error notice');
+        console.log('[PASS] 6. memory_panel.js toggleFactCore click path executes cleanly with refreshMemoryPanel()');
     }
 
     console.log('=== verify_core_memory_and_spine: ALL PASSED ===');
