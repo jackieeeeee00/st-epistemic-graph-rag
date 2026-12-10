@@ -185,3 +185,59 @@ export function exportGraphJson(targetGraph, { includeEmbeddings = false } = {})
         ...(data.coveredFloors?.length && { coveredFloors: data.coveredFloors })
     }, null, 2);
 }
+
+const WINDOWS_RESERVED_FILENAME_RE = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i;
+
+export function sanitizeFilenameSegment(str, maxLen = 40) {
+    let s = String(str ?? '').trim();
+    if (!s) return '';
+    s = s.replace(/[\\/:*?"<>|\x00-\x1f\s]+/g, '_');
+    s = s.replace(/_+/g, '_').replace(/^[._]+|[._]+$/g, '');
+    if (!s) return '';
+    if (WINDOWS_RESERVED_FILENAME_RE.test(s)) {
+        s = `_${s}`;
+    }
+    if (Number.isInteger(maxLen) && maxLen > 0 && s.length > maxLen) {
+        s = s.slice(0, maxLen).replace(/[._]+$/g, '');
+        if (WINDOWS_RESERVED_FILENAME_RE.test(s)) {
+            s = `_${s}`.slice(0, maxLen);
+        }
+    }
+    return s;
+}
+
+function formatLocalExportTimestamp(now = new Date()) {
+    const d = now instanceof Date && !Number.isNaN(now.getTime()) ? now : new Date();
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}`;
+}
+
+export function buildExportFilename({ chatId = '', characterName = '', groupName = '', isGroup = false, now = new Date() } = {}) {
+    const rawEntity = isGroup ? (String(groupName ?? '').trim() || '群聊') : String(characterName ?? '').trim();
+    const entitySeg = sanitizeFilenameSegment(rawEntity, 28);
+
+    let rawChat = String(chatId ?? '').trim();
+    if (entitySeg && rawChat) {
+        for (const prefix of [rawEntity, entitySeg]) {
+            if (prefix && rawChat.startsWith(prefix)) {
+                const rest = rawChat.slice(prefix.length);
+                if (!rest || /^[-_\s]/.test(rest)) {
+                    rawChat = rest.replace(/^[-_\s]+/, '');
+                    break;
+                }
+            }
+        }
+    }
+    const rawChatSeg = sanitizeFilenameSegment(rawChat.replace(/@+/g, '_'), 40);
+    const ts = formatLocalExportTimestamp(now);
+
+    if (!entitySeg && !rawChatSeg) {
+        return `哈罗记忆库_备份_${ts}.json`;
+    }
+    const chatSeg = rawChatSeg || ts;
+    if (entitySeg) {
+        return `哈罗记忆库_${entitySeg}_${chatSeg}.json`;
+    }
+    return `哈罗记忆库_${chatSeg}.json`;
+}
+

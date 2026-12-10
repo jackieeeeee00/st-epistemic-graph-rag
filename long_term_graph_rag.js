@@ -1290,7 +1290,8 @@ export class LongTermEpistemicGraph {
         distortedContent = null,
         noticedCue = '',
         basisFactIds = [],
-        conflictRumor = null
+        conflictRumor = null,
+        remote = false
     }) {
         const resolvedNpc = this.resolveNpcId(npcId);
         const resolvedSourceNpc = sourceNpc ? this.resolveNpcId(sourceNpc) : null;
@@ -1315,7 +1316,25 @@ export class LongTermEpistemicGraph {
             if (learnedAtMsg !== -1 || !ev?.worldbookSeed?.knowers?.includes(resolvedNpc)) return false;
         } else if (sourceType === 'ACTOR') {
             if (!isBackfill) {
-                if (!ev?.participants?.includes(resolvedNpc) || learnedAtMsg !== fact.messageId) return false;
+                if (learnedAtMsg !== fact.messageId) return false;
+                if (!ev?.participants?.includes(resolvedNpc)) {
+                    const npcEntry = this.npcs.get(resolvedNpc);
+                    const surfaceForms = [
+                        resolvedNpc,
+                        npcEntry?.name,
+                        ...(Array.isArray(npcEntry?.aliases) ? npcEntry.aliases : [])
+                    ].filter(v => typeof v === 'string' && v.trim()).map(v => v.trim().toLowerCase());
+                    const entityHit = Array.isArray(fact.entities) && fact.entities.some(e => {
+                        if (typeof e !== 'string') return false;
+                        const lower = e.trim().toLowerCase();
+                        return this.resolveNpcId(e) === resolvedNpc || surfaceForms.includes(lower);
+                    });
+                    const contentLower = typeof fact.content === 'string' ? fact.content.toLowerCase() : '';
+                    const contentHit = surfaceForms.some(form => contentLower.includes(form));
+                    const REMOTE_COMM_RE = /电话|致电|通话|来电|接听|拨打|拨通|挂断|听筒|那头|语音|短讯|短信|私信|微信|消息|发信|发函|邮件|传音|连线|视频通话/;
+                    const isRemoteComm = remote === true || REMOTE_COMM_RE.test(fact.content || '') || REMOTE_COMM_RE.test(ev?.summary || '');
+                    if (!(entityHit || contentHit) || !isRemoteComm) return false;
+                }
             }
             if (fact.inferenceTarget && !required.every(a => this.npcs.get(resolvedNpc).abilities?.includes(a))) {
                 return false;
@@ -1523,7 +1542,7 @@ export class LongTermEpistemicGraph {
     /**
      * 核心：受角色知情边界严格限制的混合 GraphRAG 检索（含 2-Hop 与失真边向量）
      */
-    async retrieveContextForNpc({ npcId, queryText = '', currentMsgId, topK = 8 }) {
+    async retrieveContextForNpc({ npcId, queryText = '', querySpec = null, currentMsgId, topK = 8, visibleFullFloors = null }) {
         const resolvedNpc = this.resolveNpcId(npcId);
         if (!resolvedNpc) {
             return { activeFacts: [], historicalFacts: [] };
@@ -1538,7 +1557,18 @@ export class LongTermEpistemicGraph {
 
         const visible = new Map();
         const byTerm = new Map();
-        const query = queryText.toLowerCase();
+        const effectiveUserQuery = (typeof querySpec?.userQuery === 'string' && querySpec.userQuery.trim())
+            ? querySpec.userQuery.trim()
+            : '';
+        const effectiveContextQuery = (typeof querySpec?.contextQuery === 'string' && querySpec.contextQuery.trim())
+            ? querySpec.contextQuery.trim()
+            : '';
+        const hasStructuredQuery = Boolean(querySpec && (effectiveUserQuery || effectiveContextQuery));
+        const effectiveQueryText = hasStructuredQuery
+            ? [effectiveUserQuery, effectiveContextQuery].filter(Boolean).join('\n')
+            : (typeof queryText === 'string' ? queryText : '');
+        const query = effectiveQueryText.toLowerCase();
+        const userQueryLower = effectiveUserQuery.toLowerCase();
 
         // 仅收集当前角色可见词典，防止未获知实体的词频/分词影响已知子图排序
         const visibleDictTerms = [];
@@ -1556,7 +1586,44 @@ export class LongTermEpistemicGraph {
             }
         }
 
-        const queryTerms = words(query, visibleDictTerms);
+        const isShortDigitNoise = (term) => /^\d{1,2}$/.test(term);
+        const queryTermWeights = new Map();
+        const addQueryTerms = (text, baseWeight) => {
+            if (!text) return;
+            for (const term of words(text, visibleDictTerms)) {
+                if (isShortDigitNoise(term)) continue;
+                const w = baseWeight * (term.length === 1 ? 0.2 : 1.0);
+                queryTermWeights.set(term, Math.max(queryTermWeights.get(term) || 0, w));
+            }
+        };
+        if (hasStructuredQuery) {
+            addQueryTerms(effectiveUserQuery, 2.5);
+            addQueryTerms(effectiveContextQuery, 0.55);
+        } else {
+            addQueryTerms(effectiveQueryText, 1.0);
+        }
+        const queryTerms = new Set(queryTermWeights.keys());
+
+        const COMPOUND_TAIL_STOPWORDS = new Set([
+            '助理', '经理', '人员', '时候', '地方', '东西', '事情', '问题',
+            '方面', '情况', '房间', '走廊', '大厅', '中心', '系统', '部门',
+            '公司', '手机', '终端'
+        ]);
+        const extractCompoundTail = (label) => {
+            if (typeof label !== 'string') return null;
+            const trimmed = label.trim();
+            if (trimmed.length < 4) return null;
+            const resolvedEnt = this.resolveNpcId(trimmed);
+            if (this.npcs.has(trimmed) || this.npcs.has(resolvedEnt)) return null;
+            let lastSeg = null;
+            for (const part of wordSegmenter.segment(trimmed.toLowerCase())) {
+                if (!part.isWordLike) continue;
+                if (part.segment.length >= 2) lastSeg = part.segment;
+            }
+            if (!lastSeg || lastSeg === trimmed.toLowerCase()) return null;
+            if (COMPOUND_TAIL_STOPWORDS.has(lastSeg) || isShortDigitNoise(lastSeg)) return null;
+            return lastSeg;
+        };
 
         for (const [factId, edge] of npcEdges) {
             const fact = this.facts.get(factId);
@@ -1578,27 +1645,48 @@ export class LongTermEpistemicGraph {
             }
 
             const entities = [];
+            const compoundTails = new Set();
+            const nonLiteralKeywords = new Set();
             if (!edge.distortedContent) {
                 const literal = text.toLowerCase();
                 const namedEntities = new Set(fact.entities || []);
                 for (const label of new Set([...namedEntities, ...(fact.keywords || [])])) {
                     if (typeof label !== 'string') continue;
                     const term = label.trim().toLowerCase();
-                    if (!term) continue;
+                    if (!term || isShortDigitNoise(term)) continue;
                     const npcEntry = this.npcs.get(label);
                     const surfaceForms = npcEntry
                         ? [npcEntry.id, npcEntry.name, ...(Array.isArray(npcEntry.aliases) ? npcEntry.aliases : [])]
                             .filter(v => typeof v === 'string' && v.trim())
                             .map(v => v.trim().toLowerCase())
                         : [term];
-                    if (!surfaceForms.some(form => literal.includes(form))) continue;
+                    const isNamedEntity = namedEntities.has(label);
+                    const isLiteralHit = surfaceForms.some(form => literal.includes(form));
                     terms.add(term);
-                    if (surfaceForms.some(form => query.includes(form))) queryTerms.add(term);
-                    if (namedEntities.has(label)) entities.push(label);
+                    if (!isLiteralHit && !isNamedEntity) {
+                        nonLiteralKeywords.add(term);
+                    }
+                    if (surfaceForms.some(form => query.includes(form))) {
+                        const baseW = hasStructuredQuery
+                            ? (surfaceForms.some(form => userQueryLower.includes(form)) ? 2.5 : 0.55)
+                            : 1.0;
+                        const w = baseW * (term.length === 1 ? 0.2 : 1.0);
+                        queryTermWeights.set(term, Math.max(queryTermWeights.get(term) || 0, w));
+                        queryTerms.add(term);
+                    }
+                    if (isNamedEntity) {
+                        entities.push(label);
+                        const tail = extractCompoundTail(label);
+                        if (tail) {
+                            terms.add(tail);
+                            compoundTails.add(tail);
+                        }
+                    }
                 }
             }
-            visible.set(factId, { fact, edge, text, terms, entities });
+            visible.set(factId, { fact, edge, text, terms, entities, compoundTails, nonLiteralKeywords });
             for (const term of terms) {
+                if (isShortDigitNoise(term)) continue;
                 if (!byTerm.has(term)) byTerm.set(term, []);
                 byTerm.get(term).push(factId);
             }
@@ -1610,11 +1698,23 @@ export class LongTermEpistemicGraph {
                 ? (edge.distortedEmbedding && edge.distortedEmbeddingSpace === space)
                 : (fact.embedding && fact.embeddingSpace === space)
         );
-        const queryVec = canRankByVector ? await this.embedder.embedText(queryText) : null;
+        const queryVec = canRankByVector ? await this.embedder.embedText(effectiveQueryText) : null;
         const candidateMap = new Map();
 
+        let effectiveQueryWeightSum = 0;
+        for (const w of queryTermWeights.values()) effectiveQueryWeightSum += w;
+        const K = Math.max(1.2, Math.min(8, effectiveQueryWeightSum * 0.22));
+
+        const timeQueryText = effectiveUserQuery || (typeof queryText === 'string' ? queryText : '');
+        const currentStoryTime = this.timeAnchor?.currentLabel || this.timeAnchor?.baseLabel || '';
+        const currentFloor = Number.isInteger(this.timeAnchor?.currentFloor) ? this.timeAnchor.currentFloor : null;
+        const asksYesterday = /昨天|昨日|昨晚|昨夜|前一晚|昨天晚上/.test(timeQueryText);
+        const asksNight = /晚|夜/.test(timeQueryText);
+        const asksDayBeforeYesterday = /前天|前晚|前日/.test(timeQueryText);
+        const asksToday = /今天|今早|今晚|刚才|刚刚/.test(timeQueryText);
+
         const rarity = term => Math.log((1 + visible.size) / (byTerm.get(term)?.length || 1));
-        for (const [factId, { fact, edge, text, terms, entities }] of visible) {
+        for (const [factId, { fact, edge, text, terms, entities, nonLiteralKeywords }] of visible) {
             let isSupersededInNpcMind = false;
             let curr = fact;
             const visited = new Set([fact.id]);
@@ -1630,9 +1730,12 @@ export class LongTermEpistemicGraph {
 
             let overlap = 0;
             for (const term of terms) {
-                if (queryTerms.has(term)) overlap += rarity(term);
+                const qw = queryTermWeights.get(term);
+                if (!qw) continue;
+                const kwMult = nonLiteralKeywords.has(term) ? 0.75 : 1.0;
+                overlap += rarity(term) * qw * kwMult;
             }
-            const lexicalScore = overlap / (1 + overlap);
+            const lexicalScore = overlap / (K + overlap);
 
             let similarity = lexicalScore;
             if (queryVec) {
@@ -1646,11 +1749,33 @@ export class LongTermEpistemicGraph {
             const age = Math.max(0, (currentMsgId ?? 0) - (edge.learnedAtMsg || 0));
             const recencyScore = 1 / (1 + 0.004 * age);
 
+            let timeBoost = 0;
+            if (currentStoryTime && fact.timestamp && !edge.distortedContent && (asksYesterday || asksDayBeforeYesterday || asksToday)) {
+                const rel = formatRelativeTimeOffset(fact.timestamp, currentStoryTime, {
+                    factFloor: fact.messageId,
+                    currentFloor
+                });
+                if (asksYesterday && rel === '昨天') {
+                    timeBoost += 0.22;
+                    if (asksNight) {
+                        const parsed = parseStoryDayKey(fact.timestamp);
+                        if (parsed?.periodRank != null && (parsed.periodRank >= 1080 || parsed.periodRank <= 240)) {
+                            timeBoost += 0.12;
+                        }
+                    }
+                } else if (asksDayBeforeYesterday && rel === '前天') {
+                    timeBoost += 0.25;
+                } else if (asksToday && rel.startsWith('今天')) {
+                    timeBoost += 0.15;
+                }
+            }
+
             const statusMultiplier = isSupersededInNpcMind ? 0.35 : 1.0;
             const finalScore = (
                 0.55 * similarity +
                 0.30 * lexicalScore +
-                0.15 * recencyScore
+                0.15 * recencyScore +
+                timeBoost
             ) * statusMultiplier;
 
             candidateMap.set(factId, {
@@ -1674,10 +1799,18 @@ export class LongTermEpistemicGraph {
             });
         }
 
-        const sortedSeeds = Array.from(candidateMap.values())
+        const nonSuperseded = Array.from(candidateMap.values())
             .filter(c => !c.isSupersededInNpcMind)
-            .sort((a, b) => b.score - a.score)
-            .slice(0, topK);
+            .sort((a, b) => b.score - a.score);
+        const hasVisibleFilter = visibleFullFloors instanceof Set && visibleFullFloors.size > 0;
+        const nonVisibleCandidates = hasVisibleFilter
+            ? nonSuperseded.filter(c => !visibleFullFloors.has(c.messageId))
+            : nonSuperseded;
+        const visibleCandidates = hasVisibleFilter
+            ? nonSuperseded.filter(c => visibleFullFloors.has(c.messageId))
+            : [];
+        const visibleBridgeSeeds = visibleCandidates.slice(0, 3);
+        const sortedSeeds = nonVisibleCandidates.slice(0, topK);
 
         const selectedIds = new Set(sortedSeeds.map(s => s.factId));
         const activeFacts = [...sortedSeeds];
@@ -1685,36 +1818,61 @@ export class LongTermEpistemicGraph {
         // 1-Hop 实体扩散（修复小图死锁：visible.size >= 6 才过滤高频词）
         const neighbors = new Map();
         const npcLower = resolvedNpc.toLowerCase();
-        for (const seed of sortedSeeds.slice(0, 3)) {
+        const hop1SeedMap = new Map();
+        for (const s of sortedSeeds.slice(0, 4)) hop1SeedMap.set(s.factId, s);
+        for (const s of visibleBridgeSeeds.slice(0, 3)) {
+            if (!hop1SeedMap.has(s.factId)) hop1SeedMap.set(s.factId, s);
+        }
+        for (const seed of hop1SeedMap.values()) {
+            const seedEntry = visible.get(seed.factId);
             const anchors = new Set(seed.entities.map(name => name.trim().toLowerCase()));
-            for (const term of visible.get(seed.factId).terms) {
-                if (queryTerms.has(term) && term.length > 1) anchors.add(term);
+            if (seedEntry?.compoundTails) {
+                for (const tail of seedEntry.compoundTails) {
+                    if (rarity(tail) >= 1.0) anchors.add(tail);
+                }
+            }
+            for (const term of seedEntry.terms) {
+                if (queryTerms.has(term) && term.length > 1 && !isShortDigitNoise(term)) anchors.add(term);
             }
             for (const term of anchors) {
+                if (!term || isShortDigitNoise(term) || term === npcLower) continue;
                 const linked = byTerm.get(term);
-                if (!linked || linked.length < 2 || (visible.size >= 6 && linked.length * 2 > visible.size) || term === npcLower) continue;
+                if (!linked || linked.length < 2 || (visible.size >= 6 && linked.length * 2 > visible.size)) continue;
                 for (const id of linked) {
                     const neighbor = candidateMap.get(id);
-                    if (selectedIds.has(id) || neighbor.isSupersededInNpcMind) continue;
+                    if (!neighbor || selectedIds.has(id) || neighbor.isSupersededInNpcMind) continue;
+                    if (hasVisibleFilter && visibleFullFloors.has(neighbor.messageId)) continue;
                     if (!neighbors.has(id)) neighbors.set(id, { terms: new Set(), hop: 1 });
                     neighbors.get(id).terms.add(term);
                 }
             }
         }
 
-        // 受限 2-Hop 扩散：仅沿 rarity >= 1.1 的专有实体继续扩散
-        const hop1Ids = [...neighbors.keys()];
-        for (const h1Id of hop1Ids.slice(0, 4)) {
+        // 受限 2-Hop 扩散：按 1-Hop 综合得分降序取 Top-4，仅沿 rarity >= 1.1 的专有实体继续扩散
+        const hop1Ids = [...neighbors.entries()]
+            .map(([id, info]) => {
+                const cand = candidateMap.get(id);
+                const termRarity = [...info.terms].reduce((sum, t) => sum + rarity(t), 0);
+                return { id, hop1Score: (cand?.score || 0) * 0.75 + termRarity * 0.25 };
+            })
+            .sort((a, b) => b.hop1Score - a.hop1Score)
+            .slice(0, 4)
+            .map(x => x.id);
+        for (const h1Id of hop1Ids) {
             const h1Entry = visible.get(h1Id);
             if (!h1Entry) continue;
             const h1Entities = new Set(h1Entry.entities.map(e => e.trim().toLowerCase()));
+            if (h1Entry.compoundTails) {
+                for (const tail of h1Entry.compoundTails) h1Entities.add(tail);
+            }
             for (const ent of h1Entities) {
-                if (!ent || ent === npcLower || rarity(ent) < 1.1) continue;
+                if (!ent || isShortDigitNoise(ent) || ent === npcLower || rarity(ent) < 1.1) continue;
                 const linked = byTerm.get(ent);
                 if (!linked) continue;
                 for (const id2 of linked) {
                     const neighbor2 = candidateMap.get(id2);
                     if (selectedIds.has(id2) || neighbors.has(id2) || !neighbor2 || neighbor2.isSupersededInNpcMind) continue;
+                    if (hasVisibleFilter && visibleFullFloors.has(neighbor2.messageId)) continue;
                     neighbors.set(id2, { terms: new Set([ent]), hop: 2 });
                 }
             }
@@ -1733,6 +1891,24 @@ export class LongTermEpistemicGraph {
         links.sort((a, b) => b.weight - a.weight || b.fact.score - a.fact.score);
         for (const link of links.slice(0, 4)) {
             activeFacts.push({ ...link.fact, isHopExpanded: true, viaEntity: link.via });
+        }
+
+        if (hasVisibleFilter && nonVisibleCandidates.length === 0 && activeFacts.length === 0 && visibleCandidates.length > 0) {
+            for (const fb of visibleCandidates.slice(0, topK)) {
+                selectedIds.add(fb.factId);
+                activeFacts.push({ ...fb, score: fb.score * 0.35 });
+            }
+        } else if (hasVisibleFilter && activeFacts.length < Math.min(2, topK) && visibleBridgeSeeds.length > 0) {
+            const needed = Math.min(2, topK) - activeFacts.length;
+            const fallbackSeeds = visibleBridgeSeeds
+                .filter(c => !selectedIds.has(c.factId))
+                .map(c => ({ ...c, score: c.score * 0.35 }))
+                .sort((a, b) => b.score - a.score)
+                .slice(0, needed);
+            for (const fb of fallbackSeeds) {
+                selectedIds.add(fb.factId);
+                activeFacts.push(fb);
+            }
         }
 
         const historicalFacts = Array.from(candidateMap.values())
@@ -2413,13 +2589,20 @@ export class LongTermEpistemicGraph {
     }
 
     async buildSceneEpistemicPrompt(sceneNpcs = [], currentMsgId, queryText = '', options = {}) {
-        const { topK = 8, maxPromptChars = 3600 } = options;
+        const { topK = 8, maxPromptChars = 3600, visibleFullFloors = null, querySpec = null, userName = '' } = options;
         const npcs = [...new Set(sceneNpcs.map(n => this.resolveNpcId(n)).filter(n => n && !this.archivedNpcs.has(n)))];
 
         const safeQueryText = typeof queryText === 'string' ? queryText : '';
         const factHolders = new Map(); // groupKey -> { factId, holders: Set<npc>, items: Map<npc, item> }
         for (const npc of npcs) {
-            const res = await this.retrieveContextForNpc({ npcId: npc, queryText: safeQueryText, currentMsgId, topK });
+            const res = await this.retrieveContextForNpc({
+                npcId: npc,
+                queryText: safeQueryText,
+                querySpec,
+                currentMsgId,
+                topK,
+                visibleFullFloors
+            });
             const npcEdges = this.knowledgeEdges.get(npc);
             for (const item of res.activeFacts) {
                 const fact = this.facts.get(item.factId);
@@ -2455,11 +2638,13 @@ export class LongTermEpistemicGraph {
             const fact = this.facts.get(factId);
             if (holders.size >= 2) {
                 const sample = items.values().next().value;
+                const maxScore = Math.max(...[...items.values()].map(it => it.score || 0));
                 sharedEntries.push({
                     factId,
                     holders,
                     items,
                     sample,
+                    maxScore,
                     fact: fact || { id: factId, messageId: sample.messageId, orderIndex: sample.orderIndex ?? 0, timestamp: sample.timestamp },
                     edge: null
                 });
@@ -2471,6 +2656,7 @@ export class LongTermEpistemicGraph {
                 privateEntriesByNpc.get(onlyNpc).push({
                     factId,
                     item,
+                    score: item.score || 0,
                     fact: fact || { id: factId, messageId: item.messageId, orderIndex: item.orderIndex ?? 0, timestamp: item.timestamp },
                     edge
                 });
@@ -2488,8 +2674,7 @@ export class LongTermEpistemicGraph {
             return '';
         };
 
-        sharedEntries.sort(compareFactsChronologically);
-        const sharedLines = sharedEntries.map(({ factId, holders, items, sample, fact, edge }) => {
+        const formatSingleSharedLine = ({ factId, holders, items, sample, fact, edge }) => {
             const shortId = sample.shortId || fact?.shortId || factId;
             const timeLabel = formatChronologicalLabel(fact, edge, currentStoryTime, currentFloor);
             const itemList = [...items.values()];
@@ -2499,20 +2684,25 @@ export class LongTermEpistemicGraph {
                 ? ' | ' + OPENING_MEMORY_LABEL
                 : (allHearsay ? ' | 听闻转述' : '');
             return escapeXmlCloseTags(`- [${timeLabel}${source} | ${[...holders].join('、')} 共知 | id=${shortId}] ${sample.effectiveText}`);
-        });
+        };
+
+        const formatSinglePrivateLine = ({ factId, item, fact, edge }) => {
+            const shortId = item.shortId || fact?.shortId || factId;
+            const timeLabel = formatChronologicalLabel(fact, edge, currentStoryTime, currentFloor);
+            const source = formatScenePrivateSource(item);
+            const conflictNote = item.conflictRumor
+                ? `（注：后续曾听闻来自 ${item.conflictRumor.sourceNpc || '他人'} 的冲突传言：“${item.conflictRumor.distortedContent}”，与本人亲历不符/真伪存疑）`
+                : '';
+            return escapeXmlCloseTags(`- [${timeLabel}${source} | id=${shortId}] ${item.effectiveText}${conflictNote}`);
+        };
+
+        sharedEntries.sort(compareFactsChronologically);
+        const sharedLines = sharedEntries.map(formatSingleSharedLine);
 
         const privateByNpc = new Map();
         for (const [onlyNpc, entries] of privateEntriesByNpc) {
             entries.sort(compareFactsChronologically);
-            privateByNpc.set(onlyNpc, entries.map(({ factId, item, fact, edge }) => {
-                const shortId = item.shortId || fact?.shortId || factId;
-                const timeLabel = formatChronologicalLabel(fact, edge, currentStoryTime, currentFloor);
-                const source = formatScenePrivateSource(item);
-                const conflictNote = item.conflictRumor
-                    ? `（注：后续曾听闻来自 ${item.conflictRumor.sourceNpc || '他人'} 的冲突传言：“${item.conflictRumor.distortedContent}”，与本人亲历不符/真伪存疑）`
-                    : '';
-                return escapeXmlCloseTags(`- [${timeLabel}${source} | id=${shortId}] ${item.effectiveText}${conflictNote}`);
-            }));
+            privateByNpc.set(onlyNpc, entries.map(formatSinglePrivateLine));
         }
 
         const timelineHeader = this.timeAnchor?.baseLabel
@@ -2529,42 +2719,182 @@ export class LongTermEpistemicGraph {
             `</epistemic_long_term_memory>`
         ].join('\n');
 
-        const bodyParts = [];
         let budget = Math.max(400, maxPromptChars - header.length - footer.length - 40);
 
-        if (sharedLines.length) {
-            const block = ['【同场角色共有事实（按发生先后从早到晚排列）】：', ...sharedLines].join('\n');
-            if (block.length <= budget) {
-                bodyParts.push(block);
-                budget -= block.length + 1;
-            } else {
-                const kept = ['【同场角色共有事实（按发生先后从早到晚排列）】：'];
-                for (const l of sharedLines) {
-                    if (kept.join('\n').length + l.length + 1 <= budget) kept.push(l);
-                }
-                if (kept.length > 1) {
-                    const block = kept.join('\n');
-                    bodyParts.push(block);
-                    budget -= block.length + 1;
-                }
+        const fullSharedBlock = sharedLines.length
+            ? ['【同场角色共有事实（按发生先后从早到晚排列）】：', ...sharedLines].join('\n')
+            : '';
+        const fullPrivateBlocks = [];
+        for (const [npc, lines] of privateByNpc) {
+            if (lines.length) {
+                fullPrivateBlocks.push(`<private_memory of="${escapeXmlCloseTags(npc)}">\n${lines.join('\n')}\n</private_memory>`);
             }
         }
+        const fullBodyLen = [fullSharedBlock, ...fullPrivateBlocks].filter(Boolean).join('\n').length;
 
-        for (const [npc, lines] of privateByNpc) {
-            const tagOpen = `<private_memory of="${escapeXmlCloseTags(npc)}">`;
-            const tagClose = `</private_memory>`;
-            const inner = [];
-            let used = tagOpen.length + tagClose.length + 2;
-            for (const l of lines) {
-                if (used + l.length + 1 <= budget) {
-                    inner.push(l);
-                    used += l.length + 1;
-                }
+        const bodyParts = [];
+        if (fullBodyLen <= budget) {
+            if (fullSharedBlock) {
+                bodyParts.push(fullSharedBlock);
+                budget -= fullSharedBlock.length + 1;
             }
-            if (inner.length) {
-                const block = `${tagOpen}\n${inner.join('\n')}\n${tagClose}`;
+            for (const block of fullPrivateBlocks) {
                 bodyParts.push(block);
                 budget -= block.length + 1;
+            }
+        } else {
+            const getLocation = (fact) => (this.events.get(fact?.eventId)?.location || '').trim();
+            const isSameDay = (fA, fB) => {
+                if ((fA?.messageId ?? -999) === (fB?.messageId ?? -998)) return true;
+                const curYear = parseStoryDayKey(currentStoryTime)?.year ?? null;
+                const dA = parseStoryDayKey(fA?.timestamp, curYear);
+                const dB = parseStoryDayKey(fB?.timestamp, curYear);
+                if (dA && dB && dA.kind === dB.kind) {
+                    if (dA.kind === 'day') return dA.day === dB.day;
+                    return dA.epochDays === dB.epochDays;
+                }
+                if (currentStoryTime && fA?.timestamp && fB?.timestamp) {
+                    const rA = formatRelativeTimeOffset(fA.timestamp, currentStoryTime, { factFloor: fA.messageId, currentFloor });
+                    const rB = formatRelativeTimeOffset(fB.timestamp, currentStoryTime, { factFloor: fB.messageId, currentFloor });
+                    if (rA && rB) return rA === rB || (rA.startsWith('今天') && rB.startsWith('今天'));
+                }
+                return false;
+            };
+            const isSameLocation = (locA, locB) => {
+                if (!locA || !locB) return false;
+                if (locA === locB) return true;
+                return locA.length >= 2 && locB.length >= 2 && (locA.includes(locB) || locB.includes(locA));
+            };
+            const canMergeCluster = (prev, next, isShared) => {
+                const fA = prev.fact;
+                const fB = next.fact;
+                if (Math.abs((fA?.messageId ?? 0) - (fB?.messageId ?? 0)) > 8) return false;
+                if (isShared) {
+                    const hA = [...prev.holders].sort().join('\0');
+                    const hB = [...next.holders].sort().join('\0');
+                    if (hA !== hB) return false;
+                } else {
+                    if (prev.item.conflictRumor || next.item.conflictRumor) return false;
+                    if (prev.item.sourceType !== next.item.sourceType) return false;
+                    if ((prev.item.sourceNpc || '') !== (next.item.sourceNpc || '')) return false;
+                }
+                return isSameDay(fA, fB) && isSameLocation(getLocation(fA), getLocation(fB));
+            };
+            const formatClustered = (entries, isShared) => {
+                const sorted = entries.slice().sort(compareFactsChronologically);
+                const clusters = [];
+                for (const entry of sorted) {
+                    const lastCluster = clusters[clusters.length - 1];
+                    if (lastCluster && canMergeCluster(lastCluster[lastCluster.length - 1], entry, isShared)) {
+                        lastCluster.push(entry);
+                    } else {
+                        clusters.push([entry]);
+                    }
+                }
+                return clusters.map(cluster => {
+                    if (cluster.length === 1) {
+                        return isShared ? formatSingleSharedLine(cluster[0]) : formatSinglePrivateLine(cluster[0]);
+                    }
+                    const first = cluster[0];
+                    const loc = getLocation(first.fact);
+                    const timeLabel = formatChronologicalLabel(first.fact, first.edge, currentStoryTime, currentFloor);
+                    const subItems = cluster.map(e => {
+                        const sid = (isShared ? e.sample.shortId : e.item.shortId) || e.fact?.shortId || e.factId;
+                        const txt = isShared ? e.sample.effectiveText : e.item.effectiveText;
+                        return `${txt}（id=${sid}）`;
+                    }).join('；');
+                    if (isShared) {
+                        const itemList = cluster.flatMap(e => [...e.items.values()]);
+                        const hasWorldBook = itemList.some(it => it.sourceType === 'WORLD_BOOK');
+                        const allHearsay = itemList.length > 0 && itemList.every(it => it.sourceType === 'HEARSAY');
+                        const source = hasWorldBook ? ' | ' + OPENING_MEMORY_LABEL : (allHearsay ? ' | 听闻转述' : '');
+                        return escapeXmlCloseTags(`- [${timeLabel}${loc ? ' · ' + loc : ''}${source} | ${[...first.holders].join('、')} 共知] ${subItems}`);
+                    }
+                    const source = formatScenePrivateSource(first.item);
+                    return escapeXmlCloseTags(`- [${timeLabel}${loc ? ' · ' + loc : ''}${source}] ${subItems}`);
+                });
+            };
+            const renderSceneBody = (selShared, selPrivByNpc) => {
+                const parts = [];
+                if (selShared.length) {
+                    parts.push(['【同场角色共有事实（按发生先后从早到晚排列）】：', ...formatClustered(selShared, true)].join('\n'));
+                }
+                for (const npc of npcs) {
+                    const list = selPrivByNpc.get(npc);
+                    if (list?.length) {
+                        parts.push(`<private_memory of="${escapeXmlCloseTags(npc)}">\n${formatClustered(list, false).join('\n')}\n</private_memory>`);
+                    }
+                }
+                return parts;
+            };
+
+            const sharedCap = Math.floor(budget * 0.50);
+            const sharedByScore = sharedEntries.slice().sort((a, b) => b.maxScore - a.maxScore || compareFactsChronologically(a, b));
+            const selectedShared = [];
+            const remainingShared = [];
+            for (const sEntry of sharedByScore) {
+                const candidateShared = [...selectedShared, sEntry];
+                const blockLen = ['【同场角色共有事实（按发生先后从早到晚排列）】：', ...formatClustered(candidateShared, true)].join('\n').length;
+                if (blockLen <= sharedCap) {
+                    selectedShared.push(sEntry);
+                } else {
+                    remainingShared.push(sEntry);
+                }
+            }
+
+            const resolvedUserName = userName ? this.resolveNpcId(userName) : '';
+            const privNpcs = [...privateEntriesByNpc.keys()];
+            const orderedPrivNpcs = resolvedUserName && privNpcs.includes(resolvedUserName)
+                ? [...privNpcs.filter(n => n !== resolvedUserName), resolvedUserName]
+                : privNpcs;
+
+            const privPools = new Map();
+            const privCursors = new Map();
+            const selectedPrivateByNpc = new Map();
+            for (const npc of orderedPrivNpcs) {
+                const sorted = (privateEntriesByNpc.get(npc) || [])
+                    .slice()
+                    .sort((a, b) => b.score - a.score || compareFactsChronologically(a, b));
+                privPools.set(npc, sorted);
+                privCursors.set(npc, 0);
+                selectedPrivateByNpc.set(npc, []);
+            }
+
+            let madeProgress = true;
+            while (madeProgress) {
+                madeProgress = false;
+                for (const npc of orderedPrivNpcs) {
+                    const pool = privPools.get(npc);
+                    let idx = privCursors.get(npc);
+                    while (idx < pool.length) {
+                        const cand = pool[idx];
+                        idx++;
+                        const nextList = [...selectedPrivateByNpc.get(npc), cand];
+                        const nextPrivMap = new Map(selectedPrivateByNpc);
+                        nextPrivMap.set(npc, nextList);
+                        const renderedLen = renderSceneBody(selectedShared, nextPrivMap).join('\n').length;
+                        if (renderedLen <= budget) {
+                            selectedPrivateByNpc.set(npc, nextList);
+                            madeProgress = true;
+                            break;
+                        }
+                    }
+                    privCursors.set(npc, idx);
+                }
+            }
+
+            for (const sEntry of remainingShared) {
+                const candidateShared = [...selectedShared, sEntry];
+                const renderedLen = renderSceneBody(candidateShared, selectedPrivateByNpc).join('\n').length;
+                if (renderedLen <= budget) {
+                    selectedShared.push(sEntry);
+                }
+            }
+
+            const finalParts = renderSceneBody(selectedShared, selectedPrivateByNpc);
+            bodyParts.push(...finalParts);
+            if (finalParts.length) {
+                budget -= finalParts.join('\n').length + 1;
             }
         }
 
