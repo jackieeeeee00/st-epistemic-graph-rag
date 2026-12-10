@@ -334,6 +334,7 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
                 return {
                     ...f,
                     id: finalId,
+                    ...((f.isCore || f.core || f.importance === 'core') ? { isCore: true } : {}),
                     ...(factStoryTime ? { timestamp: factStoryTime } : {}),
                     supersedesFactId: f.supersedesFactId
                         ? (idMap.get(f.supersedesFactId) ?? f.supersedesFactId)
@@ -1062,14 +1063,25 @@ async function startBackfill(mode = 'gap') {
                 const staged = new LongTermEpistemicGraph(embedder);
                 staged.deserialize(graph.serialize({ binaryEmbeddings: true }));
                 const replace = new Set([...obsolete, ...decoded.map(item => item.event.id)]);
+                const preservedCoreIds = new Set();
+                const preservedCoreByContent = new Set();
                 for (const [id, fact] of staged.facts) {
                     if (!replace.has(fact.eventId)) continue;
+                    if (fact.isCore) {
+                        preservedCoreIds.add(id);
+                        preservedCoreByContent.add(`${fact.eventId}::${String(fact.content || '').trim()}`);
+                    }
                     staged.facts.delete(id);
                     for (const entity of fact.entities) staged.entities.get(entity)?.delete(id);
                     for (const edges of staged.knowledgeEdges.values()) edges.delete(id);
                 }
                 for (const id of replace) staged.events.delete(id);
                 for (const item of decoded) {
+                    for (const f of (item.facts || [])) {
+                        if (preservedCoreIds.has(f.id) || preservedCoreByContent.has(`${item.event.id}::${String(f.content || '').trim()}`)) {
+                            f.isCore = true;
+                        }
+                    }
                     item.event.backfill.usable = item.facts.length > 0;
                     await staged.ingestEvent(item);
                 }
@@ -1440,7 +1452,7 @@ Write fact content, entities, and keywords in the story's primary language.
  "location":"<place>",
  "facts":[{"id":"fact_<n>","storyTime":"<optional per-fact story time if flashback/time-skip>","content":"<one concrete sentence of what objectively happened>",
            "entities":["<character|object|place>"],"keywords":["<retrieval keywords>"],
-           "isSecret":<true|false>,"anchor":"<3-6 char exact phrase from prose, optional for sensitive facts>",
+           "isSecret":<true|false>,"core":<optional true for lasting turning points>,"anchor":"<3-6 char exact phrase from prose, optional for sensitive facts>",
            "supersedesFactId":"<id or shortId (e.g. f1) of the fact this new one replaces, or null>"}],
  "grants":[{"npcId":"<character>","factId":"fact_<n>","sourceType":"ACTOR|WITNESS|HEARSAY|INFERRED|RUMOR_FALSE",
             "sourceNpc":"<who told them, null if direct>","confidence":<0-1>}]}
@@ -1455,7 +1467,8 @@ Rules:
 <graph_op>{"type":"TELL","from":"<speaker>","to":"<listener>","factId":"<fact id or shortId>","text":"<what was actually said>","isFalseRumor":<true|false>}</graph_op>
 6. For any setting, split a plainly perceptible cue from its interpretation. On a fact, mark easy-to-miss cues with "subtle":true and set "requiresAbilities" to the exact established ability names needed to perceive or interpret it. Ordinary observations need no ability. Names are story-specific. Never invent a skill or grant everyone a detail just because they share a scene.
 7. For a subtle or skilled direct observation, include "noticedCue" on the grant: the concrete opportunity, access and attention during this scene. For INFERRED, list the IDs (or shortIds like "f1") of clues already known to that character in "basisFactIds". Keep uncertain interpretations as guesses in prose. Mere presence, profession, a narrator's statement or the correct answer itself cannot supply a premise. Grant testimony separately as what the listener heard.
-8. If nothing graph-worthy happened, still emit the block with empty arrays.`;
+8. Optional "core":true on a fact ONLY for lasting relationship/attitude turning points (usually 0-1 per scene; never routine dialogue).
+9. If nothing graph-worthy happened, still emit the block with empty arrays.`;
 
 function buildGraphRulesText(settings = getSettings()) {
     return `${GRAPH_RULES_TEXT}\n\n${describeAssistantStoryBody(currentStoryFilter(settings))}`;
@@ -1742,6 +1755,7 @@ const wandActions = {
                 content: fact.content,
                 distortedContent: edge.distortedContent || null,
                 isSecret: Boolean(fact.isSecret),
+                isCore: Boolean(fact.isCore),
                 sourceType: edge.sourceType,
                 sourceNpc: edge.sourceNpc || null,
                 learnedAtMsg: edge.learnedAtMsg,
@@ -1966,6 +1980,17 @@ const wandActions = {
             if (ok) await persistCurrentGraph(chatId);
             updateStatus();
             return ok;
+        });
+    },
+    async toggleFactCore(factId, isCore) {
+        const chatId = currentChatId();
+        if (!factId || !chatId || chatId !== activeGraphChatId || backfillJob) return { ok: false, factId, isCore: false };
+        return enqueueGraphWrite(chatId, async () => {
+            const nextCore = Boolean(isCore);
+            const ok = graph.setFactCore(factId, nextCore);
+            if (ok) await persistCurrentGraph(chatId);
+            updateStatus();
+            return { ok, factId, isCore: ok ? nextCore : false };
         });
     },
     async bindLegacyVectors({ force = false } = {}) {

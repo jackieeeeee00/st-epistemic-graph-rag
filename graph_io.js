@@ -155,6 +155,7 @@ export function exportGraphJson(targetGraph, { includeEmbeddings = false } = {})
                 entities: f.entities,
                 keywords: f.keywords,
                 isSecret: f.isSecret,
+                ...(f.isCore && { isCore: true }),
                 ...(f.anchor && { anchor: f.anchor }),
                 ...(f.supersedesFactId && { supersedesFactId: f.supersedesFactId }),
                 ...(f.subtle && { subtle: true }),

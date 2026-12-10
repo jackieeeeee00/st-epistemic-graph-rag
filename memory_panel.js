@@ -251,6 +251,7 @@ function memoriesTabHtml() {
           <input class="text_pole egm-search-input" type="search" data-wb="search" value="${escapeHtml(memorySearchQuery)}" placeholder="搜索当前角色记忆关键词…">
           <div class="egm-filter-pills" role="group" aria-label="筛选记忆类型">
             <button type="button" class="egm-pill-btn ${memoryFilter === 'all' ? 'is-active' : ''}" data-action="setFilter" data-filter="all">全部</button>
+            <button type="button" class="egm-pill-btn ${memoryFilter === 'core' ? 'is-active' : ''}" data-action="setFilter" data-filter="core">仅核心 ⭐</button>
             <button type="button" class="egm-pill-btn ${memoryFilter === 'secret' ? 'is-active' : ''}" data-action="setFilter" data-filter="secret">仅秘密 🔒</button>
             <button type="button" class="egm-pill-btn ${memoryFilter === 'rumor' ? 'is-active' : ''}" data-action="setFilter" data-filter="rumor">传闻与存疑</button>
           </div>
@@ -733,6 +734,7 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
     const rawItems = Array.isArray(inspected?.items) ? inspected.items : [];
     const q = memorySearchQuery.trim().toLowerCase();
     const items = rawItems.filter(item => {
+        if (memoryFilter === 'core' && !item.isCore) return false;
         if (memoryFilter === 'secret' && !item.isSecret) return false;
         if (memoryFilter === 'rumor' && !item.distortedContent && !item.conflictRumor && item.sourceType !== 'HEARSAY' && item.sourceType !== 'RUMOR_FALSE') return false;
         if (!q) return true;
@@ -762,7 +764,7 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
         const isDistorted = Boolean(item.distortedContent);
         const displayText = item.distortedContent || item.content || '';
         const conflict = item.conflictRumor;
-        return `<article class="egm-memory-card">
+        return `<article class="egm-memory-card${item.isCore ? ' is-core' : ''}">
           <div class="egm-memory-main">
             <div class="egm-memory-text">${escapeHtml(displayText)}</div>
             ${isDistorted ? `<div class="egm-rumor-box"><span class="egm-badge egm-badge-distorted">失真传闻</span> 该角色记住的是局部或失真版本</div>` : ''}
@@ -773,6 +775,7 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
             </div>
           </div>
           <div class="egm-memory-actions">
+            <button class="menu_button egm-btn-sm egm-btn-core${item.isCore ? ' is-active' : ''}" type="button" data-action="toggleFactCore" data-fact-id="${escapeHtml(item.factId)}" data-is-core="${item.isCore ? '1' : '0'}" title="标为核心记忆：相关角色在场时常驻提示词顶部">${item.isCore ? '⭐' : '☆'}</button>
             <button class="menu_button egm-btn-sm" type="button" data-action="revokeFact" data-fact-id="${escapeHtml(item.factId)}">忘却</button>
             <button class="menu_button egm-btn-sm egm-btn-danger" type="button" data-action="deleteFact" data-fact-id="${escapeHtml(item.factId)}">删除</button>
           </div>
@@ -1314,6 +1317,15 @@ async function handleClick(event) {
             }
         } else if (action === 'saveNpcMeta') {
             await saveNpcMetaFromPanel();
+        } else if (action === 'toggleFactCore') {
+            const factId = button.dataset.factId;
+            const cur = button.dataset.isCore === '1';
+            if (!factId || !actions?.toggleFactCore) return;
+            const res = await actions.toggleFactCore(factId, !cur);
+            if (res?.ok) {
+                refresh();
+                setNotice(res.isCore ? '⭐ 已标为核心记忆（常驻提示词顶部）' : '☆ 已取消核心记忆标记', 'ok');
+            }
         } else if (action === 'revokeFact') {
             const factId = button.dataset.factId;
             if (!selectedNpcId || !factId || !actions?.revokeNpcFact) return;
