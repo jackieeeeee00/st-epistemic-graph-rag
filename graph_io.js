@@ -85,13 +85,14 @@ export async function importGraphJson(text, targetGraph) {
                 ...(ev.backfill && { backfill: ev.backfill })
             },
             facts: cleanFacts
-        });
+        }, { allowConsolidationFields: true });
 
         factCount += cleanFacts.length;
         grantsToApply.push(...validGrants.map(g => ({ learnedAtMsg: Number(ev.messageId ?? 0), ...g })));
     }
 
     const refused = targetGraph.applyGrants(grantsToApply);
+    targetGraph.rebuildDerivedIndexes?.();
     if (Array.isArray(payload.archivedNpcs)) {
         for (const id of payload.archivedNpcs) {
             if (typeof id === 'string' && targetGraph.npcs.has(id)) targetGraph.archiveNpc(id);
@@ -161,6 +162,12 @@ export function exportGraphJson(targetGraph, { includeEmbeddings = false } = {})
                 ...(f.subtle && { subtle: true }),
                 ...(f.inferenceTarget && { inferenceTarget: true }),
                 ...(f.requiresAbilities?.length && { requiresAbilities: f.requiresAbilities }),
+                ...(f.isEpisode && { isEpisode: true }),
+                ...(Array.isArray(f.childFactIds) && f.childFactIds.length && { childFactIds: f.childFactIds }),
+                ...(Array.isArray(f.floorRange) && f.floorRange.length >= 2 && { floorRange: f.floorRange }),
+                ...(f.timeRangeLabel && { timeRangeLabel: f.timeRangeLabel }),
+                ...(f.consolidatedInto && { consolidatedInto: f.consolidatedInto }),
+                ...(Number.isInteger(f.createdAtMsgId) && { createdAtMsgId: f.createdAtMsgId }),
                 ...(includeEmbeddings && f.embedding && {
                     embedding: f.embedding,
                     embeddingSpace: f.embeddingSpace || null

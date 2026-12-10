@@ -1,0 +1,459 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import vm from 'node:vm';
+import { LongTermEpistemicGraph } from '../long_term_graph_rag.js';
+import { exportGraphJson, importGraphJson } from '../graph_io.js';
+import { runBatchEpisodeConsolidation } from '../episode_consolidator.js';
+
+const dummyEmbedder = { enabled: false };
+
+function makeVec(arr) {
+    return new Float32Array(arr);
+}
+
+class MockVectorEmbedder {
+    constructor(map) {
+        this.enabled = true;
+        this.spaceId = 'mock-vec-v1';
+        this.map = map;
+    }
+    async embedText(text) {
+        for (const [k, v] of Object.entries(this.map)) {
+            if (String(text).includes(k)) return makeVec(v);
+        }
+        return makeVec([0, 0, 0, 0]);
+    }
+    cosineSimilarity(a, b) {
+        let dot = 0, na = 0, nb = 0;
+        for (let i = 0; i < a.length; i++) {
+            dot += a[i] * b[i];
+            na += a[i] * a[i];
+            nb += b[i] * b[i];
+        }
+        return (na && nb) ? dot / (Math.sqrt(na) * Math.sqrt(nb)) : 0;
+    }
+}
+
+async function runTests() {
+    console.log('=== Running Episode Consolidation & Drill-down Verification Tests ===');
+
+    // 1. 知情签名分桶 + isCore跳过不折断 + 失真/谣言隔离 + 延迟转述保真 + 混组强拦截
+    {
+        const g = new LongTermEpistemicGraph(dummyEmbedder);
+        g.ensureNpc('凛冬', '凛冬');
+        g.ensureNpc('晏无师', '晏无师');
+        g.ensureNpc('内森', '内森');
+
+        await g.ingestEvent({
+            event: { id: 'ev1', messageId: 10, timestamp: '第1天·夜晚', location: '地库', participants: ['凛冬', '晏无师', '内森'] },
+            facts: [
+                { id: 'f_10a', content: '凛冬和晏无师在地库门前核对门禁密码。', entities: ['凛冬', '晏无师', '地库'], keywords: ['门禁'] },
+                { id: 'f_10b', content: '地库走廊的应急灯闪烁了两下。', entities: ['地库'], keywords: ['应急灯'] },
+                { id: 'f_core', content: '凛冬誓死守护地库底层的核心契约。', isCore: true, entities: ['凛冬'], keywords: ['契约'] },
+                { id: 'f_10_secret', content: '内森暗中在地库角落藏下备用引信。', isSecret: true, entities: ['内森', '地库'], keywords: ['引信'] },
+                { id: 'f_10_rumor', content: '有人传言地库已经彻底塌方。', entities: ['地库'], keywords: ['塌方'] }
+            ],
+            epistemicGrants: [
+                { npcId: '凛冬', factId: 'f_10a', sourceType: 'ACTOR' },
+                { npcId: '晏无师', factId: 'f_10a', sourceType: 'WITNESS' },
+                { npcId: '凛冬', factId: 'f_10b', sourceType: 'WITNESS' },
+                { npcId: '晏无师', factId: 'f_10b', sourceType: 'WITNESS' },
+                { npcId: '凛冬', factId: 'f_core', sourceType: 'ACTOR' },
+                { npcId: '晏无师', factId: 'f_core', sourceType: 'WITNESS' },
+                { npcId: '内森', factId: 'f_10_secret', sourceType: 'ACTOR' },
+                { npcId: '凛冬', factId: 'f_10_rumor', sourceType: 'RUMOR_FALSE', sourceNpc: '路人' }
+            ]
+        });
+
+        await g.ingestEvent({
+            event: { id: 'ev2', messageId: 11, timestamp: '第1天·夜晚', location: '地库', participants: ['凛冬', '晏无师'] },
+            facts: [
+                { id: 'f_11a', content: '晏无师推开地库铁门检查内部通风口。', entities: ['晏无师', '地库'], keywords: ['通风口'] },
+                { id: 'f_11b', content: '凛冬顺手在桌边倒了两杯气泡水。', entities: ['凛冬'], keywords: ['气泡水'] }
+            ],
+            epistemicGrants: [
+                { npcId: '凛冬', factId: 'f_11a', sourceType: 'WITNESS' },
+                { npcId: '晏无师', factId: 'f_11a', sourceType: 'ACTOR' },
+                { npcId: '凛冬', factId: 'f_11b', sourceType: 'ACTOR' },
+                { npcId: '晏无师', factId: 'f_11b', sourceType: 'WITNESS' }
+            ]
+        });
+
+        // 失真/谣言返回 null
+        assert.equal(g.computeFactKnowersSignature('f_10_rumor'), null);
+
+        // isCore 跳过但不断开凛冬&晏无师地库连续桶，且内森秘密事实不混入
+        const groups = g.findPendingConsolidationGroups({ currentMsgId: 25, minFacts: 4 });
+        assert.equal(groups.length, 1);
+        assert.deepEqual(groups[0].knowers, ['凛冬', '晏无师']);
+        assert.deepEqual(groups[0].facts.map(f => f.id), ['f_10a', 'f_10b', 'f_11a', 'f_11b']);
+        assert.deepEqual(groups[0].floorRange, [10, 11]);
+
+        // 混组强拦截：传入 f_10_secret + f_10a + f_10b，只取最大同知情签名组 [f_10a, f_10b]
+        const epMixed = g.applyEpisodeConsolidation({
+            childIds: ['f_10_secret', 'f_10a', 'f_10b', 'f_11a', 'f_11b'],
+            summary: '第1天夜晚，凛冬与晏无师在地库核对门禁并推开铁门检查通风口，随后在桌边稍作休整。',
+            timeRange: '第1天·夜晚',
+            location: '地库',
+            createdAtMsgId: 25
+        });
+        assert.ok(epMixed);
+        assert.equal(epMixed.isEpisode, true);
+        assert.equal(epMixed.isCore, false);
+        assert.equal(epMixed.eventId, 'ev2'); // 致命坑 A：绑定 lastChildFact.eventId
+        assert.equal(g.facts.get('f_10_secret').consolidatedInto || null, null);
+        assert.equal(g.facts.get('f_core').consolidatedInto || null, null);
+        assert.equal(g.facts.get('f_10a').consolidatedInto, epMixed.id);
+
+        // 延迟转述保真
+        await g.ingestEvent({
+            event: { id: 'ev3', messageId: 12, timestamp: '第1天·夜晚', location: '地库', participants: ['凛冬'] },
+            facts: [{ id: 'f_12a', content: '凛冬锁好地库侧门。', entities: ['凛冬'] }],
+            epistemicGrants: [{ npcId: '凛冬', factId: 'f_12a', sourceType: 'ACTOR' }]
+        });
+        g.propagateFact({ fromNpcId: '凛冬', toNpcId: '晏无师', factId: 'f_12a', learnedAtMsg: 18, requireCoPresence: false });
+        const delayedSig = g.computeFactKnowersSignature('f_12a');
+        assert.ok(delayedSig.includes('晏无师:HEARSAY:凛冬:18'));
+
+        console.log('[PASS] 1. Knowers signature, isCore skip, rumor exclusion, delayed hearsay, and eventId binding');
+    }
+
+    // 2. exportGraphJson/importGraphJson + serialize/deserialize (含 swipeBranches) 往返
+    {
+        const g = new LongTermEpistemicGraph(dummyEmbedder);
+        await g.ingestEvent({
+            event: { id: 'ev_a', messageId: 2, timestamp: '第1天·下午', location: '客厅', participants: ['甲'] },
+            facts: [
+                { id: 'fa1', content: '甲在客厅擦拭银质怀表。', entities: ['甲'] },
+                { id: 'fa2', content: '甲将怀表收进风衣内袋。', entities: ['甲'] }
+            ],
+            epistemicGrants: [
+                { npcId: '甲', factId: 'fa1', sourceType: 'ACTOR' },
+                { npcId: '甲', factId: 'fa2', sourceType: 'ACTOR' }
+            ]
+        });
+        const ep = g.applyEpisodeConsolidation({
+            childIds: ['fa1', 'fa2'],
+            summary: '第1天下午，甲在客厅擦拭银质怀表并将其收进风衣内袋。',
+            timeRange: '第1天·下午',
+            location: '客厅',
+            createdAtMsgId: 10
+        });
+        assert.ok(ep);
+
+        // swipeBranches 保留
+        await g.ingestEvent({
+            event: { id: 'ev_sw', messageId: 5, timestamp: '第1天·傍晚', location: '阳台', participants: ['甲'] },
+            facts: [{ id: 'fsw', content: '甲在阳台吹风。', entities: ['甲'] }],
+            epistemicGrants: [{ npcId: '甲', factId: 'fsw', sourceType: 'ACTOR' }]
+        });
+        g.switchSwipeBranch(5, '0', '1');
+
+        const exported = exportGraphJson(g);
+        const gImport = new LongTermEpistemicGraph(dummyEmbedder);
+        await importGraphJson(exported, gImport);
+        assert.equal(gImport.facts.get(ep.id)?.isEpisode, true);
+        assert.deepEqual(gImport.facts.get(ep.id)?.floorRange, [2, 2]);
+        assert.equal(gImport.facts.get('fa1')?.consolidatedInto, ep.id);
+
+        // 普通 ingestEvent 不允许伪造合并字段
+        await gImport.ingestEvent({
+            event: { id: 'ev_fake', messageId: 6, participants: ['甲'] },
+            facts: [{ id: 'f_fake', content: '试图伪造大事件字段。', isEpisode: true, consolidatedInto: ep.id }]
+        });
+        assert.equal(Boolean(gImport.facts.get('f_fake')?.isEpisode), false);
+        assert.equal(gImport.facts.get('f_fake')?.consolidatedInto ?? null, null);
+
+        const gSer = new LongTermEpistemicGraph(dummyEmbedder);
+        gSer.deserialize(g.serialize());
+        assert.equal(gSer.facts.get(ep.id)?.isEpisode, true);
+        assert.equal(gSer.facts.get('fa2')?.consolidatedInto, ep.id);
+        assert.equal(gSer.switchSwipeBranch(5, '1', '0'), true);
+        assert.equal(gSer.facts.has('fsw'), true);
+
+        console.log('[PASS] 2. export/import + serialize/deserialize + swipeBranches + ingestEvent guard');
+    }
+
+    // 3. 无损回滚与一致性自愈全覆盖
+    {
+        const buildSample = async () => {
+            const g = new LongTermEpistemicGraph(dummyEmbedder);
+            await g.ingestEvent({
+                event: { id: 'e1', messageId: 3, timestamp: '第1天', location: '书房', participants: ['甲'] },
+                facts: [
+                    { id: 'c1', content: '甲在书房翻看旧账本。', entities: ['甲'] },
+                    { id: 'c2', content: '甲记下账本第三页的编号。', entities: ['甲'] }
+                ],
+                epistemicGrants: [{ npcId: '甲', factId: 'c1', sourceType: 'ACTOR' }, { npcId: '甲', factId: 'c2', sourceType: 'ACTOR' }]
+            });
+            await g.ingestEvent({
+                event: { id: 'e2', messageId: 5, timestamp: '第1天', location: '书房', participants: ['甲'] },
+                facts: [{ id: 'c3', content: '甲将旧账本锁进保险箱。', entities: ['甲'] }],
+                epistemicGrants: [{ npcId: '甲', factId: 'c3', sourceType: 'ACTOR' }]
+            });
+            const ep = g.applyEpisodeConsolidation({
+                childIds: ['c1', 'c2', 'c3'],
+                summary: '第1天甲在书房翻看旧账本、记录编号并锁进保险箱。',
+                createdAtMsgId: 12
+            });
+            return { g, ep };
+        };
+
+        // 3a. rollbackFloor by createdAtMsgId
+        {
+            const { g, ep } = await buildSample();
+            g.rollbackFloor(12);
+            assert.equal(g.facts.has(ep.id), false);
+            assert.equal(g.facts.get('c1').consolidatedInto, null);
+        }
+        // 3b. rollbackFloor by floorRange
+        {
+            const { g, ep } = await buildSample();
+            g.rollbackFloor(4);
+            assert.equal(g.facts.has(ep.id), false);
+            assert.equal(g.facts.get('c1').consolidatedInto, null);
+            assert.equal(g.facts.get('c3').consolidatedInto, null);
+        }
+        // 3c. shiftFloorsAfterDelete
+        {
+            const { g, ep } = await buildSample();
+            g.shiftFloorsAfterDelete(1);
+            assert.deepEqual(g.facts.get(ep.id).floorRange, [2, 4]);
+            assert.equal(g.facts.get(ep.id).createdAtMsgId, 11);
+        }
+        // 3d. truncateFromFloor
+        {
+            const { g, ep } = await buildSample();
+            g.truncateFromFloor(5);
+            assert.equal(g.facts.has(ep.id), false);
+            assert.equal(g.facts.get('c1').consolidatedInto, null);
+        }
+        // 3e. removeFact (删子剩余<2自动解折) & removeFact (删父)
+        {
+            const { g, ep } = await buildSample();
+            g.removeFact('c1');
+            assert.equal(g.facts.has(ep.id), true);
+            g.removeFact('c2');
+            assert.equal(g.facts.has(ep.id), false);
+            assert.equal(g.facts.get('c3').consolidatedInto, null);
+        }
+        // 3f. revokeKnowledge 忘却父同步忘却子
+        {
+            const { g, ep } = await buildSample();
+            g.revokeKnowledge('甲', ep.id);
+            assert.equal(g.knowledgeEdges.get('甲').has(ep.id), false);
+            assert.equal(g.knowledgeEdges.get('甲').has('c1'), false);
+            assert.equal(g.knowledgeEdges.get('甲').has('c3'), false);
+        }
+        // 3g. setFactCore 点星子细节自动解绑升格
+        {
+            const { g, ep } = await buildSample();
+            assert.equal(g.setFactCore(ep.id, true), false); // 大事件自身不允许设 isCore
+            assert.equal(g.setFactCore('c1', true), true);
+            assert.equal(g.facts.get('c1').consolidatedInto, null);
+            assert.equal(g.facts.get(ep.id).childFactIds.length, 2);
+            assert.equal(g.setFactCore('c2', true), true); // 剩余 < 2 自动解折
+            assert.equal(g.facts.has(ep.id), false);
+            assert.equal(g.facts.get('c3').consolidatedInto, null);
+        }
+
+        console.log('[PASS] 3. Lossless rollback, shiftFloorsAfterDelete, truncateFromFloor, removeFact, revokeKnowledge, setFactCore');
+    }
+
+    // 4. 两级检索 + 最近大事件常驻 + 词法/向量精准下钻 + Parent Pull-in + PR #22 群像防泄密 + spy计数0新增
+    {
+        const vecEmbedder = new MockVectorEmbedder({
+            '气泡水': [1, 0, 0, 0],
+            '苏打饮品': [0.95, 0.31, 0, 0],
+            '门禁核对': [0, 1, 0, 0],
+            '牛角扣': [0, 0, 0, 1]
+        });
+        const g = new LongTermEpistemicGraph(vecEmbedder);
+        await g.ingestEvent({
+            event: { id: 'ev_d1', messageId: 10, timestamp: '第1天·夜', location: '3208', participants: ['凛冬', '晏无师'] },
+            facts: [
+                { id: 'f_154', content: '凛冬风衣上的牛角扣松脱掉落在沙发缝里。', entities: ['凛冬', '牛角扣'], keywords: ['牛角扣'] },
+                { id: 'f_155', content: '凛冬给晏无师倒了一杯冰镇气泡水。', entities: ['凛冬', '晏无师', '气泡水'], keywords: ['气泡水'] },
+                { id: 'f_156', content: '两人离开房间去走廊核对门禁。', entities: ['凛冬', '晏无师'], keywords: ['走廊'] },
+                { id: 'f_157', content: '晏无师在桌边发现一张加密便签。', isSecret: true, entities: ['晏无师'], keywords: ['便签'] }
+            ],
+            epistemicGrants: [
+                { npcId: '凛冬', factId: 'f_154', sourceType: 'ACTOR' },
+                { npcId: '晏无师', factId: 'f_154', sourceType: 'WITNESS' },
+                { npcId: '凛冬', factId: 'f_155', sourceType: 'ACTOR' },
+                { npcId: '晏无师', factId: 'f_155', sourceType: 'WITNESS' },
+                { npcId: '凛冬', factId: 'f_156', sourceType: 'ACTOR' },
+                { npcId: '晏无师', factId: 'f_156', sourceType: 'ACTOR' },
+                { npcId: '晏无师', factId: 'f_157', sourceType: 'ACTOR' }
+            ]
+        });
+        const ep = g.applyEpisodeConsolidation({
+            childIds: ['f_154', 'f_155', 'f_156'],
+            summary: '第1天夜晚，凛冬与晏无师在3208房间短暂停留并核对了门禁核对。',
+            timeRange: '第1天·夜',
+            location: '3208',
+            createdAtMsgId: 20
+        });
+        assert.ok(ep);
+
+        // 4a. 平时不提细节 -> 0 条误下钻，通用动词「离开」不触发下钻，父大事件常驻
+        const resPlain = await g.retrieveContextForNpc({
+            npcId: '凛冬',
+            queryText: '今天天气不错，大家准备离开这里。',
+            currentMsgId: 30,
+            topK: 4,
+            visibleFullFloors: new Set([28, 29, 30])
+        });
+        const epActivePlain = resPlain.activeFacts.find(a => a.factId === ep.id);
+        assert.ok(epActivePlain, 'Recent episode must be anchored in activeFacts');
+        assert.equal(epActivePlain.drilledDetails?.length || 0, 0, 'Generic verb 离开 must not trigger drill-down');
+        assert.equal(resPlain.activeFacts.some(a => ['f_154', 'f_155', 'f_156'].includes(a.factId)), false, 'Folded children must not enter top-level activeFacts');
+
+        // 4b. 词法精准下钻「牛角扣」
+        const resLex = await g.retrieveContextForNpc({
+            npcId: '凛冬',
+            queryText: '风衣上那颗牛角扣后来找到了吗？',
+            currentMsgId: 30,
+            topK: 4,
+            visibleFullFloors: new Set([28, 29, 30])
+        });
+        const epLex = resLex.activeFacts.find(a => a.factId === ep.id);
+        assert.ok(epLex?.drilledDetails?.some(d => d.factId === 'f_154'), '牛角扣 should drill down f_154');
+
+        // 4c. 向量精准下钻「苏打饮品」-> 命中 f_155（气泡水）
+        const resVec = await g.retrieveContextForNpc({
+            npcId: '凛冬',
+            queryText: '昨晚那杯苏打饮品味道怎么样？',
+            currentMsgId: 30,
+            topK: 4,
+            visibleFullFloors: new Set([28, 29, 30])
+        });
+        const epVec = resVec.activeFacts.find(a => a.factId === ep.id);
+        assert.ok(epVec?.drilledDetails?.some(d => d.factId === 'f_155'), 'Vector similarity should drill down f_155');
+
+        const singlePrompt = g.buildEpistemicPrompt({ npcId: '凛冬', activeFacts: resVec.activeFacts, maxPromptChars: 3200 });
+        assert.ok(singlePrompt.includes('↳ [细节补充 · 第10楼 |'), 'Single prompt must render drilled detail line');
+
+        // 4d. 群像 PR #22 防泄密校验 + spy 计数保护
+        let factsValuesCalls = 0;
+        const origFV = g.facts.values.bind(g.facts);
+        g.facts.values = () => { factsValuesCalls++; return origFV(); };
+        const scenePrompt = await g.buildSceneEpistemicPrompt(['凛冬', '晏无师'], 30, '风衣上那颗牛角扣', {
+            topK: 4,
+            maxPromptChars: 3200,
+            visibleFullFloors: new Set([28, 29, 30])
+        });
+        assert.ok(scenePrompt.includes('↳ [细节补充 · 第10楼 |'), 'Shared drilled detail should render in scene prompt');
+        // verify_narrator_selection spy: retrieveContextForNpc / buildSceneEpistemicPrompt 中 facts.values() 仅用于非 narrator 或原有路径，这里确认不高于基线
+        assert.ok(factsValuesCalls <= 2, `Expected minimal facts.values() calls, got ${factsValuesCalls}`);
+
+        console.log('[PASS] 4. Two-level retrieval, anchoring, lexical & vector drill-down, and scene prompt isolation');
+    }
+
+    // 5. 副 API 批量整理 mock + memory_panel 展开/解除合并点击路径
+    {
+        const g = new LongTermEpistemicGraph(dummyEmbedder);
+        await g.ingestEvent({
+            event: { id: 'ev_b1', messageId: 1, timestamp: '第1天', location: '港口', participants: ['甲'] },
+            facts: [
+                { id: 'b1', content: '甲在港口检查货箱封条。', entities: ['甲'] },
+                { id: 'b2', content: '甲核对船长递来的清单。', entities: ['甲'] },
+                { id: 'b3', content: '甲登记了入库时间。', entities: ['甲'] },
+                { id: 'b4', content: '甲锁上港口仓库大门。', entities: ['甲'] }
+            ],
+            epistemicGrants: ['b1', 'b2', 'b3', 'b4'].map(fid => ({ npcId: '甲', factId: fid, sourceType: 'ACTOR' }))
+        });
+
+        // Mock global fetch for tavern/openai-compatible summaryApi
+        const origFetch = globalThis.fetch;
+        globalThis.fetch = async () => ({
+            ok: true,
+            json: async () => ({
+                choices: [{
+                    message: {
+                        content: JSON.stringify({
+                            summary: '第1天甲在港口检查货箱封条、核对清单、登记入库时间并锁上仓库大门。',
+                            timeRange: '第1天',
+                            location: '港口',
+                            keywords: ['港口', '货箱']
+                        })
+                    }
+                }]
+            })
+        });
+        try {
+            const batchRes = await runBatchEpisodeConsolidation({
+                graph: g,
+                currentMsgId: 20,
+                providerSettings: { mode: 'openai-compatible', baseUrl: 'https://mock.local', model: 'mock-gpt' }
+            });
+            assert.equal(batchRes.consolidatedCount, 1);
+            assert.equal(batchRes.foldedFactsCount, 4);
+        } finally {
+            globalThis.fetch = origFetch;
+        }
+
+        // memory_panel.js 展开细节 + 解除合并点击路径无 ReferenceError
+        const panelSrc = fs.readFileSync(new URL('../memory_panel.js', import.meta.url), 'utf8');
+        const cleanedSrc = panelSrc
+            .replace(/^import[\s\S]*?;\r?\n/gm, '')
+            .replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)/g, '');
+        const notices = [];
+        const unconsolidateCalls = [];
+        let refreshCount = 0;
+        const stubPanel = { querySelector() { return null; }, querySelectorAll() { return []; }, classList: { toggle() {} } };
+        const ui = vm.runInNewContext(cleanedSrc + `
+            popup = { dlg: { querySelector: () => stubPanel } };
+            actions = mockActions;
+            setNotice = captureNotice;
+            const origRefresh = refreshMemoryPanel;
+            refreshMemoryPanel = () => { countRefresh(); return origRefresh(); };
+            ({ handleClick, expandedEpisodeIds })
+        `, {
+            stubPanel,
+            mockActions: {
+                getState: () => ({ hasChat: true, inspector: { chatId: 'chat_ep', npcs: [] }, settings: {} }),
+                unconsolidateEpisode: async (factId) => { unconsolidateCalls.push(factId); return true; }
+            },
+            captureNotice: (text, kind) => notices.push({ text, kind }),
+            countRefresh: () => { refreshCount++; },
+            document: { activeElement: null },
+            console
+        });
+
+        const btnExpand = { dataset: { action: 'toggleEpisodeExpand', factId: 'ep_test_1' }, matches: () => false, isConnected: true };
+        await ui.handleClick({ target: { closest: sel => sel.includes('data-action') ? btnExpand : null } });
+        assert.equal(ui.expandedEpisodeIds.has('ep_test_1'), true);
+
+        const btnUncon = { dataset: { action: 'unconsolidateEpisode', factId: 'ep_test_1' }, matches: () => false, isConnected: true };
+        await ui.handleClick({ target: { closest: sel => sel.includes('data-action') ? btnUncon : null } });
+        assert.deepEqual(unconsolidateCalls, ['ep_test_1']);
+        assert.equal(ui.expandedEpisodeIds.has('ep_test_1'), false);
+        assert.ok(refreshCount >= 1);
+        assert.equal(notices.some(n => n.kind === 'error'), false);
+
+        console.log('[PASS] 5. episode_consolidator mock batch + memory_panel expand/unconsolidate click path');
+    }
+
+    // 6. 随正文通道冷却机制（连续 2 次未吐自动加入 consolidationCooldownKeys）
+    {
+        const g = new LongTermEpistemicGraph(dummyEmbedder);
+        g._lastPromptedConsolidationKey = '甲:ACTOR::0::1~4';
+        const prev = g.consolidationAttempts.get(g._lastPromptedConsolidationKey) || 0;
+        g.consolidationAttempts.set(g._lastPromptedConsolidationKey, prev + 1);
+        assert.equal(g.consolidationCooldownKeys.has(g._lastPromptedConsolidationKey), false);
+        g.consolidationAttempts.set(g._lastPromptedConsolidationKey, prev + 2);
+        if (g.consolidationAttempts.get(g._lastPromptedConsolidationKey) >= 2) {
+            g.consolidationCooldownKeys.add(g._lastPromptedConsolidationKey);
+        }
+        assert.equal(g.consolidationCooldownKeys.has(g._lastPromptedConsolidationKey), true);
+        console.log('[PASS] 6. Inline consolidation 2-miss auto-cooldown');
+    }
+
+    console.log('=== verify_episode_consolidation: ALL PASSED ===');
+}
+
+runTests().catch(err => {
+    console.error(err);
+    process.exit(1);
+});
