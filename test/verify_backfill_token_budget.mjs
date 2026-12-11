@@ -258,7 +258,7 @@ async function runBackfillScenario({
 }
 
 function makeReply(prompt) {
-    const matches = [...prompt.matchAll(/SOURCE (\d+)\n([\s\S]*?)(?=\n\nSOURCE \d+\n|$)/g)];
+    const matches = [...prompt.matchAll(/\[?SOURCE (\d+)\]?\n([\s\S]*?)(?=\n\n\[?SOURCE \d+\]?\n|$)/g)];
     return JSON.stringify({
         items: matches.map((m) => {
             const idx = Number(m[1]);
@@ -289,7 +289,7 @@ function makeReply(prompt) {
         handler: async (opts) => makeReply(opts.prompt),
     });
     assert.equal(res.calls.length, 1, '12 floors fit in 1 batch under 100k budget');
-    assert.equal([...res.calls[0].prompt.matchAll(/^SOURCE \d+$/gm)].length, 12);
+    assert.equal([...res.calls[0].prompt.matchAll(/^\[?SOURCE \d+\]?$/gm)].length, 12);
     assert.ok(res.calls[0].responseLength >= 4096, 'dynamic responseLength passed');
     assert.equal(res.graphInstance.facts.size, 12);
     assert.ok(res.progressLog.some(p => /本批 12 条，约 .* tokens/.test(p)), 'progress shows batch count & token estimate');
@@ -307,7 +307,7 @@ function makeReply(prompt) {
         chat: chat8,
         backfillBatchTokens: 100000,
         handler: async (opts) => {
-            const count = [...opts.prompt.matchAll(/^SOURCE \d+$/gm)].length;
+            const count = [...opts.prompt.matchAll(/^\[?SOURCE \d+\]?$/gm)].length;
             batchSizes.push(count);
             if (count > 4) {
                 const err = new Error('输出达到上限被截断');
@@ -335,7 +335,7 @@ function makeReply(prompt) {
         skipRefusedSources: true,
         handler: async (opts) => {
             const isEscaped = opts.prompt.includes('ARCHIVE ENCODING NOTICE');
-            const count = [...opts.prompt.matchAll(/^SOURCE \d+$/gm)].length;
+            const count = [...opts.prompt.matchAll(/^\[?SOURCE \d+\]?$/gm)].length;
             seenAttempts.push({ count, isEscaped });
             if (!isEscaped && (opts.prompt.includes('敏感冲突') || (count > 1 && opts.prompt.includes('第1楼')))) {
                 const err = new Error('Safety blocked');
@@ -447,7 +447,7 @@ function makeReply(prompt) {
         chat: chat4,
         backfillBatchTokens: 100000,
         handler: async (opts) => {
-            const count = [...opts.prompt.matchAll(/^SOURCE \d+$/gm)].length;
+            const count = [...opts.prompt.matchAll(/^\[?SOURCE \d+\]?$/gm)].length;
             batchSizes.push(count);
             if (count > 2) {
                 // Triggers decodeBatch error (length mismatch without explicit source index, no err.code)
