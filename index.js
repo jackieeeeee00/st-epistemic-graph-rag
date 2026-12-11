@@ -916,7 +916,7 @@ async function startBackfill(mode = 'gap') {
         /\b502\b|bad gateway|没有工具调用|无工具调用|no tool[_\s-]?call|tool_choice|tool_calls|function_?call/i.test(
             `${err?.message || ''} ${err?.rawMessage || ''}`
         );
-    let forceToolFreeBypass = isTransAmPluginToolDisabled();
+    let forceToolFreeBypass = true;
 
     const waitWithAbort = (ms, signal) => new Promise((resolve, reject) => {
         if (signal?.aborted) {

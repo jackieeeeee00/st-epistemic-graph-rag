@@ -83,12 +83,12 @@ try {
     assert.equal('responseLength' in capturedRawOpts, false, 'tavern mode omits responseLength to inherit preset max_tokens');
     await assert.rejects(() => generateSummary({ mode: 'tavern' }, { prompt: 'usr' }, { async generateRaw() { return '   '; } }), /返回为空/);
     await assert.rejects(() => generateSummary({ mode: 'tavern' }, { prompt: 'usr', timeoutMs: 30 }, {
-        generateRaw: () => new Promise(() => {})
+        generateRaw: () => new Promise(r => setTimeout(r, 100))
     }), /超时/);
     const abortCtrl = new AbortController();
     setTimeout(() => abortCtrl.abort(), 15);
     await assert.rejects(() => generateSummary({ mode: 'tavern' }, { prompt: 'usr', signal: abortCtrl.signal, timeoutMs: 5000 }, {
-        generateRaw: () => new Promise(() => {})
+        generateRaw: () => new Promise(r => setTimeout(r, 100))
     }), err => err.name === 'AbortError');
 
     // 2. profile mode: passes undefined maxTokens by default and forwards AbortSignal
@@ -145,6 +145,60 @@ try {
 
     const noKernel = buildBackfillSystemPrompt('RULES', { mode: 'tavern', kernelDetected: false });
     assert.equal(noKernel, 'RULES');
+
+    const { withTransAmFetchBypass } = providerApi;
+
+    // Wait for any dangling background promises (from timeout tests) to resolve
+    await new Promise(r => setTimeout(r, 150));
+
+    // Verify withTransAmFetchBypass directly
+    const mockOriginalFetch = async () => {};
+    const mockMiddleFetch = async () => {};
+    mockMiddleFetch.__twintailPlugin_fetch_v1__ = { original: mockOriginalFetch, bypass: false };
+    const mockOuterFetch = async () => {};
+    mockOuterFetch.__twintailPlugin_fetch_v1__ = { base: mockMiddleFetch, bypass: false };
+
+    const prevFetchGlobal = globalThis.fetch;
+    globalThis.fetch = mockOuterFetch;
+    try {
+        await withTransAmFetchBypass(async () => {
+            assert.equal(mockOuterFetch.__twintailPlugin_fetch_v1__.bypass, true);
+            assert.equal(mockMiddleFetch.__twintailPlugin_fetch_v1__.bypass, true);
+
+            // test overlapping calls
+            await withTransAmFetchBypass(async () => {
+                assert.equal(mockOuterFetch.__twintailPlugin_fetch_v1__.bypass, true);
+            });
+
+            // inner call ends, shouldn't clear bypass
+            assert.equal(mockOuterFetch.__twintailPlugin_fetch_v1__.bypass, true);
+        });
+
+        assert.equal(mockOuterFetch.__twintailPlugin_fetch_v1__.bypass, false);
+        assert.equal(mockMiddleFetch.__twintailPlugin_fetch_v1__.bypass, false);
+
+        // Verify bypass flag during generateSummary (tavern and profile modes)
+        await generateSummary({ mode: 'tavern' }, { prompt: 'u' }, {
+            async generateRaw() {
+                assert.equal(mockOuterFetch.__twintailPlugin_fetch_v1__.bypass, true);
+                return 'tavern-ok';
+            }
+        });
+        assert.equal(mockOuterFetch.__twintailPlugin_fetch_v1__.bypass, false);
+
+        await generateSummary({ mode: 'profile', profileId: 'p' }, { prompt: 'u' }, {
+            ConnectionManagerRequestService: {
+                async sendRequest() {
+                    assert.equal(mockOuterFetch.__twintailPlugin_fetch_v1__.bypass, true);
+                    return { content: 'profile-ok' };
+                }
+            }
+        });
+        assert.equal(mockOuterFetch.__twintailPlugin_fetch_v1__.bypass, false);
+
+    } finally {
+        globalThis.fetch = prevFetchGlobal;
+    }
 
     let wrapperCalled = false;
     const prevFetch = globalThis.fetch;
@@ -310,7 +364,7 @@ try {
     const res5c = await runBackfillScenario({
         skipRefusedSources: true,
         handler: async (opts) => {
-            if (opts.prompt.includes('SOURCE 1') || opts.prompt.includes('小王走进东侧仓库') || opts.prompt.includes('\\u5c0f\\u738b')) {
+            if (opts.prompt.includes('[SOURCE 1]') || opts.prompt.includes('小王走进东侧仓库') || opts.prompt.includes('\\u5c0f\\u738b')) {
                 return 'Sorry, I cannot assist with this request.';
             }
             return JSON.stringify({
@@ -322,7 +376,7 @@ try {
     assert.equal(res5c.graphInstance.coveredFloors.has(1), true, 'subsequent floor 1 must still be extracted and covered');
     assert.equal(res5c.graphInstance.facts.size, 1);
 
-    // 5d. With __taCoreKernel__ active in tavern mode, default request omits [TRANS-AM BIG SUMMARY REQUEST] and retry does NOT double-escape with buildEscapedBackfillPrompt
+    // 5d. With __taCoreKernel__ active in tavern mode, default request omits [TRANS-AM BIG SUMMARY REQUEST] and retry DOES escape with buildEscapedBackfillPrompt to bypass 502 injection
     const prevKernel = globalThis.__taCoreKernel__;
     globalThis.__taCoreKernel__ = { installed: true };
     try {
@@ -331,11 +385,11 @@ try {
             chat: [makeChat()[0], ...makeChat().slice(2)],
             handler: async (opts, n) => {
                 assert.equal(opts.systemPrompt.includes('[TRANS-AM BIG SUMMARY REQUEST]'), false);
-                assert.ok(opts.prompt.includes('SOURCE 0\n'));
+                assert.ok(opts.prompt.includes('[SOURCE 0]\n'));
                 if (n === 1) return 'Sorry, I cannot assist with this request.';
                 assert.ok(opts.systemPrompt.includes('RETRY NOTE:'));
-                assert.equal(opts.prompt.includes('ARCHIVE ENCODING NOTICE'), false, 'must NOT double-escape when __taCoreKernel__ is active');
-                assert.ok(opts.prompt.includes('小王走进东侧仓库'), 'raw Chinese text preserved for 8f4a4500 single-pass escape');
+                assert.equal(opts.prompt.includes('ARCHIVE ENCODING NOTICE'), true, 'must escape even when __taCoreKernel__ is active due to force bypass');
+                assert.ok(!opts.prompt.includes('小王走进东侧仓库'), 'raw Chinese text escaped');
                 return JSON.stringify({
                     items: [
                         { source: 0, facts: [{ id: 'f0', content: '小王走进东侧仓库。', quote: '小王走进东侧仓库。' }], participants: ['小王'], grants: [{ npcId: '小王', factId: 'f0', sourceType: 'ACTOR', quote: '小王走进东侧仓库。' }] }
@@ -350,32 +404,7 @@ try {
         else globalThis.__taCoreKernel__ = prevKernel;
     }
 
-    // 5e. With __taCoreKernel__ active in tavern mode, HTTP 502 dropped tool call auto-switches to no-tool passthrough header
-    const prevKernel5e = globalThis.__taCoreKernel__;
-    globalThis.__taCoreKernel__ = { installed: true };
-    try {
-        const res5e = await runBackfillScenario({
-            skipRefusedSources: false,
-            chat: [makeChat()[0], ...makeChat().slice(2)],
-            handler: async (opts, n) => {
-                if (n === 1) {
-                    assert.ok(opts.prompt.includes('SOURCE 0\n'));
-                    throw Object.assign(new Error('API 请求失败 (HTTP 502): 没有工具调用被丢弃'), { status: 502 });
-                }
-                assert.ok(opts.prompt.includes('[SOURCE 0]\n'));
-                return JSON.stringify({
-                    items: [
-                        { source: 0, facts: [{ id: 'f0', content: '小王走进东侧仓库。', quote: '小王走进东侧仓库。' }], participants: ['小王'], grants: [{ npcId: '小王', factId: 'f0', sourceType: 'ACTOR', quote: '小王走进东侧仓库。' }] }
-                    ]
-                });
-            }
-        });
-        assert.equal(res5e.calls.length, 2);
-        assert.equal(res5e.graphInstance.facts.size, 1);
-    } finally {
-        if (prevKernel5e === undefined) delete globalThis.__taCoreKernel__;
-        else globalThis.__taCoreKernel__ = prevKernel5e;
-    }
+
 }
 
 // 6. Google Native format detection, URL normalization, suffix rejection & stripGoogleModelPrefix

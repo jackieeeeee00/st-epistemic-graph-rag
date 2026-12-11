@@ -96,14 +96,66 @@ export function normalizeProviderConfig(kind, config = {}, options = {}) {
 function getTransAmKernel(env = globalThis) {
     try {
         if (env?.__taCoreKernel__) return env.__taCoreKernel__;
+        if (env?.__twintailPlugin__) return env.__twintailPlugin__;
     } catch { /* ignore */ }
     try {
         if (env?.window?.__taCoreKernel__) return env.window.__taCoreKernel__;
+        if (env?.window?.__twintailPlugin__) return env.window.__twintailPlugin__;
     } catch { /* ignore */ }
     try {
         if (env?.window?.top?.__taCoreKernel__) return env.window.top.__taCoreKernel__;
+        if (env?.window?.top?.__twintailPlugin__) return env.window.top.__twintailPlugin__;
     } catch { /* ignore cross-origin */ }
     return null;
+}
+
+let activeFetchBypassCount = 0;
+const savedBypassStates = new Map();
+
+function collectTwinTailFetchEntries(env) {
+    const entries = new Set();
+    const scopes = [];
+    try { if (env) scopes.push(env); } catch { /* ignore */ }
+    try { if (env?.window) scopes.push(env.window); } catch { /* ignore */ }
+    try { if (env?.window?.parent) scopes.push(env.window.parent); } catch { /* ignore */ }
+    try { if (env?.window?.top) scopes.push(env.window.top); } catch { /* ignore */ }
+
+    for (const scope of scopes) {
+        try {
+            let f = scope.fetch;
+            let hops = 0;
+            while (f && typeof f === 'function' && f.__twintailPlugin_fetch_v1__ && hops < 8) {
+                const marker = f.__twintailPlugin_fetch_v1__;
+                entries.add(marker);
+                hops++;
+                f = marker.original || marker.base;
+            }
+        } catch { /* ignore cross-origin */ }
+    }
+    return Array.from(entries);
+}
+
+export async function withTransAmFetchBypass(fn, env = globalThis) {
+    const entries = collectTwinTailFetchEntries(env);
+    activeFetchBypassCount++;
+    try {
+        for (const entry of entries) {
+            if (!savedBypassStates.has(entry)) {
+                savedBypassStates.set(entry, Boolean(entry.bypass));
+            }
+            entry.bypass = true;
+        }
+        return await fn();
+    } finally {
+        activeFetchBypassCount--;
+        if (activeFetchBypassCount <= 0) {
+            activeFetchBypassCount = 0;
+            for (const [entry, orig] of savedBypassStates.entries()) {
+                entry.bypass = orig;
+            }
+            savedBypassStates.clear();
+        }
+    }
 }
 
 export function detectTransAmKernel(env = globalThis) {
@@ -583,7 +635,7 @@ export async function generateSummary(config, { systemPrompt = '', prompt = '', 
         const rawOpts = { systemPrompt, prompt, trimNames: false };
         if (hasExplicitLength) rawOpts.responseLength = responseLength;
         const content = await runWithAbortAndTimeout(
-            () => ctx.generateRaw(rawOpts),
+            () => withTransAmFetchBypass(() => ctx.generateRaw(rawOpts)),
             { signal, timeoutMs, timeoutMessage: `酒馆主接口等待超时（已超过 ${timeoutSec} 秒），请检查模型响应速度或反代超时设置` }
         );
         if (typeof content !== 'string' || !content.trim()) {
@@ -597,13 +649,13 @@ export async function generateSummary(config, { systemPrompt = '', prompt = '', 
         if (!service?.sendRequest || !normalized.profileId) throw new Error('当前酒馆未提供所选连接档请求服务');
         const maxTokens = hasExplicitLength ? responseLength : undefined;
         const result = await runWithAbortAndTimeout(
-            effectiveSignal => service.sendRequest(
+            effectiveSignal => withTransAmFetchBypass(() => service.sendRequest(
                 normalized.profileId,
                 [{ role: 'system', content: systemPrompt }, { role: 'user', content: prompt }],
                 maxTokens,
                 { includePreset: false, includeInstruct: false, stream: false },
                 effectiveSignal
-            ),
+            )),
             { signal, timeoutMs, timeoutMessage: `连接档请求等待超时（已超过 ${timeoutSec} 秒），请检查模型响应速度` }
         );
         const content = typeof result === 'string' ? result : result?.content;

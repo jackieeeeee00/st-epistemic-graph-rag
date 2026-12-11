@@ -265,7 +265,7 @@ assert.equal(summary, '1 楼未命中正文包含规则、1 楼排除后为空',
         chat: chat22,
         recentWindowSize: 16,
         handler: async (opts) => {
-            const matches = [...opts.prompt.matchAll(/SOURCE (\d+)\n([\s\S]*?)(?=\n\nSOURCE \d+\n|$)/g)];
+            const matches = [...opts.prompt.matchAll(/\[?SOURCE (\d+)\]?\n([\s\S]*?)(?=\n\n\[?SOURCE \d+\]?\n|$)/g)];
             return JSON.stringify({
                 items: matches.map((m) => {
                     const idx = Number(m[1]);
@@ -282,7 +282,7 @@ assert.equal(summary, '1 楼未命中正文包含规则、1 楼排除后为空',
             });
         },
     });
-    assert.deepEqual(firstBackfill.calls.map(call => [...call.prompt.matchAll(/^SOURCE \d+$/gm)].length), [6]);
+    assert.deepEqual(firstBackfill.calls.map(call => [...call.prompt.matchAll(/^\[?SOURCE \d+\]?$/gm)].length), [6]);
     assert.equal(firstBackfill.graphInstance.facts.size, 6);
     assert.equal(firstBackfill.panelProgress, '回填完成；处理 6 个来源');
 
@@ -340,7 +340,7 @@ assert.equal(summary, '1 楼未命中正文包含规则、1 楼排除后为空',
                 epistemicGrants: [{ npcId: '甲', factId: 'old' + i, sourceType: 'ACTOR' }] });
         }
     };
-    const reply = opts => JSON.stringify({ items: [...opts.prompt.matchAll(/SOURCE (\d+)\n([^\n]+)/g)].map(([, index, line]) => ({
+    const reply = opts => JSON.stringify({ items: [...opts.prompt.matchAll(/\[?SOURCE (\d+)\]?\n([^\n]+)/g)].map(([, index, line]) => ({
         source: Number(index), storyTime: '第一天', participants: ['甲'],
         facts: [{ id: 'key', content: line.slice(0, 24), quote: line.slice(0, 24) }], grants: [{ npcId: '甲', factId: 'key', sourceType: 'ACTOR', quote: line.slice(0, 24) }],
     })) });
