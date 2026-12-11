@@ -93,25 +93,44 @@ export function normalizeProviderConfig(kind, config = {}, options = {}) {
     return out;
 }
 
-export function detectTransAmKernel(env = globalThis) {
+function getTransAmKernel(env = globalThis) {
     try {
-        if (env?.__taCoreKernel__) return true;
+        if (env?.__taCoreKernel__) return env.__taCoreKernel__;
     } catch { /* ignore */ }
     try {
-        if (env?.window?.__taCoreKernel__) return true;
+        if (env?.window?.__taCoreKernel__) return env.window.__taCoreKernel__;
     } catch { /* ignore */ }
     try {
-        if (env?.window?.top?.__taCoreKernel__) return true;
+        if (env?.window?.top?.__taCoreKernel__) return env.window.top.__taCoreKernel__;
     } catch { /* ignore cross-origin */ }
-    return false;
+    return null;
+}
+
+export function detectTransAmKernel(env = globalThis) {
+    return Boolean(getTransAmKernel(env));
+}
+
+export function isTransAmPluginToolDisabled(env = globalThis) {
+    try {
+        const s = getTransAmKernel(env)?.getStatus?.()?.settings;
+        if (!s || typeof s !== 'object') return false;
+        return Boolean(
+            s.pluginEnabled === false ||
+            s.transAmMode === 'off' ||
+            s.externalPluginEnabled === false ||
+            (s.externalPluginPolicyMode === 'custom' && s.pluginToolTransport === 'off')
+        );
+    } catch {
+        return false;
+    }
 }
 
 export function buildBackfillSystemPrompt(
     baseRules,
-    { mode = 'tavern', customSystemPrefix = '', useTransAmBridge = true, kernelDetected = detectTransAmKernel() } = {}
+    { mode = 'tavern', customSystemPrefix = '', useTransAmBridge = false, kernelDetected = detectTransAmKernel() } = {}
 ) {
     const parts = [];
-    if (useTransAmBridge !== false && kernelDetected && (mode === 'tavern' || mode === 'profile')) {
+    if (useTransAmBridge === true && kernelDetected && (mode === 'tavern' || mode === 'profile')) {
         parts.push('[TRANS-AM BIG SUMMARY REQUEST]');
     }
     const prefix = typeof customSystemPrefix === 'string' ? customSystemPrefix.trim() : '';
@@ -343,6 +362,21 @@ function extractChoiceText(data) {
         (typeof data?.content === 'string' ? data.content : '')
     ).trim();
     if (text) return text;
+
+    const rawToolArgs = msg?.tool_calls?.[0]?.function?.arguments ?? msg?.function_call?.arguments;
+    if (typeof rawToolArgs === 'string' && rawToolArgs.trim()) {
+        const trimmedArgs = rawToolArgs.trim();
+        try {
+            const parsed = JSON.parse(trimmedArgs);
+            if (typeof parsed?.content === 'string' && parsed.content.trim()) return parsed.content.trim();
+            if (typeof parsed?.response === 'string' && parsed.response.trim()) return parsed.response.trim();
+            if (parsed?.response && typeof parsed.response === 'object') return JSON.stringify(parsed.response);
+            if (Array.isArray(parsed?.items)) return JSON.stringify(parsed);
+        } catch {
+            return trimmedArgs;
+        }
+    }
+
     const reasoning = (
         extractTextFromParts(msg?.reasoning_content) ||
         extractTextFromParts(msg?.reasoning) ||
@@ -400,11 +434,22 @@ function extractGoogleText(data) {
     throw new Error('API 未返回文本');
 }
 
+function resolveDirectFetch(fetchFn = globalThis.fetch) {
+    let fn = fetchFn;
+    let hops = 0;
+    while (typeof fn?.__twintailPlugin_fetch_v1__?.original === 'function' && hops < 8) {
+        fn = fn.__twintailPlugin_fetch_v1__.original;
+        hops++;
+    }
+    return typeof fn === 'function' ? fn : fetchFn;
+}
+
 async function compatibleRequest(kind, config, payload, keyOverride, signal) {
     const key = resolveApiKey(kind, config, keyOverride);
     const apiRoot = buildApiRootUrl(config.baseUrl, 'openai');
     const url = apiRoot + (kind === 'summary' ? '/chat/completions' : '/embeddings');
-    const response = await fetch(url, {
+    const directFetch = resolveDirectFetch();
+    const response = await directFetch(url, {
         method: 'POST', credentials: 'omit', redirect: 'error',
         ...(signal ? { signal } : {}),
         headers: { 'Content-Type': 'application/json', ...(key ? { Authorization: 'Bearer ' + key } : {}) },
@@ -419,7 +464,8 @@ async function googleRequest(kind, config, endpointPath, payload, keyOverride, s
     const key = resolveApiKey(kind, config, keyOverride);
     const apiRoot = buildApiRootUrl(config.baseUrl, 'google');
     const url = apiRoot + endpointPath;
-    const response = await fetch(url, {
+    const directFetch = resolveDirectFetch();
+    const response = await directFetch(url, {
         method: 'POST', credentials: 'omit', redirect: 'error',
         ...(signal ? { signal } : {}),
         headers: { 'Content-Type': 'application/json', ...(key ? { 'x-goog-api-key': key } : {}) },
@@ -444,6 +490,7 @@ export async function fetchProviderModels(kind, config, keyOverride, signal) {
     const timeoutSec = Math.max(1, Math.round((Number(timeoutMs) || 30000) / 1000));
 
     return await runWithAbortAndTimeout(async activeSignal => {
+        const directFetch = resolveDirectFetch();
         const seen = new Map();
         if (format === 'google') {
             const seenTokens = new Set();
@@ -452,7 +499,7 @@ export async function fetchProviderModels(kind, config, keyOverride, signal) {
                 const query = pageToken
                     ? `?pageSize=200&pageToken=${encodeURIComponent(pageToken)}`
                     : '?pageSize=200';
-                const response = await fetch(`${apiRoot}/models${query}`, {
+                const response = await directFetch(`${apiRoot}/models${query}`, {
                     method: 'GET',
                     credentials: 'omit',
                     redirect: 'error',
@@ -487,7 +534,7 @@ export async function fetchProviderModels(kind, config, keyOverride, signal) {
                 pageToken = nextToken;
             }
         } else {
-            const response = await fetch(`${apiRoot}/models`, {
+            const response = await directFetch(`${apiRoot}/models`, {
                 method: 'GET',
                 credentials: 'omit',
                 redirect: 'error',

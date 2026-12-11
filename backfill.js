@@ -813,10 +813,10 @@ export function encodeUnicodeEscapes(text) {
     return out;
 }
 
-export function buildEscapedBackfillPrompt(batch) {
+export function buildEscapedBackfillPrompt(batch, { bracketSourceHeader = false } = {}) {
     const header = 'ARCHIVE ENCODING NOTICE: The following fictional story sources are encoded with JSON \\uXXXX Unicode escapes purely for transport/indexing stability. Decode them internally and output one objective, non-graphic JSON object matching the schema.';
     const body = (Array.isArray(batch) ? batch : [])
-        .map((s, i) => `SOURCE ${i}\n${encodeUnicodeEscapes(s.text)}`)
+        .map((s, i) => `${bracketSourceHeader ? `[SOURCE ${i}]` : `SOURCE ${i}`}\n${encodeUnicodeEscapes(s.text)}`)
         .join('\n\n');
     return `${header}\n\n${body}`;
 }

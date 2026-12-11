@@ -35,7 +35,7 @@ import {
     resolveBackfillBudget
 } from './backfill.js';
 import { mountMemoryWand, refreshMemoryPanel, openMemoryCenter, toggleMemoryCenter, isOpen as isMemoryCenterOpen } from './memory_panel.js';
-import { generateSummary, normalizeProviderConfig, setSessionApiKey, testProviderApi, fetchProviderModels, detectTransAmKernel, buildBackfillSystemPrompt, detectProviderModelInfo } from './provider_api.js';
+import { generateSummary, normalizeProviderConfig, setSessionApiKey, testProviderApi, fetchProviderModels, detectTransAmKernel, isTransAmPluginToolDisabled, buildBackfillSystemPrompt, detectProviderModelInfo } from './provider_api.js';
 import { ensureDisplayHideRegex } from './display_regex.js';
 import { createHaroFab } from './haro_fab.js';
 import {
@@ -866,6 +866,12 @@ async function startBackfill(mode = 'gap') {
     const isOutputTruncationError = err => err?.code === 'MAX_TOKENS' || /MAX_TOKENS|达到上限被截断|仅返回思考过程/i.test(`${err?.message || ''} ${err?.rawMessage || ''}`);
     const isRecoverableDecodeError = err => ['MODEL_REFUSAL', 'INVALID_JSON', 'EMPTY_OUTPUT', 'DECODE_VALIDATION'].includes(err?.code);
     const isSplitableBatchError = err => ['INVALID_JSON', 'EMPTY_OUTPUT', 'DECODE_VALIDATION'].includes(err?.code) || isOutputTruncationError(err) || isContextOverflowError(err);
+    const isToolCallDiscardError = err =>
+        err?.status === 502 ||
+        /\b502\b|bad gateway|没有工具调用|无工具调用|no tool[_\s-]?call|tool_choice|tool_calls|function_?call/i.test(
+            `${err?.message || ''} ${err?.rawMessage || ''}`
+        );
+    let forceToolFreeBypass = isTransAmPluginToolDisabled();
 
     const waitWithAbort = (ms, signal) => new Promise((resolve, reject) => {
         if (signal?.aborted) {
@@ -886,7 +892,9 @@ async function startBackfill(mode = 'gap') {
 
     const runSingleAttempt = async (targetBatch, { escaped = false } = {}) => {
         const apiCfg = getSettings().summaryApi || { mode: 'tavern' };
-        const transAmActive = detectTransAmKernel() && (apiCfg.mode === 'tavern' || apiCfg.mode === 'profile');
+        const isKernelManagedMode = apiCfg.mode === 'tavern' || apiCfg.mode === 'profile';
+        const bypassKernelTool = forceToolFreeBypass && isKernelManagedMode;
+        const transAmActive = !bypassKernelTool && detectTransAmKernel() && isKernelManagedMode;
         const useInternalEscape = escaped && !transAmActive;
         const baseSys = buildBackfillSystemPrompt(extractionRules, {
             mode: apiCfg.mode,
@@ -896,8 +904,8 @@ async function startBackfill(mode = 'gap') {
             ? `${baseSys}\n\nRETRY NOTE: Previous attempt was refused or malformed. Use strictly neutral, concise, non-graphic archival summaries in "content" and shortest clean anchor substrings in "quote". Output ONLY valid JSON.`
             : baseSys;
         const rawPrompt = useInternalEscape
-            ? buildEscapedBackfillPrompt(targetBatch)
-            : targetBatch.map((s, i) => 'SOURCE ' + i + '\n' + s.text).join('\n\n');
+            ? buildEscapedBackfillPrompt(targetBatch, { bracketSourceHeader: bypassKernelTool })
+            : targetBatch.map((s, i) => `${bypassKernelTool ? `[SOURCE ${i}]` : `SOURCE ${i}`}\n${s.text}`).join('\n\n');
         const liveAnchor = graph.timeAnchor || timeAnchor;
         const anchorHeader = `TIMELINE ANCHOR: baseline="${liveAnchor.baseLabel}", latest="${liveAnchor.currentLabel}"`;
         const prompt = `${anchorHeader}\n\n${rawPrompt}`;
@@ -942,6 +950,12 @@ async function startBackfill(mode = 'gap') {
                 return await runSingleAttempt(targetBatch, opts);
             } catch (err) {
                 if (!active() || err?.name === 'AbortError') throw err;
+                const curMode = getSettings().summaryApi?.mode || 'tavern';
+                if (!forceToolFreeBypass && detectTransAmKernel() && (curMode === 'tavern' || curMode === 'profile') && isToolCallDiscardError(err)) {
+                    forceToolFreeBypass = true;
+                    setProgress('检测到上游因工具调用异常丢弃响应 (502)，已自动切换无工具直连模式重试…');
+                    continue;
+                }
                 if (isRateLimitError(err) && retry < 3) {
                     const delayMs = Number.isFinite(err?.retryAfterMs) ? err.retryAfterMs : (2000 * (2 ** retry));
                     setProgress(`触发接口限流 (429)，等待 ${Math.max(1, Math.ceil(delayMs / 1000))} 秒后自动重试（第 ${retry + 1}/3 次）…`);

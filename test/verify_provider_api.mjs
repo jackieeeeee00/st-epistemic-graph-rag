@@ -11,7 +11,7 @@ import * as providerApi from '../provider_api.js';
 
 const {
     embedText, embedTexts, generateSummary, setSessionApiKey, testProviderApi,
-    detectTransAmKernel, buildBackfillSystemPrompt, normalizeProviderConfig,
+    detectTransAmKernel, isTransAmPluginToolDisabled, buildBackfillSystemPrompt, normalizeProviderConfig,
     resolveProviderApiFormat, stripGoogleModelPrefix, buildApiRootUrl, fetchProviderModels
 } = providerApi;
 
@@ -118,26 +118,71 @@ try {
     server.close();
 }
 
-// 4. detectTransAmKernel, normalizeProviderConfig(customSystemPrefix), and buildBackfillSystemPrompt
+// 4. detectTransAmKernel, isTransAmPluginToolDisabled, normalizeProviderConfig(customSystemPrefix), buildBackfillSystemPrompt & openai-compatible wrapper bypass
 {
     assert.equal(detectTransAmKernel({ __taCoreKernel__: { installed: true } }), true);
     assert.equal(detectTransAmKernel({ window: { __taCoreKernel__: {} } }), true);
     assert.equal(detectTransAmKernel({ window: { get top() { throw new Error('cross-origin'); } } }), false);
 
+    assert.equal(isTransAmPluginToolDisabled({ __taCoreKernel__: { getStatus: () => ({ settings: { transAmMode: 'off' } }) } }), true);
+    assert.equal(isTransAmPluginToolDisabled({ __taCoreKernel__: { getStatus: () => ({ settings: { externalPluginPolicyMode: 'custom', pluginToolTransport: 'off' } }) } }), true);
+    assert.equal(isTransAmPluginToolDisabled({ __taCoreKernel__: { getStatus: () => ({ settings: { transAmProfile: 'preset_balanced', externalPluginPolicyMode: 'follow' } }) } }), false);
+
     const cfg = normalizeProviderConfig('summary', { mode: 'tavern', customSystemPrefix: '  自定义前缀  ' });
     assert.equal(cfg.customSystemPrefix, '自定义前缀');
 
     const withKernel = buildBackfillSystemPrompt('RULES', { mode: 'tavern', customSystemPrefix: 'PREFIX', kernelDetected: true });
-    assert.equal(withKernel, '[TRANS-AM BIG SUMMARY REQUEST]\nPREFIX\nRULES');
+    assert.equal(withKernel, 'PREFIX\nRULES');
 
     const withProfile = buildBackfillSystemPrompt('RULES', { mode: 'profile', kernelDetected: true });
-    assert.equal(withProfile, '[TRANS-AM BIG SUMMARY REQUEST]\nRULES');
+    assert.equal(withProfile, 'RULES');
+
+    const withExplicitBridge = buildBackfillSystemPrompt('RULES', { mode: 'tavern', customSystemPrefix: 'PREFIX', useTransAmBridge: true, kernelDetected: true });
+    assert.equal(withExplicitBridge, '[TRANS-AM BIG SUMMARY REQUEST]\nPREFIX\nRULES');
 
     const compatWithKernel = buildBackfillSystemPrompt('RULES', { mode: 'openai-compatible', customSystemPrefix: 'PREFIX', kernelDetected: true });
     assert.equal(compatWithKernel, 'PREFIX\nRULES');
 
     const noKernel = buildBackfillSystemPrompt('RULES', { mode: 'tavern', kernelDetected: false });
     assert.equal(noKernel, 'RULES');
+
+    let wrapperCalled = false;
+    const prevFetch = globalThis.fetch;
+    const wrapper = async () => {
+        wrapperCalled = true;
+        throw new Error('outer wrapper fetch must be bypassed');
+    };
+    wrapper.__twintailPlugin_fetch_v1__ = {
+        original: async () => new Response(
+            JSON.stringify({
+                choices: [{
+                    message: {
+                        content: '',
+                        tool_calls: [{
+                            function: {
+                                name: 'submit_story_output',
+                                arguments: JSON.stringify({ response: '{"items":[]}' })
+                            }
+                        }]
+                    }
+                }]
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+    };
+    globalThis.fetch = wrapper;
+    try {
+        const res = await generateSummary(
+            { mode: 'openai-compatible', baseUrl: 'http://127.0.0.1:9/v1', model: 'm' },
+            { prompt: 'u' },
+            {},
+            'k'
+        );
+        assert.equal(res, '{"items":[]}');
+        assert.equal(wrapperCalled, false);
+    } finally {
+        globalThis.fetch = prevFetch;
+    }
 }
 
 // 5. Integration: startBackfill auto-escaped retry, split-to-single fallback, and skipRefusedSources
@@ -277,7 +322,7 @@ try {
     assert.equal(res5c.graphInstance.coveredFloors.has(1), true, 'subsequent floor 1 must still be extracted and covered');
     assert.equal(res5c.graphInstance.facts.size, 1);
 
-    // 5d. With __taCoreKernel__ active in tavern mode, retry keeps [TRANS-AM BIG SUMMARY REQUEST] and does NOT double-escape with buildEscapedBackfillPrompt
+    // 5d. With __taCoreKernel__ active in tavern mode, default request omits [TRANS-AM BIG SUMMARY REQUEST] and retry does NOT double-escape with buildEscapedBackfillPrompt
     const prevKernel = globalThis.__taCoreKernel__;
     globalThis.__taCoreKernel__ = { installed: true };
     try {
@@ -285,7 +330,8 @@ try {
             skipRefusedSources: false,
             chat: [makeChat()[0], ...makeChat().slice(2)],
             handler: async (opts, n) => {
-                assert.ok(opts.systemPrompt.startsWith('[TRANS-AM BIG SUMMARY REQUEST]\n'));
+                assert.equal(opts.systemPrompt.includes('[TRANS-AM BIG SUMMARY REQUEST]'), false);
+                assert.ok(opts.prompt.includes('SOURCE 0\n'));
                 if (n === 1) return 'Sorry, I cannot assist with this request.';
                 assert.ok(opts.systemPrompt.includes('RETRY NOTE:'));
                 assert.equal(opts.prompt.includes('ARCHIVE ENCODING NOTICE'), false, 'must NOT double-escape when __taCoreKernel__ is active');
@@ -302,6 +348,33 @@ try {
     } finally {
         if (prevKernel === undefined) delete globalThis.__taCoreKernel__;
         else globalThis.__taCoreKernel__ = prevKernel;
+    }
+
+    // 5e. With __taCoreKernel__ active in tavern mode, HTTP 502 dropped tool call auto-switches to no-tool passthrough header
+    const prevKernel5e = globalThis.__taCoreKernel__;
+    globalThis.__taCoreKernel__ = { installed: true };
+    try {
+        const res5e = await runBackfillScenario({
+            skipRefusedSources: false,
+            chat: [makeChat()[0], ...makeChat().slice(2)],
+            handler: async (opts, n) => {
+                if (n === 1) {
+                    assert.ok(opts.prompt.includes('SOURCE 0\n'));
+                    throw Object.assign(new Error('API 请求失败 (HTTP 502): 没有工具调用被丢弃'), { status: 502 });
+                }
+                assert.ok(opts.prompt.includes('[SOURCE 0]\n'));
+                return JSON.stringify({
+                    items: [
+                        { source: 0, facts: [{ id: 'f0', content: '小王走进东侧仓库。', quote: '小王走进东侧仓库。' }], participants: ['小王'], grants: [{ npcId: '小王', factId: 'f0', sourceType: 'ACTOR', quote: '小王走进东侧仓库。' }] }
+                    ]
+                });
+            }
+        });
+        assert.equal(res5e.calls.length, 2);
+        assert.equal(res5e.graphInstance.facts.size, 1);
+    } finally {
+        if (prevKernel5e === undefined) delete globalThis.__taCoreKernel__;
+        else globalThis.__taCoreKernel__ = prevKernel5e;
     }
 }
 
