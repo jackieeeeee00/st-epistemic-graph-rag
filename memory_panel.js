@@ -17,6 +17,7 @@ let mergePreview = null;
 let mergePreviewSeq = 0;
 let memorySearchQuery = '';
 let memoryFilter = 'all';
+const expandedEpisodeIds = new Set();
 let clearConfirmArmed = false;
 let clearConfirmTimer = null;
 let noticeTimer = null;
@@ -311,6 +312,20 @@ function backfillTabHtml(state = {}) {
       </div>
 
       <section class="egm-settings-card" style="margin-top:14px;">
+        <div class="egm-progress-head">
+          <h3 class="egm-section-title" style="margin-bottom:4px;">📦 合并整理旧事件</h3>
+          <button class="menu_button egm-btn-sm" type="button" data-action="runEpisodeConsolidation" ${!state.hasChat || state.running ? 'disabled' : ''}>立即合并整理</button>
+        </div>
+        <div class="egm-hint-text" data-state="consolidationPreview" style="font-size:12px;opacity:.82;">
+          ${(() => {
+              const p = actions?.getConsolidationPreview?.();
+              if (!p || !p.totalGroups) return '暂无待合并的同场景连续旧事件（满 4 条同场景同知情记忆自动可合并）';
+              return `检测到 ${p.totalGroups} 个待整理场景桶（共 ${p.totalFacts} 条细碎事实），可压缩为高密度大事件总览`;
+          })()}
+        </div>
+      </section>
+
+      <section class="egm-settings-card" style="margin-top:14px;">
         <h3 class="egm-section-title" style="margin-bottom:8px;">批量与 Token 预算</h3>
         <label class="egm-field">
           <span>单批输入 Token 预算（0 = 自动）</span>
@@ -470,6 +485,10 @@ function settingsTabHtml(state = {}) {
           <label class="egm-checkbox-inline">
             <input type="checkbox" data-config-field="skipRefusedSources" ${skipRefusedSources ? 'checked' : ''}>
             遇拒答来源自动跳过继续（不隐藏跳过项）
+          </label>
+          <label class="egm-checkbox-inline">
+            <input type="checkbox" data-config-field="inlineConsolidateEnabled" ${s.inlineConsolidateEnabled !== false ? 'checked' : ''}>
+            切场景时随正文自动合并大事件
           </label>
         </div>
         <div class="egm-hint-text" style="margin-top:6px;font-size:12px;opacity:.78;">
@@ -733,17 +752,25 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
 
     const rawItems = Array.isArray(inspected?.items) ? inspected.items : [];
     const q = memorySearchQuery.trim().toLowerCase();
+    const matchesFilter = (entry) => {
+        if (memoryFilter === 'core') return Boolean(entry.isCore);
+        if (memoryFilter === 'secret') return Boolean(entry.isSecret);
+        if (memoryFilter === 'rumor') return Boolean(entry.distortedContent || entry.conflictRumor || entry.sourceType === 'HEARSAY' || entry.sourceType === 'RUMOR_FALSE');
+        return true;
+    };
     const items = rawItems.filter(item => {
-        if (memoryFilter === 'core' && !item.isCore) return false;
-        if (memoryFilter === 'secret' && !item.isSecret) return false;
-        if (memoryFilter === 'rumor' && !item.distortedContent && !item.conflictRumor && item.sourceType !== 'HEARSAY' && item.sourceType !== 'RUMOR_FALSE') return false;
+        const children = Array.isArray(item.childFacts) ? item.childFacts : [];
+        if (memoryFilter !== 'all' && !matchesFilter(item) && !children.some(matchesFilter)) return false;
         if (!q) return true;
+        const childHay = children.map(c => [c.content, c.distortedContent, c.shortId, c.storyTime].filter(Boolean).join(' ')).join(' ');
         const haystack = [
             item.content,
             item.distortedContent,
             item.conflictRumor?.distortedContent,
             item.shortId,
-            sourceTypeLabel(item.sourceType, item.sourceNpc)
+            item.timeRangeLabel,
+            sourceTypeLabel(item.sourceType, item.sourceNpc),
+            childHay
         ].filter(Boolean).join(' ').toLowerCase();
         return haystack.includes(q);
     });
@@ -764,6 +791,42 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
         const isDistorted = Boolean(item.distortedContent);
         const displayText = item.distortedContent || item.content || '';
         const conflict = item.conflictRumor;
+        if (item.isEpisode) {
+            const children = Array.isArray(item.childFacts) ? item.childFacts : [];
+            const childCount = children.length || (Array.isArray(item.childFactIds) ? item.childFactIds.length : 0);
+            const isExpanded = expandedEpisodeIds.has(item.factId);
+            const floorText = Array.isArray(item.floorRange) && item.floorRange.length >= 2
+                ? `第 ${item.floorRange[0]}~${item.floorRange[1]} 楼`
+                : `第 ${floorNum} 楼`;
+            const timeText = item.timeRangeLabel || item.storyTime || '';
+            const childrenHtml = isExpanded && children.length
+                ? `<div class="egm-episode-children">${children.map(c => {
+                    const cShort = c.shortId || c.factId;
+                    const cFloor = Number(c.messageId ?? 0);
+                    return `<div class="egm-episode-child">
+                      <div class="egm-episode-child-body">
+                        <span class="egm-episode-child-meta">${cFloor === -1 ? '开局设定' : `第 ${cFloor} 楼`} · ${escapeHtml(cShort)}</span>
+                        <span class="egm-episode-child-text">${escapeHtml(c.distortedContent || c.content || '')}</span>
+                      </div>
+                      <button class="menu_button egm-btn-sm egm-btn-core${c.isCore ? ' is-active' : ''}" type="button" data-action="toggleFactCore" data-fact-id="${escapeHtml(c.factId)}" data-is-core="${c.isCore ? '1' : '0'}" title="标为核心记忆：将从大事件解绑并常驻提示词顶部">${c.isCore ? '⭐' : '☆'}</button>
+                    </div>`;
+                }).join('')}</div>`
+                : '';
+            return `<article class="egm-memory-card is-episode">
+              <div class="egm-memory-main">
+                <div class="egm-memory-meta" style="margin-bottom:4px;">
+                  <span class="egm-badge egm-badge-episode">📦 大事件 · 折叠 ${childCount} 条细节</span>
+                  <span>${floorText}${timeText ? ` · ${escapeHtml(timeText)}` : ''} · ${escapeHtml(srcLabel)} · ${escapeHtml(shortId)}</span>
+                </div>
+                <div class="egm-memory-text">${escapeHtml(displayText)}</div>
+                ${childrenHtml}
+              </div>
+              <div class="egm-memory-actions">
+                <button class="menu_button egm-btn-sm" type="button" data-action="toggleEpisodeExpand" data-fact-id="${escapeHtml(item.factId)}">${isExpanded ? '收起 ▴' : '展开细节 ▾'}</button>
+                <button class="menu_button egm-btn-sm" type="button" data-action="unconsolidateEpisode" data-fact-id="${escapeHtml(item.factId)}">解除合并</button>
+              </div>
+            </article>`;
+        }
         return `<article class="egm-memory-card${item.isCore ? ' is-core' : ''}">
           <div class="egm-memory-main">
             <div class="egm-memory-text">${escapeHtml(displayText)}</div>
@@ -848,6 +911,7 @@ async function saveSettingsFromPanel() {
     const autoHideCoveredFloors = Boolean(panel.querySelector('[data-config-field="autoHideCoveredFloors"]')?.checked);
     const showHaroFab = Boolean(panel.querySelector('[data-config-field="showHaroFab"]')?.checked);
     const skipRefusedSources = Boolean(panel.querySelector('[data-config-field="skipRefusedSources"]')?.checked);
+    const inlineConsolidateEnabled = Boolean(panel.querySelector('[data-config-field="inlineConsolidateEnabled"]')?.checked);
 
     const patch = {
         speakerMode,
@@ -860,7 +924,8 @@ async function saveSettingsFromPanel() {
         hideUnresolvedLedger,
         autoHideCoveredFloors,
         showHaroFab,
-        skipRefusedSources
+        skipRefusedSources,
+        inlineConsolidateEnabled
     };
     const includeTagsEl = panel.querySelector('[data-config-field="includeTags"]');
     if (includeTagsEl) patch.includeTags = String(includeTagsEl.value || '');
@@ -1317,6 +1382,46 @@ async function handleClick(event) {
             }
         } else if (action === 'saveNpcMeta') {
             await saveNpcMetaFromPanel();
+        } else if (action === 'toggleEpisodeExpand') {
+            const factId = button.dataset.factId;
+            if (!factId) return;
+            if (expandedEpisodeIds.has(factId)) expandedEpisodeIds.delete(factId);
+            else expandedEpisodeIds.add(factId);
+            renderWorkbench(actions?.getState?.(), { listOnly: true });
+            return;
+        } else if (action === 'unconsolidateEpisode') {
+            const factId = button.dataset.factId;
+            if (!factId || !actions?.unconsolidateEpisode) return;
+            const ok = await actions.unconsolidateEpisode(factId);
+            if (ok) {
+                expandedEpisodeIds.delete(factId);
+                refreshMemoryPanel();
+                setNotice('✓ 已解除大事件合并，恢复原始细节', 'ok');
+            }
+        } else if (action === 'runEpisodeConsolidation') {
+            if (!actions?.runEpisodeConsolidation) throw new Error('当前版本暂不支持批量合并整理');
+            button.disabled = true;
+            const prevLabel = button.textContent;
+            button.textContent = '整理中…';
+            try {
+                const res = await actions.runEpisodeConsolidation(prog => {
+                    if (button.isConnected && prog?.total) {
+                        button.textContent = `整理中 ${prog.current}/${prog.total}…`;
+                    }
+                });
+                if (res?.consolidatedCount > 0) {
+                    setNotice(`✓ 已合并 ${res.consolidatedCount} 个大事件（共折叠 ${res.foldedFactsCount} 条细节）`, 'ok');
+                } else if (res?.errors?.length) {
+                    setNotice(`合并整理未完成：${res.errors[0]}`, 'warn', 0);
+                } else {
+                    setNotice('暂无满足条件的待合并旧事件', 'muted');
+                }
+            } finally {
+                if (button.isConnected) {
+                    button.disabled = false;
+                    button.textContent = prevLabel;
+                }
+            }
         } else if (action === 'toggleFactCore') {
             const factId = button.dataset.factId;
             const cur = button.dataset.isCore === '1';
@@ -1599,6 +1704,16 @@ export function refreshMemoryPanel() {
     syncField('autoHideCoveredFloors', s.autoHideCoveredFloors !== false, true);
     syncField('showHaroFab', s.showHaroFab !== false, true);
     syncField('skipRefusedSources', Boolean(s.skipRefusedSources), true);
+    syncField('inlineConsolidateEnabled', s.inlineConsolidateEnabled !== false, true);
+    const consolidatePreviewNode = panel.querySelector('[data-state="consolidationPreview"]');
+    if (consolidatePreviewNode && actions?.getConsolidationPreview) {
+        const p = actions.getConsolidationPreview();
+        consolidatePreviewNode.textContent = !p || !p.totalGroups
+            ? '暂无待合并的同场景连续旧事件（满 4 条同场景同知情记忆自动可合并）'
+            : `检测到 ${p.totalGroups} 个待整理场景桶（共 ${p.totalFacts} 条细碎事实），可压缩为高密度大事件总览`;
+    }
+    const consolidateBtn = panel.querySelector('[data-action="runEpisodeConsolidation"]');
+    if (consolidateBtn) consolidateBtn.disabled = !state.hasChat || Boolean(state.running);
     syncField('includeTags', s.includeTags || '');
     syncField('includeRegex', s.includeRegex || '');
     syncField('excludeTags', s.excludeTags || '');

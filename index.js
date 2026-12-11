@@ -38,6 +38,7 @@ import { mountMemoryWand, refreshMemoryPanel, openMemoryCenter, toggleMemoryCent
 import { generateSummary, normalizeProviderConfig, setSessionApiKey, testProviderApi, fetchProviderModels, detectTransAmKernel, isTransAmPluginToolDisabled, buildBackfillSystemPrompt, detectProviderModelInfo } from './provider_api.js';
 import { ensureDisplayHideRegex } from './display_regex.js';
 import { createHaroFab } from './haro_fab.js';
+import { runBatchEpisodeConsolidation } from './episode_consolidator.js';
 import {
     GHOST_HIDE_META_KEY,
     computeSteppedHideTargets,
@@ -80,6 +81,7 @@ const defaultSettings = {
     autoHideCoveredFloors: true,
     showHaroFab: true,
     skipRefusedSources: false,
+    inlineConsolidateEnabled: true,
     includeTags: '',
     includeRegex: '',
     excludeTags: '',
@@ -407,6 +409,32 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
             updated = true;
             if (refused.length) log('能力或证据不足，跳过授权', refused.map(g => [g.npcId, g.factId]));
             log('建图成功', eventId, '事实=', normalizedFacts.length);
+
+            let appliedConsolidation = false;
+            if (Array.isArray(payload.consolidations) && payload.consolidations.length > 0 && typeof targetGraph.applyEpisodeConsolidation === 'function') {
+                for (const item of payload.consolidations) {
+                    if (!item || typeof item !== 'object') continue;
+                    const ep = targetGraph.applyEpisodeConsolidation({ ...item, createdAtMsgId: messageId });
+                    if (ep) {
+                        appliedConsolidation = true;
+                        updated = true;
+                        log('随正文合并大事件成功', ep.id, '折叠子事实=', ep.childFactIds?.length || 0);
+                    }
+                }
+            }
+            if (targetGraph._lastPromptedConsolidationKey) {
+                const promptedKey = targetGraph._lastPromptedConsolidationKey;
+                if (appliedConsolidation) {
+                    targetGraph.consolidationAttempts?.delete(promptedKey);
+                } else {
+                    const nextAttempt = (targetGraph.consolidationAttempts?.get(promptedKey) || 0) + 1;
+                    targetGraph.consolidationAttempts?.set(promptedKey, nextAttempt);
+                    if (nextAttempt >= 2) {
+                        targetGraph.consolidationCooldownKeys?.add(promptedKey);
+                    }
+                }
+                targetGraph._lastPromptedConsolidationKey = null;
+            }
         } catch (err) {
             console.error(MODULE, '解析 <ta_graph_delta> 失败:', err);
         }
@@ -706,7 +734,24 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
             `- Grant each fact only to named characters who directly experienced it or learned it through an explicit in-story source. A card or world name is not itself evidence that everyone knows its contents.`,
             `- Keep fact visibility scoped to each NPC's actual knowledge; do not grant world-level facts to all characters by default.`
         );
-        setExtensionPrompt(BUILD_PROMPT_TAG, `${buildGraphRulesText(s)}\n\n${timelineConstraint}\n\nAdditional constraints:\n${extraConstraints.join('\n')}`, extension_prompt_types.IN_CHAT, 1);
+        let consolidateTagBlock = '';
+        if (s.inlineConsolidateEnabled !== false && typeof graph.findPendingConsolidationGroups === 'function') {
+            const pendingGroups = graph.findPendingConsolidationGroups({
+                visibleFullFloors: visibleFullFloors instanceof Set && visibleFullFloors.size > 0 ? visibleFullFloors : null,
+                currentMsgId: retrievalMsgId
+            });
+            if (pendingGroups.length > 0) {
+                const firstGroup = pendingGroups[0];
+                graph._lastPromptedConsolidationKey = firstGroup.key;
+                const childLines = firstGroup.facts.map(f => `- id=${f.shortId || f.id} [第${f.messageId}楼]: ${f.content}`).join('\n');
+                consolidateTagBlock = `\n\n<ta_consolidate_task>\n[可选记忆整理] 以下已离开近期窗口的同场景同知情组事实可合并为 1 条 120~180 字大事件总览（请保留时间、地点、核心起因与结果；不要包含任何 ⭐ 核心记忆）。如本回合方便，请在 <ta_graph_delta> JSON 中额外附带：\n"consolidations": [{ "childIds": [...], "summary": "...", "timeRange": "...", "location": "..." }]\n待整理事实（知情者：${firstGroup.knowers.join('、')} | 建议范围：${firstGroup.timeRangeLabel}）：\n${childLines}\n</ta_consolidate_task>`;
+            } else {
+                graph._lastPromptedConsolidationKey = null;
+            }
+        } else {
+            graph._lastPromptedConsolidationKey = null;
+        }
+        setExtensionPrompt(BUILD_PROMPT_TAG, `${buildGraphRulesText(s)}\n\n${timelineConstraint}\n\nAdditional constraints:\n${extraConstraints.join('\n')}${consolidateTagBlock}`, extension_prompt_types.IN_CHAT, 1);
     }
 
     if (isSceneMode) {
@@ -1090,6 +1135,7 @@ async function startBackfill(mode = 'gap') {
                     for (const edges of staged.knowledgeEdges.values()) edges.delete(id);
                 }
                 for (const id of replace) staged.events.delete(id);
+                staged.rebuildDerivedIndexes();
                 for (const item of decoded) {
                     for (const f of (item.facts || [])) {
                         if (preservedCoreIds.has(f.id) || preservedCoreByContent.has(`${item.event.id}::${String(f.content || '').trim()}`)) {
@@ -1099,6 +1145,7 @@ async function startBackfill(mode = 'gap') {
                     item.event.backfill.usable = item.facts.length > 0;
                     await staged.ingestEvent(item);
                 }
+                staged.rebuildDerivedIndexes();
                 if (embedder.enabled && typeof staged.ensureDistortedEmbeddings === 'function') {
                     await staged.ensureDistortedEmbeddings();
                 }
@@ -1696,7 +1743,7 @@ const wandActions = {
     async saveConfig(patch = {}) {
         const s = getSettings();
         const wasAutoHide = Boolean(s.autoHideCoveredFloors);
-        const allowed = ['enabled', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'backfillBatchTokens', 'hideUnresolvedLedger', 'autoHideCoveredFloors', 'showHaroFab', 'skipRefusedSources', 'includeTags', 'includeRegex', 'excludeTags', 'excludeRegex'];
+        const allowed = ['enabled', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'backfillBatchTokens', 'hideUnresolvedLedger', 'autoHideCoveredFloors', 'showHaroFab', 'skipRefusedSources', 'inlineConsolidateEnabled', 'includeTags', 'includeRegex', 'excludeTags', 'excludeRegex'];
         for (const key of allowed) {
             if (patch[key] !== undefined) s[key] = patch[key];
         }
@@ -1756,11 +1803,12 @@ const wandActions = {
         const resolved = graph.resolveNpcId(target);
         const npcObj = graph.npcs.get(resolved);
         const edges = graph.knowledgeEdges.get(resolved) || new Map();
-        const items = [];
+        const rawItems = [];
+        const epById = new Map();
         for (const [fid, edge] of edges) {
             const fact = graph.facts.get(fid);
             if (!fact) continue;
-            items.push({
+            const item = {
                 factId: fact.id,
                 shortId: fact.shortId || fact.id,
                 messageId: fact.messageId,
@@ -1770,11 +1818,32 @@ const wandActions = {
                 distortedContent: edge.distortedContent || null,
                 isSecret: Boolean(fact.isSecret),
                 isCore: Boolean(fact.isCore),
+                isEpisode: Boolean(fact.isEpisode),
+                ...(Array.isArray(fact.floorRange) && { floorRange: fact.floorRange }),
+                ...(fact.timeRangeLabel && { timeRangeLabel: fact.timeRangeLabel }),
+                ...(fact.consolidatedInto && { consolidatedInto: fact.consolidatedInto }),
+                ...(Array.isArray(fact.childFactIds) && { childFactIds: [...fact.childFactIds] }),
+                ...(fact.isEpisode && { childFacts: [] }),
                 sourceType: edge.sourceType,
                 sourceNpc: edge.sourceNpc || null,
                 learnedAtMsg: edge.learnedAtMsg,
                 conflictRumor: edge.conflictRumor || null
-            });
+            };
+            rawItems.push(item);
+            if (item.isEpisode) {
+                epById.set(item.factId, item);
+            }
+        }
+        const items = [];
+        for (const item of rawItems) {
+            if (!item.isEpisode && item.consolidatedInto && epById.has(item.consolidatedInto)) {
+                epById.get(item.consolidatedInto).childFacts.push(item);
+            } else {
+                items.push(item);
+            }
+        }
+        for (const ep of epById.values()) {
+            ep.childFacts.sort((a, b) => (a.messageId - b.messageId) || ((a.orderIndex ?? 0) - (b.orderIndex ?? 0)));
         }
         items.sort((a, b) => (b.messageId - a.messageId) || ((b.orderIndex ?? 0) - (a.orderIndex ?? 0)) || (b.learnedAtMsg - a.learnedAtMsg));
         let unauthorizedSecretCount = 0;
@@ -2005,6 +2074,62 @@ const wandActions = {
             if (ok) await persistCurrentGraph(chatId);
             updateStatus();
             return { ok, factId, isCore: ok ? nextCore : false };
+        });
+    },
+    getConsolidationPreview() {
+        const ctx = getContext();
+        const chat = Array.isArray(ctx?.chat) ? ctx.chat : [];
+        const currentMsgId = chat.length > 0 ? chat.length - 1 : Infinity;
+        const groups = typeof graph.findPendingConsolidationGroups === 'function'
+            ? graph.findPendingConsolidationGroups({ currentMsgId })
+            : [];
+        return {
+            totalGroups: groups.length,
+            totalFacts: groups.reduce((sum, g) => sum + (g.facts?.length || 0), 0),
+            groups
+        };
+    },
+    async runEpisodeConsolidation(onProgress) {
+        const chatId = currentChatId();
+        if (!chatId || chatId !== activeGraphChatId) throw Error('请先打开聊天');
+        if (backfillJob) throw Error('回填期间不能合并整理，请等待当前记忆任务结束');
+        if (typeof runBatchEpisodeConsolidation !== 'function') {
+            throw Error('当前环境不支持批量合并整理');
+        }
+        const ctx = getContext();
+        const chat = Array.isArray(ctx?.chat) ? ctx.chat : [];
+        const currentMsgId = chat.length > 0 ? chat.length - 1 : Infinity;
+        const s = getSettings();
+        const res = await enqueueGraphWrite(chatId, async () => {
+            const staged = new LongTermEpistemicGraph(embedder);
+            staged.deserialize(graph.serialize({ binaryEmbeddings: true }));
+            const result = await runBatchEpisodeConsolidation({
+                graph: staged,
+                currentMsgId,
+                providerSettings: s.summaryApi,
+                ctx,
+                onProgress
+            });
+            if (result.consolidatedCount > 0) {
+                const nextData = staged.serialize({ binaryEmbeddings: true });
+                await persistCurrentGraph(chatId, { serialized: nextData });
+                if (currentChatId() === chatId && activeGraphChatId === chatId) {
+                    graph.deserialize(nextData);
+                }
+            }
+            return result;
+        });
+        updateStatus();
+        return res;
+    },
+    async unconsolidateEpisode(factId) {
+        const chatId = currentChatId();
+        if (!factId || !chatId || chatId !== activeGraphChatId || backfillJob) return false;
+        return enqueueGraphWrite(chatId, async () => {
+            const ok = graph.unconsolidateEpisode(factId);
+            if (ok) await persistCurrentGraph(chatId);
+            updateStatus();
+            return ok;
         });
     },
     async bindLegacyVectors({ force = false } = {}) {
