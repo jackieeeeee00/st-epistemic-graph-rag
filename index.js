@@ -476,15 +476,157 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
 }
 
 /* ---------------------------- 角色解析 ---------------------------- */
-function resolveActiveNpc() {
-    const context = getContext();
+function collectUserNames(context = getContext(), rawChat = [], extraChat = null) {
+    const userNames = new Set(['User', 'user', '玩家', '你']);
+    if (context?.name1 && String(context.name1).trim()) {
+        const rawU = String(context.name1).trim();
+        userNames.add(rawU);
+        userNames.add(graph.resolveNpcId(rawU));
+    }
+    const lists = extraChat && extraChat !== rawChat ? [rawChat, extraChat] : [rawChat];
+    for (const list of lists) {
+        if (!Array.isArray(list)) continue;
+        for (const m of list) {
+            if (m?.is_user && m?.name && String(m.name).trim()) {
+                const rawU = String(m.name).trim();
+                userNames.add(rawU);
+                userNames.add(graph.resolveNpcId(rawU));
+            }
+        }
+    }
+    return userNames;
+}
+
+export function resolveFollowState(context = getContext(), chatOverride = null) {
     const settings = getSettings();
-    if (settings.speakerMode === 'scene') return '';
-    const candidate = settings.speakerMode === 'manual'
-        ? String(settings.activeSpeaker || '').trim()
-        : (context?.name2 || context?.characters?.[context.characterId]?.name || '');
-    // 已移入背景的角色不再参与任何自动选角/自动注入，必须由用户在记忆面板显式恢复。
-    return candidate && !isNpcArchivedSafe(candidate) ? candidate : '';
+    if (settings.speakerMode === 'scene') {
+        return { activeNpc: '', resolvedNpc: '', isSceneMode: true, presentNpcs: [], mentionedNpcs: [] };
+    }
+    if (settings.speakerMode === 'manual') {
+        const candidate = String(settings.activeSpeaker || '').trim();
+        const activeNpc = candidate && !isNpcArchivedSafe(candidate) ? candidate : '';
+        return {
+            activeNpc,
+            resolvedNpc: activeNpc ? graph.resolveNpcId(activeNpc) : '',
+            isSceneMode: false,
+            presentNpcs: [],
+            mentionedNpcs: []
+        };
+    }
+
+    const rawCardName = String(context?.name2 || context?.characters?.[context.characterId]?.name || '').trim();
+    const cardCandidate = rawCardName && !isNpcArchivedSafe(rawCardName) ? rawCardName : '';
+    const resolvedCardName = cardCandidate ? graph.resolveNpcId(cardCandidate) : '';
+
+    if (context?.groupId || graph.npcs.size === 0) {
+        return { activeNpc: cardCandidate, resolvedNpc: resolvedCardName, isSceneMode: false, presentNpcs: [], mentionedNpcs: [] };
+    }
+
+    const rawChat = Array.isArray(context?.chat) ? context.chat : [];
+    const scanChat = Array.isArray(chatOverride) && chatOverride.length > 0 ? chatOverride : rawChat;
+    const userNames = collectUserNames(context, rawChat, scanChat);
+
+    if (!resolvedCardName || !graph.npcs.has(resolvedCardName)) {
+        return { activeNpc: cardCandidate, resolvedNpc: resolvedCardName, isSceneMode: true, presentNpcs: [], mentionedNpcs: [], userNames };
+    }
+
+    let cardEverPresent = false;
+    for (const pres of graph.messagePresence.values()) {
+        if (pres?.has(resolvedCardName)) {
+            cardEverPresent = true;
+            break;
+        }
+    }
+    const cardSpokeInChat = rawChat.some(
+        m => m && !m.is_user && !m.is_system && m.name && graph.resolveNpcId(String(m.name).trim()) === resolvedCardName
+    );
+    if (!cardEverPresent && !cardSpokeInChat) {
+        return { activeNpc: cardCandidate, resolvedNpc: resolvedCardName, isSceneMode: false, presentNpcs: [], mentionedNpcs: [], userNames };
+    }
+
+    const maxFloor = rawChat.length > 0
+        ? rawChat.length - 1
+        : Math.max(-1, ...graph.messagePresence.keys());
+    let latestPresenceFloor = -1;
+    const presentNpcs = [];
+    for (let f = maxFloor; f >= 0; f--) {
+        const pres = graph.messagePresence.get(f);
+        if (pres?.size > 0) {
+            latestPresenceFloor = f;
+            const seen = new Set();
+            for (const p of pres) {
+                const resolved = graph.resolveNpcId(p);
+                if (!resolved || seen.has(resolved) || userNames.has(resolved) || userNames.has(p)) continue;
+                if (isNpcArchivedSafe(resolved) || !graph.npcs.has(resolved)) continue;
+                seen.add(resolved);
+                presentNpcs.push(resolved);
+            }
+            break;
+        }
+    }
+
+    if (latestPresenceFloor < 0 || presentNpcs.length === 0) {
+        return { activeNpc: cardCandidate, resolvedNpc: resolvedCardName, isSceneMode: false, presentNpcs: [], mentionedNpcs: [], userNames };
+    }
+
+    const presentSet = new Set(presentNpcs);
+    const maskTerms = new Set();
+    for (const u of userNames) {
+        if (typeof u === 'string' && u.trim().length > 0) maskTerms.add(u.trim());
+    }
+    for (const pId of presentSet) {
+        maskTerms.add(pId);
+        const pObj = graph.npcs.get(pId);
+        if (pObj?.name && String(pObj.name).trim()) maskTerms.add(String(pObj.name).trim());
+        if (Array.isArray(pObj?.aliases)) {
+            for (const al of pObj.aliases) {
+                if (typeof al === 'string' && al.trim()) maskTerms.add(al.trim());
+            }
+        }
+    }
+    const sortedMaskTerms = [...maskTerms].sort((a, b) => b.length - a.length);
+
+    const mentionedOtherNpcs = new Set();
+    const tailUsers = [];
+    for (let i = rawChat.length - 1; i > latestPresenceFloor; i--) {
+        if (rawChat[i]?.is_user && !rawChat[i]?.is_system) tailUsers.push(rawChat[i]);
+    }
+    if (scanChat !== rawChat && scanChat.length > 0) {
+        const lastScan = scanChat[scanChat.length - 1];
+        if (lastScan?.is_user && !lastScan?.is_system && !tailUsers.includes(lastScan)) {
+            tailUsers.push(lastScan);
+        }
+    }
+    for (const m of tailUsers) {
+        let text = String(m.extra?.transam_history_window?.original || m.mes || '');
+        if (!text) continue;
+        for (const term of sortedMaskTerms) {
+            if (term && text.includes(term)) {
+                text = text.split(term).join(' ');
+            }
+        }
+        for (const [npcId, npcObj] of graph.npcs.entries()) {
+            if (userNames.has(npcId) || isNpcArchivedSafe(npcId) || presentSet.has(npcId)) continue;
+            const namesToCheck = [npcId, npcObj?.name, ...(Array.isArray(npcObj?.aliases) ? npcObj.aliases : [])]
+                .map(n => (typeof n === 'string' ? n.trim() : ''))
+                .filter(n => n.length >= 2);
+            if (namesToCheck.some(n => text.includes(n))) {
+                mentionedOtherNpcs.add(npcId);
+            }
+        }
+    }
+
+    const mentionedNpcs = [...mentionedOtherNpcs];
+    if (presentNpcs.length > 1 || mentionedNpcs.length > 0) {
+        return { activeNpc: '', resolvedNpc: '', isSceneMode: true, presentNpcs, mentionedNpcs, userNames };
+    }
+
+    const soleNpc = presentNpcs[0];
+    return { activeNpc: soleNpc, resolvedNpc: soleNpc, isSceneMode: false, presentNpcs, mentionedNpcs, userNames };
+}
+
+function resolveActiveNpc(chatOverride = null) {
+    return resolveFollowState(getContext(), chatOverride).activeNpc;
 }
 
 /* ---------------------------- 拦截器 ------------------------------ */
@@ -574,14 +716,27 @@ export function computeVisibleFullFloors(chat, precomputedFloors, rawChat, cutof
     return visibleFullFloors;
 }
 
-function resolveSceneNpcs(rawChat) {
+function resolveSceneNpcs(rawChat, followState = null) {
     const picked = new Set();
+    const userNames = followState?.userNames instanceof Set
+        ? followState.userNames
+        : collectUserNames(getContext(), rawChat);
+    const seedList = [
+        ...(Array.isArray(followState?.presentNpcs) ? followState.presentNpcs : []),
+        ...(Array.isArray(followState?.mentionedNpcs) ? followState.mentionedNpcs : [])
+    ];
+    for (const id of seedList) {
+        const resolved = graph.resolveNpcId(id);
+        if (!resolved || userNames.has(resolved) || isNpcArchivedSafe(resolved)) continue;
+        picked.add(resolved);
+        if (picked.size >= 4) break;
+    }
     for (let i = rawChat.length - 1; i >= 0 && picked.size < 4; i--) {
         const pres = graph.messagePresence.get(i);
         if (pres?.size) {
             for (const p of pres) {
                 const resolved = graph.resolveNpcId(p);
-                if (!resolved || isNpcArchivedSafe(resolved)) continue;
+                if (!resolved || userNames.has(resolved) || userNames.has(p) || isNpcArchivedSafe(resolved)) continue;
                 picked.add(resolved);
                 if (picked.size >= 4) break;
             }
@@ -589,7 +744,7 @@ function resolveSceneNpcs(rawChat) {
     }
     if (!picked.size) {
         for (const id of graph.npcs.keys()) {
-            if (isNpcArchivedSafe(id)) continue;
+            if (userNames.has(id) || isNpcArchivedSafe(id)) continue;
             picked.add(id);
             if (picked.size >= 4) break;
         }
@@ -620,14 +775,8 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
     const rawChat = Array.isArray(context.chat) ? context.chat : [];
     const precomputedFloors = graph.sourceFloors(chat, rawChat);
 
-    const activeNpc = resolveActiveNpc();
-    const resolvedNpc = activeNpc ? graph.resolveNpcId(activeNpc) : '';
-    const isSceneMode = s.speakerMode === 'scene' || (
-        s.speakerMode === 'follow' &&
-        !context.groupId &&
-        graph.npcs.size > 0 &&
-        !graph.npcs.has(resolvedNpc)
-    );
+    const followState = resolveFollowState(context, chat);
+    const { activeNpc, resolvedNpc, isSceneMode } = followState;
     if (!isSceneMode && !activeNpc) return;
 
     if (event_types.CHAT_COMPLETION_SETTINGS_READY) {
@@ -658,7 +807,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
     let historicalFacts = [];
 
     if (isSceneMode) {
-        const sceneNpcs = resolveSceneNpcs(rawChat);
+        const sceneNpcs = resolveSceneNpcs(rawChat, followState);
         scenePrompt = await graph.buildSceneEpistemicPrompt(sceneNpcs, retrievalMsgId, queryText, {
             topK,
             maxPromptChars,
@@ -681,7 +830,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
 
     // Retrieval is asynchronous; never apply a result after the user switched chats or speakers.
     if (myEpoch !== generationEpoch || !getSettings().enabled || getContext()?.chatId !== startChatId || activeGraphChatId !== startChatId) return;
-    if (!isSceneMode && resolveActiveNpc() !== activeNpc) return;
+    if (!isSceneMode && resolveActiveNpc(chat) !== activeNpc) return;
 
     // Strip graph markup from outbound generation copy only after async checks pass.
     for (let i = 0; i < chat.length; i++) {
@@ -797,7 +946,8 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
 async function filterOutgoingArchive(data) {
     const ctx = getContext();
     const s = getSettings();
-    if (s.enabled && activeGraphChatId && activeGraphChatId === ctx?.chatId && (resolveActiveNpc() || s.speakerMode === 'scene')) {
+    const followState = resolveFollowState(ctx);
+    if (s.enabled && activeGraphChatId && activeGraphChatId === ctx?.chatId && (followState.activeNpc || followState.isSceneMode)) {
         await filterConvertedArchive(data, ctx, graph, { hideUnresolvedLedger: Boolean(s.hideUnresolvedLedger) });
     }
 }
@@ -2529,14 +2679,8 @@ function bindPanel() {
     $('#eg_preview').on('click', async () => {
         const ctx = getContext();
         const chat = Array.isArray(ctx?.chat) ? ctx.chat : [];
-        const npc = resolveActiveNpc();
-        const resolvedNpc = npc ? graph.resolveNpcId(npc) : '';
-        const isSceneMode = s.speakerMode === 'scene' || (
-            s.speakerMode === 'follow' &&
-            !ctx?.groupId &&
-            graph.npcs.size > 0 &&
-            !graph.npcs.has(resolvedNpc)
-        );
+        const followState = resolveFollowState(ctx, chat);
+        const { activeNpc: npc, resolvedNpc, isSceneMode } = followState;
         if (!isSceneMode && !npc) { $('#eg_output').text('无法确定发言角色：打开一个角色聊天，或改为手动指定。'); return; }
         const history = chat.slice();
         const floors = graph.sourceFloors(history, chat);
@@ -2545,7 +2689,7 @@ function bindPanel() {
         const cutoff = s.steppedWindow ? Math.floor(rawCutoff / 6) * 6 : rawCutoff;
         const visibleFullFloors = computeVisibleFullFloors(history, floors, chat, cutoff, resolvedNpc, isSceneMode, s, graph);
         if (isSceneMode) {
-            const sceneNpcs = resolveSceneNpcs(chat);
+            const sceneNpcs = resolveSceneNpcs(chat, followState);
             const query = buildCleanQuery(history, floors, '', true, currentStoryFilter(s));
             const querySpec = buildStructuredQuery(history, floors, '', true, currentStoryFilter(s));
             const scenePrompt = await graph.buildSceneEpistemicPrompt(sceneNpcs, chat.length, query, {
@@ -2632,8 +2776,7 @@ function updateStatus(extra) {
     const $ = jQuery;
     if (typeof $ === 'undefined' || !$('#eg_status')?.length) return;
     const ctx = getContext();
-    const npc = resolveActiveNpc();
-    const resolvedNpc = npc ? graph.resolveNpcId(npc) : '';
+    const { activeNpc: npc, resolvedNpc, isSceneMode } = resolveFollowState(ctx);
     const edges = Array.from(graph.knowledgeEdges.values()).reduce((a, m) => a + m.size, 0);
     const { pluginHidden } = countGhostHiddenFloors(ctx?.chat);
     const hasChat = Boolean(ctx?.chatId);
@@ -2651,7 +2794,7 @@ function updateStatus(extra) {
                     : '未同步';
     const detailLines = [
         `聊天：${ctx?.chatId || '（未打开）'}`,
-        `发言：${npc || '（群像/未识别）'}`,
+        `发言：${npc || (isSceneMode ? '（同台群像）' : '（群像/未识别）')}`,
         `已登记专长：${graph.npcs.get(resolvedNpc)?.abilities?.join('、') || '暂无'}`,
         `NPC ${graph.npcs.size}　事件 ${graph.events.size}　事实 ${graph.facts.size}　认知边 ${edges}　已覆盖 ${graph.coveredFloors.size} 楼　小幽灵隐藏 ${pluginHidden} 楼　后端：${syncLabel}`
     ];
