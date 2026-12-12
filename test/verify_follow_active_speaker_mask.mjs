@@ -606,6 +606,37 @@ await next('我想起黑崎琉生。', '');
 await next('没有给黑崎发消息。', '');
 await next('凛冬独自在书桌前整理讲义。', '');
 await next('继续。', '');
+// Before the model writes any new graph delta, a named sender plus an immediate
+// callback is enough to switch from the previous on-screen NPC and retain the recipient's history.
+const previousWithRen = [...phone, {
+    is_user: false, name: '神崎莲', mes: '凛冬在门口送神崎莲出门。',
+}];
+graphInstance.messagePresence.set(11, new Set(['凛冬', '神崎莲']));
+const originalCallback = '凛冬收到黑崎琉生的消息后立刻回拨电话逗他，故意问他要是真舍得换锁怎么现在还不改密码，并顺便敲定下次过去写作业的时间。';
+for (const input of [
+    originalCallback,
+    '收到黑崎的消息，就回拨过去。',
+    '凛冬跟黑崎琉生对话，问下次写作业的时间。',
+]) {
+    context.chat = [...previousWithRen, { is_user: true, name: '凛冬', mes: input }];
+    const outbound = context.chat.map(msg => ({ ...msg }));
+    assert.equal(sandbox.resolveFollowState().activeNpc, '黑崎琉生', input);
+    prompts.clear();
+    await interceptor(outbound, 8192, () => {}, 'normal');
+    assert.match(outbound[8].mes, /替我打掩护/, 'Conversation Black actually took part in must survive history masking');
+    assert.doesNotMatch(outbound[10].mes, /画了一个小圈/, 'Private on-location narration must stay masked');
+    assert.match(prompts.get('epistemic_graph_perspective') || '', /黑崎琉生/);
+}
+for (const input of [
+    '凛冬收到黑崎的消息，但暂时没回复。',
+    '凛冬收到黑崎的消息，没回拨。',
+    '凛冬收到黑崎的消息，先回卧室写讲义，随后拨通另一个号码。',
+]) {
+    context.chat = [...previousWithRen, { is_user: true, name: '凛冬', mes: input }];
+    assert.notEqual(sandbox.resolveFollowState().activeNpc, '黑崎琉生', 'Receiving a message alone is not an explicit new conversation');
+}
+graphInstance.messagePresence.delete(11);
+
 phone[10] = { ...phone[10], mes: '<ta_zh>电话那头还在等她回答。</ta_zh>' };
 await next('对着听筒继续说下去。', '黑崎琉生');
 await next('挂断电话。', '');

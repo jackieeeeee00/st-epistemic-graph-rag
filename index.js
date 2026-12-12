@@ -525,7 +525,9 @@ function followAction(text, userNames) {
     let solo = false;
     // Quoted dialogue is not a second instruction to switch viewpoints.
     const routingText = text.replace(/“[^”]*”|「[^」]*」|『[^』]*』|"[^"\r\n]*"/g, ' ').trim();
-    for (const clause of routingText.split(/[，。；！？\n]|然后|随后|接着/)) {
+    const clauses = routingText.split(/[，。；！？\n]|然后|随后|接着/);
+    const callback = /^(?:(?:之后|以后|后|即刻|随即|立刻|马上|当即|直接|顺手|就|便|她|他|我)\s*){0,6}(?:回拨(?:了)?(?:电话|过去|给?(?:他|她|对方)|$)|回电|拨回去|打回去|回了(?:电话|消息|短信)|回复(?:了)?(?:他|她|对方|消息|短信|一句|过去|$))/;
+    for (const [index, clause] of clauses.entries()) {
         if (/(?:独自|独处|一个人(?:在|去|回|留|坐|走|看|写|整理|洗|睡)|自己整理|关灯休息|挂断(?:了)?(?:电话|通话)|结束(?:了)?通话|放下(?:了)?(?:手机|听筒))/.test(clause)) {
             solo = true;
             addressed.clear();
@@ -538,9 +540,15 @@ function followAction(text, userNames) {
             const right = clause.slice(match.index + match[0].length).trimStart();
             if (/(?:提起|提到|谈起|谈到|说起|聊起|关于)[^，。]*$/.test(left)) continue;
             if (/^(?:的)?(?:事|名字|照片|传闻|绯闻|秘密|事迹|故事|往事)/.test(right)) continue;
-            const direct = /(?:告诉|询问|问问|追问|叫住|喊住|联系|回复|回应|回拨|致电|打电话给|发短信给|发消息给|打给|拨给|发给|递给|走向|走到|找到|敲开|去见|去找|约见|看向|切到|切换到|转到|转向|镜头转至|拨通|拨打|接听|接起|问)$/.test(left)
+            // A named incoming sender is the interlocutor only if the user calls/replies back.
+            const incoming = /(?:收到(?:来自)?|接到|看到|看见|读到|看完)$/.test(left)
+                ? right.match(/^(?:(?:发来|打来)?的)(?:未接来电|短信|消息|来电|电话|语音)(.*)$/) : null;
+            const rest = incoming?.[1].trim();
+            const returnsContact = incoming && (callback.test(rest)
+                || !rest && callback.test((clauses[index + 1] || '').trimStart()));
+            const direct = returnsContact || /(?:告诉|询问|问问|追问|叫住|喊住|联系|回复|回应|回拨|致电|打电话给|发短信给|发消息给|打给|拨给|发给|递给|走向|走到|找到|敲开|去见|去找|约见|看向|切到|切换到|转到|转向|镜头转至|拨通|拨打|接听|接起|问)$/.test(left)
                 || /(?:给|向|对|跟|和|与|找|叫|朝|冲|对着|朝着|转身对)$/.test(left)
-                    && /^(?:哥|姐|先生|小姐)?(?:补发|发|打|回|拨|说|道|讲|聊|通话|联系|交谈|商量|见面|开口|打招呼|笑|挥手|点头|问|确认|约|叮嘱|解释|提|：|:)/.test(right)
+                    && /^(?:哥|姐|先生|小姐)?(?:补发|发|打|回|拨|说|道|讲|聊|通话|对话|互动|联系|交谈|商量|见面|开口|打招呼|笑|挥手|点头|问|确认|约|叮嘱|解释|提|：|:)/.test(right)
                 || /等$/.test(left) && /^(?:回来|下班|回家|进门).{0,10}(?:说|聊|问|谈|提起|试探)/.test(right)
                 || /(?:接起|接听|接通|接了)[^，。]{0,10}$/.test(left) && /^(?:打来|拨来)?的(?:电话|来电)/.test(right)
                 || !left && /^(?:哥|姐)?[：:，,]/.test(routingText.slice(match[0].length)) && routingText.startsWith(match[0]);
