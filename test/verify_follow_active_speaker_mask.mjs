@@ -485,7 +485,7 @@ for (const absentUserFloor of [3, 5, 7]) {
 settings['st-epistemic-graph-rag'].speakerMode = 'follow';
 settings['st-epistemic-graph-rag'].activeSpeaker = '';
 
-// 断言 3a：当最新 User 消息显式点名 "神崎莲"（如 "凛冬接起走廊里神崎莲打来的电话"）时，自动切入 isSceneMode = true，且严格保护第 2~8 楼对神崎莲保密的 isSecret 事实不泄露给神崎莲
+// 断言 3a：新输入明确接起神崎莲电话，只召回神崎莲知道的内容。
 context.chat = [
     ...rawChat.map(m => ({ ...m })),
     {
@@ -497,11 +497,9 @@ context.chat = [
     }
 ];
 const followPhoneCall = sandbox.resolveFollowState();
-assert.equal(followPhoneCall.isSceneMode, true, '最新 User 消息显式点名不在上一楼在场列表中的神崎莲时，必须自动切入 isSceneMode = true');
-assert.equal(followPhoneCall.activeNpc, '', '切入 isSceneMode 时 activeNpc 应为空字符串');
-
+assert.equal(followPhoneCall.activeNpc, '神崎莲');
 prompts.clear();
-// 将 2/4/6/8 楼设为紧凑摘要态以触发全部楼层事实进入 buildSceneEpistemicPrompt 检索验证认知隔离
+// 将 2/4/6/8 楼设为紧凑摘要态以触发全部楼层事实进入 单角色 检索验证认知隔离
 const compactPhoneChat = context.chat.map((m, idx) => {
     if (!m.is_user && idx >= 2 && idx <= 8) {
         const compact = `<ta_record>第${idx}楼摘要</ta_record>`;
@@ -511,37 +509,8 @@ const compactPhoneChat = context.chat.map((m, idx) => {
 });
 await interceptor(compactPhoneChat, 8192, () => {}, 'normal');
 
-for (let f = 3; f <= 8; f++) {
-    assert.ok(
-        !compactPhoneChat[f].mes.includes('不在场，无现场记忆'),
-        `isSceneMode 下第 ${f} 楼绝不应按单一角色死锁抹除`
-    );
-}
-const sceneMemPrompt = prompts.get('epistemic_graph_rag') || '';
-assert.match(sceneMemPrompt, /scene_npcs="[^"]*黑崎琉生/, '同台群像记忆提示应包含黑崎琉生');
-assert.match(sceneMemPrompt, /scene_npcs="[^"]*神崎莲/, '同台群像记忆提示应包含神崎莲');
-
-// 提取 <private_memory of="神崎莲"> 与共有块，验证对神崎莲保密的私密事实绝不泄露给神崎莲
-const renPrivateMatch = sceneMemPrompt.match(/<private_memory of="神崎莲">([\s\S]*?)<\/private_memory>/);
-const renPrivateText = renPrivateMatch ? renPrivateMatch[1] : '';
-const sharedBlockMatch = sceneMemPrompt.match(/【同场角色共有事实[\s\S]*?(?=<private_memory|【多角色群像知情边界】)/);
-const sharedBlockText = sharedBlockMatch ? sharedBlockMatch[0] : '';
-
-for (const secretSnippet of ['当水喝着写大学经济学讲义', '躲入主卧门后', '兼八烧酒', '冲去酒气', '发个句号对暗号', '亲吻其左脸颊']) {
-    assert.ok(
-        !renPrivateText.includes(secretSnippet),
-        `对神崎莲保密的私密事实 "${secretSnippet}" 绝不能出现在 <private_memory of="神崎莲"> 中`
-    );
-    assert.ok(
-        !sharedBlockText.includes(secretSnippet),
-        `对神崎莲保密的私密事实 "${secretSnippet}" 绝不能出现在同场共有事实块中`
-    );
-}
-assert.match(
-     sceneMemPrompt,
-    /<private_memory of="黑崎琉生">[\s\S]*亲吻其左脸颊[\s\S]*<\/private_memory>/,
-    '黑崎琉生亲历的私密事实应严格隔离在 <private_memory of="黑崎琉生"> 内'
-);
+assert.match(compactPhoneChat[8].mes, /不在场/);
+assert.doesNotMatch(prompts.get('epistemic_graph_rag') || '', /scene_npcs=|躲入主卧门后|兼八烧酒|亲吻其左脸颊/);
 
 // 断言 3b：当最新有在场记录的楼层本身就是多名非玩家角色同台（如仅推进到第 2 楼，在场非玩家为 ["黑崎琉生", "神崎莲"]）时，也自动切入 isSceneMode = true
 context.chat = [
@@ -592,12 +561,54 @@ context.chat = [
     }
 ];
 const followChinatsu = sandbox.resolveFollowState();
-assert.equal(followChinatsu.isSceneMode, true, '点名早先楼层/世界书种子角色白石千夏时应切入 isSceneMode');
+assert.equal(followChinatsu.activeNpc, '白石千夏');
 assert.ok(followChinatsu.mentionedNpcs.includes('白石千夏'), 'mentionedNpcs 必须包含被点名的白石千夏');
 prompts.clear();
 await interceptor(context.chat.map(m => ({ ...m })), 8192, () => {}, 'normal');
 const chinatsuScenePrompt = prompts.get('epistemic_graph_rag') || '';
-assert.match(chinatsuScenePrompt, /scene_npcs="[^"]*白石千夏/, '被点名的远期/种子角色白石千夏必须优先进入 scene_npcs');
-assert.doesNotMatch(chinatsuScenePrompt, /scene_npcs="[^"]*凛冬/, '玩家名凛冬不应占用 scene_npcs 的 4 个角色名额');
 
-console.log('[PASS] verify_follow_active_speaker_mask: 单卡 follow 自动跟随唯一在场角色、同台/点名自动切入群像及 User 楼层防误抹全部验证通过');
+assert.doesNotMatch(chinatsuScenePrompt, /scene_npcs=|亲吻其左脸颊/);
+
+// A user-only physical scene with a remote interlocutor. The status panel,
+// outside narration and the prior listener are not next-turn speaker votes.
+const phone = [
+    ...rawChat,
+    { is_user: true, name: '凛冬', mes: '给黑崎打电话，问赴约时间。' },
+    { is_user: false, name: '神崎莲', mes: '<ta_zh>电话那头答应了。挂断电话，凛冬在讲义边画了一个小圈。</ta_zh><flip_status>神崎莲在上班，听筒里传来声音。</flip_status>' },
+];
+await graphInstance.ingestEvent({
+    event: { id: 'evt_phone', messageId: 10, participants: ['凛冬'], userMsgPresent: ['黑崎琉生'] },
+    facts: [{ id: 'phone_promise', content: '黑崎琉生电话约好后天八点半带两盒烤串。', entities: ['黑崎琉生'], keywords: ['烤串'], isSecret: true }],
+    epistemicGrants: [{ npcId: '黑崎琉生', factId: 'phone_promise', sourceType: 'ACTOR', learnedAtMsg: 10, confidence: 1 }]
+});
+async function next(mes, expected) {
+    context.chat = [...phone, { is_user: true, name: '凛冬', mes }];
+    const outbound = context.chat.map(m => ({ ...m }));
+    assert.equal(sandbox.resolveFollowState().activeNpc, expected, mes);
+    prompts.clear();
+    await interceptor(outbound, 8192, () => {}, 'normal');
+    const memory = prompts.get('epistemic_graph_rag') || '';
+    if (!expected) {
+        assert.equal(memory, '');
+        assert.equal(prompts.get('epistemic_graph_perspective') || '', '');
+    } else {
+        assert.doesNotMatch(outbound[10].mes, /画了一个小圈|神崎莲在上班/);
+        assert.equal(outbound.at(-1).mes, mes);
+    }
+    if (expected !== '黑崎琉生') assert.doesNotMatch([...prompts.values()].join('\n'), /两盒烤串/);
+    return memory;
+}
+assert.match(await next('给黑崎补发短信，确认烤串。', '黑崎琉生'), /两盒烤串/);
+await next('等神崎莲回来，跟莲聊聊黑崎的事。', '神崎莲');
+await next('向莲提起黑崎琉生的事情。', '神崎莲');
+await next('凛冬对神崎莲说：“给黑崎打电话吧。”', '神崎莲');
+await next('我想起黑崎琉生。', '');
+await next('没有给黑崎发消息。', '');
+await next('凛冬独自在书桌前整理讲义。', '');
+await next('继续。', '');
+phone[10] = { ...phone[10], mes: '<ta_zh>电话那头还在等她回答。</ta_zh>' };
+await next('对着听筒继续说下去。', '黑崎琉生');
+await next('挂断电话。', '');
+assert.equal(graphInstance.knowledgeEdges.get('神崎莲')?.has('phone_promise'), false);
+assert.deepEqual([...graphInstance.messagePresence.get(10)], ['凛冬']);
+console.log('[PASS] follow: direct address, remote calls, scene change, solo and strict isolation');

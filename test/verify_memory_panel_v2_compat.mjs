@@ -439,6 +439,7 @@ async function verify() {
     inspector: {
       chatId: 'v2-compat-chat',
       activeSpeaker: 'amo',
+      sceneParticipation: { floor: 20, present: [], heardPlayer: ['mo'] },
       npcs: [
         { id: 'amo', name: '阿莫', aliases: ['小莫'], abilities: ['急救'] },
         { id: 'mo', name: '莫研究员', aliases: ['莫组长'], abilities: ['测序'] }
@@ -641,6 +642,17 @@ async function verify() {
   const mobileList = panel.querySelector('[data-wb="mobileNpcList"]');
   assert.match(desktopList.textContent, /背景与路人\s*\(1\)/, 'Desktop list renders background NPC group count');
   assert.match(mobileList.textContent, /背景与路人\s*\(1\)/, 'Mobile drawer renders background NPC group count');
+  for (const list of [desktopList, mobileList]) {
+    assert.match(list.textContent, /本场参与\s*\(1\)/, 'Scene list comes from recorded participation');
+    const card = list.querySelector('[data-npc-id="amo"]');
+    const listener = list.querySelector('[data-npc-id="mo"]');
+    assert.equal(card.querySelector('.eg-online-dot'), null, 'Card-name fallback must not mark participation');
+    assert.ok(listener.querySelector('.eg-online-dot'), 'Direct listener is included in scene participation');
+    assert.match(listener.textContent, /直接听到玩家发言/);
+  }
+  await panel.dispatch('click', mobileList.querySelector('[data-npc-id="amo"]'));
+  assert.equal(panel.querySelector('[data-wb="wbTitle"]').textContent, '阿莫', 'The user can still inspect a nonparticipant');
+  assert.ok(mobileList.querySelector('[data-npc-id="mo"] .eg-online-dot'), 'Picking a viewpoint must not alter participation');
 
   mobileDrawer.classList.add('open');
   const bgNpcBtn = mobileList.querySelector('[data-action="selectNpc"][data-npc-id="bg-chen"]');

@@ -497,6 +497,82 @@ function collectUserNames(context = getContext(), rawChat = [], extraChat = null
     return userNames;
 }
 
+// Resolve the latest action, not every name in a story, status panel or proposed choice.
+function followAction(text, userNames) {
+    const forms = new Map();
+    function add(form, id) {
+        if (!form) return;
+        if (!forms.has(form)) forms.set(form, new Set());
+        forms.get(form).add(id);
+    }
+    for (const name of userNames) add(name, '');
+    for (const [id, npc] of graph.npcs) {
+        if (isNpcArchivedSafe(id) || userNames.has(id)) continue;
+        for (const name of [id, npc.name, ...(Array.isArray(npc.aliases) ? npc.aliases : [])]) {
+            if (typeof name !== 'string' || !name.trim()) continue;
+            add(name.trim(), id);
+            // Only a unique short form in an explicit address can select a character.
+            if (/^[\p{Script=Han}]{3,5}$/u.test(name)) {
+                add(name.slice(0, 2), id);
+                add(name.slice(-2), id);
+            }
+        }
+    }
+    const names = [...forms.keys()].sort((a, b) => b.length - a.length);
+    const pattern = names.map(n => n.replace(/[.*+?^$()|[\]\\]/g, '\\$&')).join('|');
+    const namePattern = new RegExp(pattern, 'gu');
+    const addressed = new Set();
+    let solo = false;
+    // Quoted dialogue is not a second instruction to switch viewpoints.
+    const routingText = text.replace(/“[^”]*”|「[^」]*」|『[^』]*』|"[^"\r\n]*"/g, ' ').trim();
+    for (const clause of routingText.split(/[，。；！？\n]|然后|随后|接着/)) {
+        if (/(?:独自|独处|一个人(?:在|去|回|留|坐|走|看|写|整理|洗|睡)|自己整理|关灯休息|挂断(?:了)?(?:电话|通话)|结束(?:了)?通话|放下(?:了)?(?:手机|听筒))/.test(clause)) {
+            solo = true;
+            addressed.clear();
+        }
+        if (/(?:没有|并未|不想|不再|没打算|不打算|不准备|不接|别给|不要|想起|回忆|如果|假如|要是|打算明天)/.test(clause)) continue;
+        for (const match of clause.matchAll(namePattern)) {
+            const ids = forms.get(match[0]);
+            if (ids.size !== 1 || ids.has('')) continue;
+            const left = clause.slice(0, match.index).trimEnd();
+            const right = clause.slice(match.index + match[0].length).trimStart();
+            if (/(?:提起|提到|谈起|谈到|说起|聊起|关于)[^，。]*$/.test(left)) continue;
+            if (/^(?:的)?(?:事|名字|照片|传闻|绯闻|秘密|事迹|故事|往事)/.test(right)) continue;
+            const direct = /(?:告诉|询问|问问|追问|叫住|喊住|联系|回复|回应|回拨|致电|打电话给|发短信给|发消息给|打给|拨给|发给|递给|走向|走到|找到|敲开|去见|去找|约见|看向|切到|切换到|转到|转向|镜头转至|拨通|拨打|接听|接起|问)$/.test(left)
+                || /(?:给|向|对|跟|和|与|找|叫|朝|冲|对着|朝着|转身对)$/.test(left)
+                    && /^(?:哥|姐|先生|小姐)?(?:补发|发|打|回|拨|说|道|讲|聊|通话|联系|交谈|商量|见面|开口|打招呼|笑|挥手|点头|问|确认|约|叮嘱|解释|提|：|:)/.test(right)
+                || /等$/.test(left) && /^(?:回来|下班|回家|进门).{0,10}(?:说|聊|问|谈|提起|试探)/.test(right)
+                || /(?:接起|接听|接通|接了)[^，。]{0,10}$/.test(left) && /^(?:打来|拨来)?的(?:电话|来电)/.test(right)
+                || !left && /^(?:哥|姐)?[：:，,]/.test(routingText.slice(match[0].length)) && routingText.startsWith(match[0]);
+            if (!direct) continue;
+            solo = false;
+            addressed.add([...ids][0]);
+        }
+    }
+    return addressed.size || solo ? [...addressed] : null;
+}
+
+function continuingListener(previous, input, floor, userNames) {
+    // userMsgPresent describes the *previous* user floor. Never expand physical
+    // presence or unmask its assistant reply on the strength of that field.
+    const raw = String(previous?.extra?.transam_history_window?.original || previous?.mes || '');
+    const story = (raw.match(/<ta_zh\b[^>]*>([\s\S]*?)<\/ta_zh>/i)?.[1] || raw.replace(/<(\w+)\b[^>]*>[\s\S]*?<\/\1>/g, '')).trim();
+    const ends = /挂断|挂了电话|忙音|通话(?:记录|结束)|结束通话|放下听筒|切断通话/;
+    if (ends.test(story.slice(-300).replace(/(?:还没|没有|并未|未)挂断/g, '通话中'))) return [];
+    if (!/对着听筒|继续通话|继续对电话那头|接着对电话那头/.test(input)
+        && !/通话中|还没挂断|通话还在继续|电话那[头端]|听筒[里中]/.test(story.slice(-120))) return [];
+    const listeners = new Set();
+    for (const ev of graph.events.values()) {
+        if (ev.messageId !== floor || ev.backfill) continue;
+        for (const name of ev.userMsgPresent || []) {
+            const id = graph.resolveNpcId(name);
+            if (graph.npcs.has(id) && !userNames.has(id) && !isNpcArchivedSafe(id)) listeners.add(id);
+        }
+    }
+    return listeners.size === 1 ? [...listeners] : [];
+}
+
+
 export function resolveFollowState(context = getContext(), chatOverride = null) {
     const settings = getSettings();
     if (settings.speakerMode === 'scene') {
@@ -526,24 +602,6 @@ export function resolveFollowState(context = getContext(), chatOverride = null) 
     const scanChat = Array.isArray(chatOverride) && chatOverride.length > 0 ? chatOverride : rawChat;
     const userNames = collectUserNames(context, rawChat, scanChat);
 
-    if (!resolvedCardName || !graph.npcs.has(resolvedCardName)) {
-        return { activeNpc: cardCandidate, resolvedNpc: resolvedCardName, isSceneMode: true, presentNpcs: [], mentionedNpcs: [], userNames };
-    }
-
-    let cardEverPresent = false;
-    for (const pres of graph.messagePresence.values()) {
-        if (pres?.has(resolvedCardName)) {
-            cardEverPresent = true;
-            break;
-        }
-    }
-    const cardSpokeInChat = rawChat.some(
-        m => m && !m.is_user && !m.is_system && m.name && graph.resolveNpcId(String(m.name).trim()) === resolvedCardName
-    );
-    if (!cardEverPresent && !cardSpokeInChat) {
-        return { activeNpc: cardCandidate, resolvedNpc: resolvedCardName, isSceneMode: false, presentNpcs: [], mentionedNpcs: [], userNames };
-    }
-
     const maxFloor = rawChat.length > 0
         ? rawChat.length - 1
         : Math.max(-1, ...graph.messagePresence.keys());
@@ -565,64 +623,44 @@ export function resolveFollowState(context = getContext(), chatOverride = null) 
         }
     }
 
-    if (latestPresenceFloor < 0 || presentNpcs.length === 0) {
+    const tail = scanChat.findLast(m => m && !m.is_system);
+    const latest = tail?.is_user ? tail : rawChat.findLast(m => m && !m.is_system);
+    const input = latest?.is_user ? String(latest.extra?.transam_history_window?.original || latest.mes || '').trim() : '';
+    const action = input ? followAction(input, userNames) : null;
+    const select = (targetNpcs, mentionedNpcs = []) => {
+        const activeNpc = targetNpcs.length === 1 ? targetNpcs[0] : '';
+        return { activeNpc, resolvedNpc: activeNpc, isSceneMode: !activeNpc, targetNpcs, presentNpcs, mentionedNpcs, userNames };
+    };
+    if (action) return select(action, action);
+    if (latestPresenceFloor >= 0 && !presentNpcs.length
+        && [...graph.messagePresence.get(latestPresenceFloor)].every(p => userNames.has(p) || userNames.has(graph.resolveNpcId(p)))) {
+        const lastAssistant = rawChat.findLastIndex(m => m && !m.is_system && !m.is_user);
+        return select(lastAssistant === latestPresenceFloor
+            ? continuingListener(rawChat[lastAssistant], input, latestPresenceFloor, userNames) : []);
+    }
+
+    if (!resolvedCardName || !graph.npcs.has(resolvedCardName)) {
+        return { activeNpc: cardCandidate, resolvedNpc: resolvedCardName, isSceneMode: true, presentNpcs: [], mentionedNpcs: [], userNames };
+    }
+
+    let cardEverPresent = false;
+    for (const pres of graph.messagePresence.values()) {
+        if (pres?.has(resolvedCardName)) {
+            cardEverPresent = true;
+            break;
+        }
+    }
+    const cardSpokeInChat = rawChat.some(
+        m => m && !m.is_user && !m.is_system && m.name && graph.resolveNpcId(String(m.name).trim()) === resolvedCardName
+    );
+    if (!cardEverPresent && !cardSpokeInChat) {
         return { activeNpc: cardCandidate, resolvedNpc: resolvedCardName, isSceneMode: false, presentNpcs: [], mentionedNpcs: [], userNames };
     }
 
-    const presentSet = new Set(presentNpcs);
-    const maskTerms = new Set();
-    for (const u of userNames) {
-        if (typeof u === 'string' && u.trim().length > 0) maskTerms.add(u.trim());
+    if (!presentNpcs.length) {
+        return { activeNpc: cardCandidate, resolvedNpc: resolvedCardName, isSceneMode: false, presentNpcs, mentionedNpcs: [], userNames };
     }
-    for (const pId of presentSet) {
-        maskTerms.add(pId);
-        const pObj = graph.npcs.get(pId);
-        if (pObj?.name && String(pObj.name).trim()) maskTerms.add(String(pObj.name).trim());
-        if (Array.isArray(pObj?.aliases)) {
-            for (const al of pObj.aliases) {
-                if (typeof al === 'string' && al.trim()) maskTerms.add(al.trim());
-            }
-        }
-    }
-    const sortedMaskTerms = [...maskTerms].sort((a, b) => b.length - a.length);
-
-    const mentionedOtherNpcs = new Set();
-    const tailUsers = [];
-    for (let i = rawChat.length - 1; i > latestPresenceFloor; i--) {
-        if (rawChat[i]?.is_user && !rawChat[i]?.is_system) tailUsers.push(rawChat[i]);
-    }
-    if (scanChat !== rawChat && scanChat.length > 0) {
-        const lastScan = scanChat[scanChat.length - 1];
-        if (lastScan?.is_user && !lastScan?.is_system && !tailUsers.includes(lastScan)) {
-            tailUsers.push(lastScan);
-        }
-    }
-    for (const m of tailUsers) {
-        let text = String(m.extra?.transam_history_window?.original || m.mes || '');
-        if (!text) continue;
-        for (const term of sortedMaskTerms) {
-            if (term && text.includes(term)) {
-                text = text.split(term).join(' ');
-            }
-        }
-        for (const [npcId, npcObj] of graph.npcs.entries()) {
-            if (userNames.has(npcId) || isNpcArchivedSafe(npcId) || presentSet.has(npcId)) continue;
-            const namesToCheck = [npcId, npcObj?.name, ...(Array.isArray(npcObj?.aliases) ? npcObj.aliases : [])]
-                .map(n => (typeof n === 'string' ? n.trim() : ''))
-                .filter(n => n.length >= 2);
-            if (namesToCheck.some(n => text.includes(n))) {
-                mentionedOtherNpcs.add(npcId);
-            }
-        }
-    }
-
-    const mentionedNpcs = [...mentionedOtherNpcs];
-    if (presentNpcs.length > 1 || mentionedNpcs.length > 0) {
-        return { activeNpc: '', resolvedNpc: '', isSceneMode: true, presentNpcs, mentionedNpcs, userNames };
-    }
-
-    const soleNpc = presentNpcs[0];
-    return { activeNpc: soleNpc, resolvedNpc: soleNpc, isSceneMode: false, presentNpcs, mentionedNpcs, userNames };
+    return select(presentNpcs);
 }
 
 function resolveActiveNpc(chatOverride = null) {
@@ -717,6 +755,7 @@ export function computeVisibleFullFloors(chat, precomputedFloors, rawChat, cutof
 }
 
 function resolveSceneNpcs(rawChat, followState = null) {
+    if (Array.isArray(followState?.targetNpcs)) return followState.targetNpcs.slice(0, 4);
     const picked = new Set();
     const userNames = followState?.userNames instanceof Set
         ? followState.userNames
@@ -808,7 +847,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
 
     if (isSceneMode) {
         const sceneNpcs = resolveSceneNpcs(rawChat, followState);
-        scenePrompt = await graph.buildSceneEpistemicPrompt(sceneNpcs, retrievalMsgId, queryText, {
+        if (sceneNpcs.length) scenePrompt = await graph.buildSceneEpistemicPrompt(sceneNpcs, retrievalMsgId, queryText, {
             topK,
             maxPromptChars,
             visibleFullFloors,
@@ -889,8 +928,10 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
                 visibleFullFloors: visibleFullFloors instanceof Set && visibleFullFloors.size > 0 ? visibleFullFloors : null,
                 currentMsgId: retrievalMsgId
             });
-            if (pendingGroups.length > 0) {
-                const firstGroup = pendingGroups[0];
+            const targets = followState.targetNpcs;
+            const eligible = targets ? pendingGroups.filter(g => targets.length && targets.every(id => g.knowers.includes(id))) : pendingGroups;
+            if (eligible.length > 0) {
+                const firstGroup = eligible[0];
                 graph._lastPromptedConsolidationKey = firstGroup.key;
                 const childLines = firstGroup.facts.map(f => `- id=${f.shortId || f.id} [第${f.messageId}楼]: ${f.content}`).join('\n');
                 consolidateTagBlock = `\n\n<ta_consolidate_task>\n[可选记忆整理] 以下已离开近期窗口的同场景同知情组事实可合并为 1 条 120~180 字大事件总览（请保留时间、地点、核心起因与结果；不要包含任何 ⭐ 核心记忆）。如本回合方便，请在 <ta_graph_delta> JSON 中额外附带：\n"consolidations": [{ "childIds": [...], "summary": "...", "timeRange": "...", "location": "..." }]\n待整理事实（知情者：${firstGroup.knowers.join('、')} | 建议范围：${firstGroup.timeRangeLabel}）：\n${childLines}\n</ta_consolidate_task>`;
@@ -1671,7 +1712,7 @@ Write fact content, entities, and keywords in the story's primary language.
 
 Rules:
 1. facts = only events that actually happened this turn. Never invent them. Always fill concrete "storyTime" with an explicit day count or date (e.g. "第1天·雨夜" -> "第2天·清晨" or "2026年5月3日·夜", never just "晚上" or "第X楼"); if the opening turn did not specify a date or time of day, establish a clear baseline anchor on turn 1 (e.g. 第1天·开场 or 第1天·雨夜) and advance it chronologically without going backwards (unless an explicit flashback).
-2. grants = only characters who could actually know that fact. An absent character gets no grant.
+2. grants = only characters who could actually know that fact. An absent character gets no grant for local events. A direct phone/message participant can be an ACTOR only for what they actually exchanged. State the channel and recipient in that fact. Keep them out of physical present; use userPresent only for recipients of the preceding user message.
 3. Partial disclosure: if A tells B only part of the truth, grant B the fact with "distortedContent" set to exactly what B heard.
 4. A fact that replaces an earlier state (item moved, person killed, promise broken) must set supersedesFactId (you may reference existing facts by shortId like "f1").
 5. Off-screen knowledge propagation (supports shortId like "f1"):
@@ -1807,6 +1848,25 @@ function activeNpcEntries() {
     return entries;
 }
 
+function getSceneParticipation(rawChat) {
+    const floor = Array.isArray(rawChat) ? rawChat.findLastIndex(message =>
+        message && !message.is_user && (!message.is_system || message.extra?.[GHOST_HIDE_META_KEY] === true)
+        && message.extra?.type !== 'narrator'
+    ) : -1;
+    if (floor < 0) return { floor, present: [], heardPlayer: [] };
+    const stamp = floorStamp(rawChat[floor]);
+    const matches = event => event?.messageId === floor && !event.backfill
+        && (!event.floorStamp || event.floorStamp === stamp);
+    const conventionalId = graph.events.get('evt_msg_' + floor);
+    const event = matches(conventionalId) ? conventionalId : [...graph.events.values()].find(matches);
+    if (!event) return { floor, present: [], heardPlayer: [] };
+    return {
+        floor,
+        present: (event.participants || []).map(name => graph.resolveNpcId(name)),
+        heardPlayer: (event.userMsgPresent || []).map(name => graph.resolveNpcId(name)),
+    };
+}
+
 function buildInspectorState() {
     const rawChat = getContext()?.chat;
     const { pluginHidden, totalHidden } = countGhostHiddenFloors(rawChat);
@@ -1815,6 +1875,7 @@ function buildInspectorState() {
     return {
         chatId: currentChatId(),
         activeSpeaker: resolveActiveNpc(),
+        sceneParticipation: getSceneParticipation(rawChat),
         npcs: activeNpcs,
         archivedNpcs,
         archivedNpcCount: archivedNpcs.length,
@@ -2690,6 +2751,7 @@ function bindPanel() {
         const visibleFullFloors = computeVisibleFullFloors(history, floors, chat, cutoff, resolvedNpc, isSceneMode, s, graph);
         if (isSceneMode) {
             const sceneNpcs = resolveSceneNpcs(chat, followState);
+            if (followState.targetNpcs?.length === 0) { $('#eg_output').text('当前没有明确的互动对象，不注入角色记忆。'); return; }
             const query = buildCleanQuery(history, floors, '', true, currentStoryFilter(s));
             const querySpec = buildStructuredQuery(history, floors, '', true, currentStoryFilter(s));
             const scenePrompt = await graph.buildSceneEpistemicPrompt(sceneNpcs, chat.length, query, {
@@ -2776,7 +2838,7 @@ function updateStatus(extra) {
     const $ = jQuery;
     if (typeof $ === 'undefined' || !$('#eg_status')?.length) return;
     const ctx = getContext();
-    const { activeNpc: npc, resolvedNpc, isSceneMode } = resolveFollowState(ctx);
+    const { activeNpc: npc, resolvedNpc, isSceneMode, targetNpcs } = resolveFollowState(ctx);
     const edges = Array.from(graph.knowledgeEdges.values()).reduce((a, m) => a + m.size, 0);
     const { pluginHidden } = countGhostHiddenFloors(ctx?.chat);
     const hasChat = Boolean(ctx?.chatId);
@@ -2794,7 +2856,7 @@ function updateStatus(extra) {
                     : '未同步';
     const detailLines = [
         `聊天：${ctx?.chatId || '（未打开）'}`,
-        `发言：${npc || (isSceneMode ? '（同台群像）' : '（群像/未识别）')}`,
+        `记忆注入：${npc || (targetNpcs?.length === 0 ? '（无明确互动对象）' : isSceneMode ? '（同台群像）' : '（未识别）')}`,
         `已登记专长：${graph.npcs.get(resolvedNpc)?.abilities?.join('、') || '暂无'}`,
         `NPC ${graph.npcs.size}　事件 ${graph.events.size}　事实 ${graph.facts.size}　认知边 ${edges}　已覆盖 ${graph.coveredFloors.size} 楼　小幽灵隐藏 ${pluginHidden} 楼　后端：${syncLabel}`
     ];

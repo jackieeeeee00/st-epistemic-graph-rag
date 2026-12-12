@@ -258,7 +258,7 @@ function panelHtml(state = {}) {
     const pluginHiddenCount = Number(inspector.pluginHiddenCount) || 0;
     const timelineLabel = inspector.timeAnchor?.currentLabel ? ` · 时间轴：${escapeHtml(inspector.timeAnchor.currentLabel)}` : '';
     const chatLabel = inspector.chatId || state.chatName || (state.hasChat ? '当前聊天' : '未打开聊天');
-    const version = "v0.8.10-dev.3";
+    const version = "v0.8.10-dev.4";
     
     return `
   <div id="${ROOT_ID}" class="eg-panel-modal">
@@ -773,6 +773,8 @@ function syncSearchClearButtons(panel) {
 function renderNpcLists(panel, state, npcs, inspector) {
     const q = npcSearchQuery.trim().toLowerCase();
     const allNpcs = collectWorkbenchNpcs(npcs, inspector);
+    const scenePresent = new Set(inspector.sceneParticipation?.present || []);
+    const sceneListeners = new Set(inspector.sceneParticipation?.heardPlayer || []);
     const uniqueCoreFactIds = new Set();
     let fallbackCoreSum = 0;
     let hasInspectedItems = false;
@@ -799,14 +801,16 @@ function renderNpcLists(panel, state, npcs, inspector) {
         } else {
             fallbackCoreSum += coreCount;
         }
+        const sceneRole = !n.isArchived && (scenePresent.has(n.id) ? '在场' : sceneListeners.has(n.id) ? '直接听到玩家发言' : '');
         return {
             ...n,
+            sceneRole,
             name: n.name || n.id || '未知角色',
             count,
             coreCount,
             recentFloor,
             aliasStr: (n.aliases || []).join(', '),
-            group: n.isArchived ? 'background' : ((inspector.activeSpeaker === n.id) ? 'active' : 'major')
+            group: n.isArchived ? 'background' : (sceneRole ? 'active' : 'major')
         };
     });
 
@@ -838,14 +842,15 @@ function renderNpcLists(panel, state, npcs, inspector) {
             <button type="button" class="eg-npc-row ${selectedNpcId === n.id ? 'active' : ''}" data-action="selectNpc" data-npc-id="${escapeHtml(n.id)}">
               <div class="eg-npc-avatar">
                 ${escapeHtml(n.name.slice(0, 1))}
-                ${isOnline ? '<span class="eg-online-dot" title="本场活跃"></span>' : ''}
+                ${isOnline ? '<span class="eg-online-dot" title="本场参与"></span>' : ''}
               </div>
               <div class="eg-npc-info">
                 <div class="eg-npc-name-line">
                   <span class="eg-npc-name-text">${escapeHtml(n.name)}</span>
+                  ${n.sceneRole ? `<span class="eg-role-chip">${escapeHtml(n.sceneRole)}</span>` : ''}
                   ${n.role ? `<span class="eg-role-chip">${escapeHtml(n.role)}</span>` : ''}
                 </div>
-                <div class="eg-npc-sub-line">${escapeHtml(n.aliasStr)}${n.recentFloor ? ` · #${n.recentFloor}楼` : ''}</div>
+                <div class="eg-npc-sub-line">${[escapeHtml(n.aliasStr), n.recentFloor ? `记忆 #${n.recentFloor}楼` : ''].filter(Boolean).join(' · ')}</div>
               </div>
               <div class="eg-npc-metrics">
                 <span class="eg-count-pill">${n.count}</span>
@@ -880,7 +885,7 @@ function renderNpcLists(panel, state, npcs, inspector) {
     if (q || npcSortMode !== 'active') {
       html += renderGroup(q ? '搜索匹配角色' : '角色列表', list, false);
     } else {
-      html += renderGroup('本场活跃', list.filter(n => n.group === 'active'), false);
+      html += renderGroup('本场参与', list.filter(n => n.group === 'active'), false);
       html += renderGroup('主要角色', list.filter(n => n.group === 'major'), false);
       html += renderGroup('背景与路人', list.filter(n => n.group === 'background'), true);
     }
