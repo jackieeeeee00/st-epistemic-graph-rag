@@ -2441,7 +2441,7 @@ export class LongTermEpistemicGraph {
             : (steppedWindow ? Math.floor(rawWindowStart / 6) * 6 : rawWindowStart);
 
         for (const [i, m] of chat.entries()) {
-            if (!m || m.is_system || (m.is_user && i === chat.length - 1)) continue;
+            if (!m || m.is_system || m.is_user) continue;
             if (isolationMode === 'cache_friendly' && recentWindowSize > 0 && i >= windowStart) continue;
 
             const floor = floors[i];
@@ -2517,7 +2517,7 @@ export class LongTermEpistemicGraph {
         const cutoff = steppedWindow ? Math.floor(rawCutoff / 6) * 6 : rawCutoff;
         return projected.flatMap((msg, i) => {
             const floor = floors[i];
-            if (this.isCoveredFloor(floor, msg, originalChat)) return i < cutoff ? [] : [msg];
+            if (this.isCoveredFloor(floor, msg, originalChat) && i < cutoff) return [];
             if (isolationMode === 'cache_friendly' && i >= cutoff) return [msg];
             const present = this.effectivePresenceForFloor(floor, chatArray, floors, i);
             if (present?.size && !present.has(resolvedNpc) && !(msg.is_user && i === projected.length - 1)) {
