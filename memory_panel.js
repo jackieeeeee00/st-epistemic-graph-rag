@@ -345,13 +345,16 @@ function memoriesTabHtml(state = {}) {
         </aside>
 
         <!-- Right Workbench -->
-        <main class="eg-memory-workbench">
+        <main class="eg-memory-workbench${mobileHeaderCollapsed ? ' is-mobile-header-collapsed' : ''}">
           <!-- Mobile strip -->
           <div class="eg-mobile-npc-bar">
-            <button class="eg-mobile-picker-trigger" id="mobilePickerBtn">
-              <span data-wb="mobilePickerLabel">🧭 全部角色时间线</span>
-              <span style="font-size:12px;color:var(--hr-accent);">切换角色 ▾</span>
-            </button>
+            <div class="eg-mobile-npc-bar-top">
+              <button class="eg-mobile-picker-trigger" id="mobilePickerBtn">
+                <span data-wb="mobilePickerLabel">🧭 全部角色时间线</span>
+                <span style="font-size:12px;color:var(--hr-accent);">切换角色 ▾</span>
+              </button>
+              <button type="button" class="eg-btn eg-btn-ghost eg-mobile-head-toggle" data-action="toggleMobileHeaderCollapse" aria-expanded="${mobileHeaderCollapsed ? 'false' : 'true'}">${mobileHeaderCollapsed ? '展开筛选 ▾' : '收起顶部 ▴'}</button>
+            </div>
             <div class="eg-mobile-quick-strip" data-wb="mobileQuickStrip"></div>
           </div>
           
@@ -756,6 +759,7 @@ function renderNarratorCandidates(panel, state) {
 let npcSearchQuery = '';
 let npcSortMode = 'active'; // active, count, name
 let bgCollapsed = false;
+let mobileHeaderCollapsed = false;
 
 function collectWorkbenchNpcs(npcs, inspector) {
     const activeRaw = Array.isArray(npcs) ? npcs : [];
@@ -937,6 +941,15 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
     const panel = root();
     if (!panel) return;
     syncSearchClearButtons(panel);
+    const workbench = panel.querySelector('.eg-memory-workbench');
+    if (workbench) {
+        workbench.classList.toggle('is-mobile-header-collapsed', mobileHeaderCollapsed);
+    }
+    const mobileCollapseBtn = panel.querySelector('[data-action="toggleMobileHeaderCollapse"]');
+    if (mobileCollapseBtn) {
+        mobileCollapseBtn.textContent = mobileHeaderCollapsed ? '展开筛选 ▾' : '收起顶部 ▴';
+        mobileCollapseBtn.setAttribute?.('aria-expanded', String(!mobileHeaderCollapsed));
+    }
     
     const inspector = state.inspector || {};
     const npcs = Array.isArray(inspector.npcs) ? inspector.npcs : [];
@@ -1681,6 +1694,16 @@ async function handleClick(event) {
         if (action === 'toggleBgGroup') {
             bgCollapsed = !bgCollapsed;
             renderWorkbench(actions?.getState?.(), { listOnly: false });
+            return;
+        }
+        if (action === 'toggleMobileHeaderCollapse') {
+            mobileHeaderCollapsed = !mobileHeaderCollapsed;
+            const workbench = panel?.querySelector('.eg-memory-workbench');
+            if (workbench) {
+                workbench.classList.toggle('is-mobile-header-collapsed', mobileHeaderCollapsed);
+            }
+            button.textContent = mobileHeaderCollapsed ? '展开筛选 ▾' : '收起顶部 ▴';
+            button.setAttribute?.('aria-expanded', String(!mobileHeaderCollapsed));
             return;
         }
         if (action === 'toggleSetting') {

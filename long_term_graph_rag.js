@@ -2500,6 +2500,7 @@ export class LongTermEpistemicGraph {
         const asksDayBeforeYesterday = /前天|前晚|前日/.test(timeQueryText);
         const asksToday = /今天|今早|今晚|刚才|刚刚/.test(timeQueryText);
 
+        const seedScoreMap = new Map();
         const rarity = term => Math.log((1 + visible.size) / (byTerm.get(term)?.length || 1));
         for (const [factId, { fact, edge, text, terms, entities, nonLiteralKeywords }] of visible) {
             const isSupersededInNpcMind = isFactSupersededInMind(fact);
@@ -2514,13 +2515,17 @@ export class LongTermEpistemicGraph {
             const lexicalScore = overlap / (K + overlap);
 
             let similarity = lexicalScore;
+            let vecScore = 0;
             if (queryVec) {
                 if (edge.distortedContent && edge.distortedEmbeddingSpace === space && edge.distortedEmbedding?.length === queryVec.length) {
                     similarity = this.embedder.cosineSimilarity(queryVec, edge.distortedEmbedding);
+                    vecScore = similarity;
                 } else if (!edge.distortedContent && fact.embeddingSpace === space && fact.embedding?.length === queryVec.length) {
                     similarity = this.embedder.cosineSimilarity(queryVec, fact.embedding);
+                    vecScore = similarity;
                 }
             }
+            seedScoreMap.set(factId, { lexicalScore, vecScore });
 
             const age = Math.max(0, (currentMsgId ?? 0) - (edge.learnedAtMsg || 0));
             const recencyScore = 1 / (1 + 0.004 * age);
@@ -2685,10 +2690,15 @@ export class LongTermEpistemicGraph {
         }
 
         // 1-Hop 实体扩散（修复小图死锁：visible.size >= 6 才过滤高频词）
+        // 仅允许有实际词法命中或有效语义向量命中的种子发起 1-Hop 扩散，避免无关近因楼层盲目扩散
         const neighbors = new Map();
         const npcLower = resolvedNpc.toLowerCase();
         const hop1SeedMap = new Map();
-        for (const s of sortedSeeds.slice(0, 4)) hop1SeedMap.set(s.factId, s);
+        const validSortedSeeds = sortedSeeds.filter(s => {
+            const hit = seedScoreMap.get(s.factId);
+            return hit && (hit.lexicalScore > 0 || hit.vecScore >= 0.3);
+        });
+        for (const s of validSortedSeeds.slice(0, 4)) hop1SeedMap.set(s.factId, s);
         for (const s of visibleBridgeSeeds.slice(0, 3)) {
             if (!hop1SeedMap.has(s.factId)) hop1SeedMap.set(s.factId, s);
         }
@@ -2709,9 +2719,15 @@ export class LongTermEpistemicGraph {
                 if (!linked || linked.length < 2 || (visible.size >= 6 && linked.length * 2 > visible.size)) continue;
                 for (const id of linked) {
                     const neighbor = candidateMap.get(id);
-                    if (!neighbor || selectedIds.has(id) || neighbor.isSupersededInNpcMind) continue;
+                    if (!neighbor || id === seed.factId || selectedIds.has(id) || neighbor.isSupersededInNpcMind) continue;
                     if (hasVisibleFilter && visibleFullFloors.has(neighbor.messageId)) continue;
-                    if (!neighbors.has(id)) neighbors.set(id, { terms: new Set(), hop: 1 });
+                    if (!neighbors.has(id)) {
+                        neighbors.set(id, { terms: new Set(), hop: 1, pathCount: 1, extraWeight: 0 });
+                    } else {
+                        const existing = neighbors.get(id);
+                        existing.pathCount += 1;
+                        existing.extraWeight = Math.min(2.0, existing.extraWeight + rarity(term) * 0.75 * 0.35);
+                    }
                     neighbors.get(id).terms.add(term);
                 }
             }
@@ -2722,7 +2738,7 @@ export class LongTermEpistemicGraph {
             .map(([id, info]) => {
                 const cand = candidateMap.get(id);
                 const termRarity = [...info.terms].reduce((sum, t) => sum + rarity(t), 0);
-                return { id, hop1Score: (cand?.score || 0) * 0.75 + termRarity * 0.25 };
+                return { id, hop1Score: (cand?.score || 0) * 0.75 + termRarity * 0.25 + (info.extraWeight || 0) * 0.1 };
             })
             .sort((a, b) => b.hop1Score - a.hop1Score)
             .slice(0, 4)
@@ -2740,9 +2756,16 @@ export class LongTermEpistemicGraph {
                 if (!linked) continue;
                 for (const id2 of linked) {
                     const neighbor2 = candidateMap.get(id2);
-                    if (selectedIds.has(id2) || neighbors.has(id2) || !neighbor2 || neighbor2.isSupersededInNpcMind) continue;
+                    if (id2 === h1Id || selectedIds.has(id2) || !neighbor2 || neighbor2.isSupersededInNpcMind) continue;
                     if (hasVisibleFilter && visibleFullFloors.has(neighbor2.messageId)) continue;
-                    neighbors.set(id2, { terms: new Set([ent]), hop: 2 });
+                    if (neighbors.has(id2)) {
+                        const existing = neighbors.get(id2);
+                        existing.pathCount += 1;
+                        existing.extraWeight = Math.min(2.0, existing.extraWeight + rarity(ent) * 0.45 * 0.35);
+                        existing.terms.add(ent);
+                        continue;
+                    }
+                    neighbors.set(id2, { terms: new Set([ent]), hop: 2, pathCount: 1, extraWeight: 0 });
                 }
             }
         }
@@ -2751,10 +2774,12 @@ export class LongTermEpistemicGraph {
             const clues = [...info.terms].sort((a, b) => rarity(b) - rarity(a));
             const baseFact = candidateMap.get(id);
             const hopMult = info.hop === 1 ? 0.75 : 0.45;
+            const baseWeight = clues.reduce((sum, t) => sum + rarity(t), 0) * hopMult;
+            const convergenceMult = Math.min(1.35, 1 + 0.15 * Math.max(0, (info.pathCount || 1) - 1));
             return {
-                fact: { ...baseFact, score: baseFact.score * hopMult },
+                fact: { ...baseFact, score: baseFact.score * hopMult * convergenceMult },
                 via: clues[0],
-                weight: clues.reduce((sum, t) => sum + rarity(t), 0) * hopMult
+                weight: baseWeight + (info.extraWeight || 0)
             };
         });
         links.sort((a, b) => b.weight - a.weight || b.fact.score - a.fact.score);
