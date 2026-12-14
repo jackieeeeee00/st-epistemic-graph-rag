@@ -38,6 +38,20 @@ import { mountMemoryWand, refreshMemoryPanel, openMemoryCenter, toggleMemoryCent
 import { generateSummary, normalizeProviderConfig, setSessionApiKey, testProviderApi, fetchProviderModels, detectTransAmKernel, isTransAmPluginToolDisabled, buildBackfillSystemPrompt, detectProviderModelInfo } from './provider_api.js';
 import { ensureDisplayHideRegex } from './display_regex.js';
 import { createHaroFab } from './haro_fab.js';
+import { createStatusBarController } from './status_bar.js';
+
+const statusBarController = typeof createStatusBarController === 'function'
+    ? createStatusBarController({
+        onOpenMemoryPanel: (npcId) => {
+            if (typeof openMemoryCenter === 'function') {
+                openMemoryCenter(npcId ? 'npcs' : 'memories');
+            }
+        },
+        onSaveOverride: (npcId, field, val) => wandActions.setStatusOverride(npcId, field, val),
+        onClearOverride: (npcId, field) => wandActions.clearStatusOverride(npcId, field),
+        onToggleEnabled: (enabled) => wandActions.setStatusBarEnabled(enabled)
+    })
+    : null;
 import { runBatchEpisodeConsolidation } from './episode_consolidator.js';
 import {
     GHOST_HIDE_META_KEY,
@@ -80,6 +94,7 @@ const defaultSettings = {
     backfillBatchTokens: 0,
     autoHideCoveredFloors: true,
     showHaroFab: true,
+    statusBarEnabled: true,
     skipRefusedSources: false,
     inlineConsolidateEnabled: true,
     includeTags: '',
@@ -384,6 +399,12 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
             const cleanedGrants = (filterCardTitle && hasRealOtherNpc)
                 ? normalizedGrants.filter(g => !isFilteredCardTitle(g?.npcId))
                 : normalizedGrants;
+            const rawStatus = (payload.status && typeof payload.status === 'object')
+                ? payload.status
+                : ((payload.statusDelta && typeof payload.statusDelta === 'object') ? payload.statusDelta : null);
+            const rawRelations = Array.isArray(payload.relations)
+                ? payload.relations
+                : (Array.isArray(payload.relationDelta) ? payload.relationDelta : null);
 
             const refused = await targetGraph.ingestEvent({
                 event: {
@@ -398,7 +419,11 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
                     ...(coveredPairFloors.length ? { coveredPairFloors } : {})
                 },
                 facts: normalizedFacts,
-                epistemicGrants: cleanedGrants
+                epistemicGrants: cleanedGrants,
+                status: rawStatus,
+                relations: rawRelations
+            }, {
+                isFilteredCardTitle: (name) => isFilteredCardTitle(name) || looksLikeCardTitleLabel(name)
             });
             if (rawChat) {
                 for (const idx of coveredPairFloors) {
@@ -1730,8 +1755,15 @@ Rules:
 8. Optional "core":true on a fact ONLY for lasting relationship/attitude turning points (usually 0-1 per scene; never routine dialogue).
 9. If nothing graph-worthy happened, still emit the block with empty arrays.`;
 
+const GRAPH_STATUS_BAR_ADDON = `Optional status-bar delta fields inside <ta_graph_delta> JSON (emit ONLY on real changes):
+- "status": {"<character>":{"state":"...","mood":"...","outfit":"...","goal":"...","location":"..."}} (only output keys that substantively changed this turn; fill "" to clear an old item; present characters inherit top-level "location" by default so do not repeat it)
+- "relations": [{"from":"<charA>","to":"<charB>","label":"<brief relationship/attitude>"}] (only output when a relationship changes; keep label concise)`;
+
 function buildGraphRulesText(settings = getSettings()) {
-    return `${GRAPH_RULES_TEXT}\n\n${describeAssistantStoryBody(currentStoryFilter(settings))}`;
+    const base = settings?.statusBarEnabled !== false
+        ? `${GRAPH_RULES_TEXT}\n\n${GRAPH_STATUS_BAR_ADDON}`
+        : GRAPH_RULES_TEXT;
+    return `${base}\n\n${describeAssistantStoryBody(currentStoryFilter(settings))}`;
 }
 
 function setDomMessageGhost(floor, hidden) {
@@ -1962,7 +1994,7 @@ const wandActions = {
     async saveConfig(patch = {}) {
         const s = getSettings();
         const wasAutoHide = Boolean(s.autoHideCoveredFloors);
-        const allowed = ['enabled', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'backfillBatchTokens', 'hideUnresolvedLedger', 'autoHideCoveredFloors', 'showHaroFab', 'skipRefusedSources', 'inlineConsolidateEnabled', 'includeTags', 'includeRegex', 'excludeTags', 'excludeRegex'];
+        const allowed = ['enabled', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'backfillBatchTokens', 'hideUnresolvedLedger', 'autoHideCoveredFloors', 'showHaroFab', 'statusBarEnabled', 'skipRefusedSources', 'inlineConsolidateEnabled', 'includeTags', 'includeRegex', 'excludeTags', 'excludeRegex'];
         for (const key of allowed) {
             if (patch[key] !== undefined) s[key] = patch[key];
         }
@@ -1981,6 +2013,7 @@ const wandActions = {
             jQuery('#eg_mask').prop('checked', Boolean(s.maskAbsentHistory));
             jQuery('#eg_auto_hide').prop('checked', Boolean(s.autoHideCoveredFloors));
             jQuery('#eg_show_haro').prop('checked', s.showHaroFab !== false);
+            jQuery('#eg_status_bar_enabled').prop('checked', s.statusBarEnabled !== false);
             jQuery('#eg_debug').prop('checked', Boolean(s.debugLog));
             jQuery('#eg_speaker_mode').val(s.speakerMode);
             jQuery('#eg_speaker').val(s.activeSpeaker).prop('hidden', s.speakerMode !== 'manual');
@@ -2035,6 +2068,8 @@ const wandActions = {
                 storyTime: graph.normalizeStoryTime(fact.timestamp),
                 content: fact.content,
                 distortedContent: edge.distortedContent || null,
+                entities: [...(fact.entities || [])],
+                keywords: [...(fact.keywords || [])],
                 isSecret: Boolean(fact.isSecret),
                 isCore: Boolean(fact.isCore),
                 isEpisode: Boolean(fact.isEpisode),
@@ -2294,6 +2329,116 @@ const wandActions = {
             updateStatus();
             return { ok, factId, isCore: ok ? nextCore : false };
         });
+    },
+    async updateFact(chatIdOrFactId, factIdOrPatch, maybePatch) {
+        let chatId = chatIdOrFactId;
+        let factId = factIdOrPatch;
+        let patch = maybePatch;
+        if (maybePatch === undefined && factIdOrPatch && typeof factIdOrPatch === 'object') {
+            chatId = currentChatId();
+            factId = chatIdOrFactId;
+            patch = factIdOrPatch;
+        }
+        if (!chatId || chatId !== activeGraphChatId || backfillJob) {
+            return { ok: false, reason: backfillJob ? 'backfill_running' : 'invalid_chat' };
+        }
+        return enqueueGraphWrite(chatId, async () => {
+            if (!chatId || chatId !== activeGraphChatId || backfillJob) {
+                return { ok: false, reason: backfillJob ? 'backfill_running' : 'invalid_chat' };
+            }
+            const res = graph.updateFact(factId, patch);
+            if (!res?.ok) return res;
+            if (res.contentChanged && embedder?.enabled && embedder?.spaceId) {
+                try {
+                    const vec = await embedder.embedText(res.fact.content);
+                    if (vec && vec.length) {
+                        res.fact.embedding = new Float32Array(vec);
+                        res.fact.embeddingSpace = embedder.spaceId;
+                    } else {
+                        res.fact.embedding = null;
+                        res.fact.embeddingSpace = null;
+                    }
+                } catch (err) {
+                    res.fact.embedding = null;
+                    res.fact.embeddingSpace = null;
+                    console.warn(MODULE, '重算单条事实向量失败，已降级为空向量:', err);
+                }
+            }
+            if (res.distortedChanged && embedder?.enabled && typeof graph.ensureDistortedEmbeddings === 'function') {
+                try {
+                    await graph.ensureDistortedEmbeddings();
+                } catch (err) {
+                    console.warn(MODULE, '重算失真认知边向量失败，已降级:', err);
+                }
+            }
+            await persistCurrentGraph(chatId);
+            updateStatus();
+            return {
+                ok: true,
+                factId: res.fact?.id || factId,
+                contentChanged: res.contentChanged,
+                distortedChanged: res.distortedChanged,
+                parentUpdated: res.parentUpdated
+            };
+        });
+    },
+    async setStatusOverride(chatIdOrNpcId, npcIdOrField, fieldOrValue, maybeValue) {
+        let chatId = chatIdOrNpcId;
+        let npcId = npcIdOrField;
+        let field = fieldOrValue;
+        let value = maybeValue;
+        if (arguments.length === 3) {
+            chatId = currentChatId();
+            npcId = chatIdOrNpcId;
+            field = npcIdOrField;
+            value = fieldOrValue;
+        }
+        if (!chatId || chatId !== activeGraphChatId || backfillJob) {
+            return { ok: false, reason: backfillJob ? 'backfill_running' : 'invalid_chat' };
+        }
+        return enqueueGraphWrite(chatId, async () => {
+            if (!chatId || chatId !== activeGraphChatId || backfillJob) {
+                return { ok: false, reason: backfillJob ? 'backfill_running' : 'invalid_chat' };
+            }
+            const res = graph.setManualStatusOverride(npcId, field, value);
+            if (!res?.ok) return res;
+            await persistCurrentGraph(chatId);
+            updateStatus();
+            return res;
+        });
+    },
+    async clearStatusOverride(arg1, arg2, arg3) {
+        let chatId = arg1;
+        let npcId = arg2;
+        let field = arg3;
+        if (arguments.length === 2 && ['location', 'state', 'mood', 'outfit', 'goal'].includes(arg2) && arg1 !== activeGraphChatId) {
+            chatId = currentChatId();
+            npcId = arg1;
+            field = arg2;
+        } else if (arguments.length === 1) {
+            chatId = currentChatId();
+            npcId = arg1;
+            field = null;
+        }
+        if (!chatId || chatId !== activeGraphChatId || backfillJob) {
+            return { ok: false, reason: backfillJob ? 'backfill_running' : 'invalid_chat' };
+        }
+        return enqueueGraphWrite(chatId, async () => {
+            if (!chatId || chatId !== activeGraphChatId || backfillJob) {
+                return { ok: false, reason: backfillJob ? 'backfill_running' : 'invalid_chat' };
+            }
+            const cleared = graph.clearManualStatusOverride(npcId, field);
+            if (cleared) {
+                await persistCurrentGraph(chatId);
+            }
+            updateStatus();
+            return { ok: Boolean(cleared), npcId: graph.resolveNpcId(npcId), field: field || null };
+        });
+    },
+    async setStatusBarEnabled(enabled) {
+        const nextEnabled = Boolean(enabled);
+        await wandActions.saveConfig({ statusBarEnabled: nextEnabled });
+        return { ok: true, statusBarEnabled: nextEnabled };
     },
     getConsolidationPreview() {
         const ctx = getContext();
@@ -2840,9 +2985,70 @@ function syncHaroFab() {
     }, tooltip);
 }
 
+let statusBarUpdateFrame = null;
+function scheduleStatusBarUpdate() {
+    if (typeof requestAnimationFrame === 'function') {
+        if (statusBarUpdateFrame !== null) cancelAnimationFrame(statusBarUpdateFrame);
+        statusBarUpdateFrame = requestAnimationFrame(() => renderStatusBar());
+    } else {
+        renderStatusBar();
+    }
+}
+
+function renderStatusBar() {
+    statusBarUpdateFrame = null;
+    const ctx = getContext();
+    const s = getSettings();
+    const snap = typeof graph.getExportableSnapshot === 'function' ? graph.getExportableSnapshot() : null;
+    const scenePart = getSceneParticipation(ctx?.chat);
+    const followState = resolveFollowState(ctx);
+    const { pluginHidden } = countGhostHiddenFloors(ctx?.chat);
+    const syncLabel = backendSyncStatus === 'synced'
+        ? `已同步后端(${Math.max(1, Math.round(backendSyncBytes / 1024))}KB)`
+        : backendSyncStatus === 'too_large'
+            ? '后端同步超限(仅本地)'
+            : backendSyncStatus === 'error'
+                ? '后端同步失败(仅本地)'
+                : backendSyncStatus === 'pending'
+                    ? '正在同步后端'
+                    : '未同步';
+
+    const followLabel = followState.activeNpc
+        ? followState.activeNpc
+        : (followState.isSceneMode ? '群像视角' : '自动跟随');
+
+    const coreFacts = typeof graph.getCoreFacts === 'function'
+        ? graph.getCoreFacts()
+        : (snap?.coreFacts || []);
+
+    const viewModel = {
+        enabled: s.enabled !== false && s.statusBarEnabled !== false,
+        hasActiveChat: Boolean(ctx?.chatId),
+        chatId: ctx?.chatId || '',
+        storyTime: snap?.storyTime || graph.storyTime || '',
+        location: snap?.location || graph.location || '',
+        npcs: snap?.npcs || [],
+        presentNpcIds: scenePart?.present || [],
+        remoteCallbackNpc: scenePart?.remoteCallbackNpc || '',
+        relations: snap?.relations || [],
+        coreFacts,
+        followLabel,
+        npcCount: graph.npcs.size,
+        factCount: graph.facts.size,
+        coveredFloorCount: graph.coveredFloors.size,
+        pluginHiddenCount: pluginHidden,
+        backendSyncLabel: syncLabel
+    };
+
+    if (typeof statusBarController?.update === 'function') {
+        statusBarController.update(viewModel);
+    }
+}
+
 function updateStatus(extra) {
     refreshMemoryPanel();
     syncHaroFab();
+    scheduleStatusBarUpdate();
     const $ = jQuery;
     if (typeof $ === 'undefined' || !$('#eg_status')?.length) return;
     const ctx = getContext();
@@ -2875,6 +3081,9 @@ function updateStatus(extra) {
 }
 
 function mountPanel() {
+    if (typeof statusBarController?.mount === 'function') {
+        statusBarController.mount();
+    }
     if (typeof jQuery === 'undefined') return false;
     if (document.getElementById('eg_panel_root')) return true;
     const target = document.querySelector('#extensions_settings2') || document.querySelector('#extensions_settings');
@@ -2892,6 +3101,9 @@ function tryMount(times = 0) {
     if (haroFab) {
         haroFab.mount();
         syncHaroFab();
+    }
+    if (statusBarController) {
+        statusBarController.mount();
     }
     if (mountPanel() && wandReady) { mounted = true; return; }
     if (times > 120) {
@@ -2912,6 +3124,9 @@ jQuery(async () => {
 
         if (event_types.CHAT_CHANGED) {
             eventSource.on(event_types.CHAT_CHANGED, async () => {
+                if (typeof statusBarController?.collapse === 'function') {
+                    statusBarController.collapse();
+                }
                 generationEpoch++;
                 seedRequest++;
                 characterSeedPreview = null;
@@ -2935,6 +3150,12 @@ jQuery(async () => {
                 clearGenerationPrompts();
                 await writeQueue;
                 await syncCurrentChatGraph();
+            });
+        }
+
+        if (event_types.MESSAGE_SENT) {
+            eventSource.on(event_types.MESSAGE_SENT, async () => {
+                if (mounted && currentChatId()) updateStatus();
             });
         }
 
