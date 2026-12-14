@@ -69,7 +69,7 @@ try {
     await embedText(prefixed, 'prefix-path');
     assert(requests.some(x => x.url === '/openai/embeddings'));
     const failing = { mode: 'openai-compatible', baseUrl: baseUrl + '/fail', model: 'summary-model' };
-    await assert.rejects(() => testProviderApi('summary', failing, {}, 'synthetic-key'), error => !error.message.includes('private-upstream-response'));
+    await assert.rejects(() => testProviderApi('summary', failing, {}, 'synthetic-key'), error => error.status === 500 && error.rawMessage === 'private-upstream-response' && error.message.includes('private-upstream-response'));
     setSessionApiKey('vector', configA, null);
     assert.equal(await embedText({ mode: 'disabled' }, 'synthetic'), null);
     await assert.rejects(() => service.embedText('synthetic', { strict: true }), /向量请求失败/);
@@ -666,10 +666,10 @@ try {
         assert.equal(vecModels.format, 'google');
         assert.deepEqual(vecModels.ids, ['proxy-unlabeled-model', 'text-embedding-004'], 'vector must include embedContent/batchEmbedContents + unlabeled proxy models');
 
-        // 7b. fetchProviderModels Google Native HTTP error does not leak upstream secret message
+        // 7b. fetchProviderModels Google Native HTTP error surfaces upstream message summary
         await assert.rejects(
             () => fetchProviderModels('summary', { mode: 'openai-compatible', baseUrl: gBaseV1Beta, model: '' }, 'wrong-key'),
-            err => err.message.includes('HTTP 403 PERMISSION_DENIED') && !err.message.includes('do-not-leak-goog-secret')
+            err => err.status === 403 && err.message.includes('HTTP 403 PERMISSION_DENIED') && err.message.includes('do-not-leak-goog-secret') && err.rawMessage === 'do-not-leak-goog-secret'
         );
 
         // 7c. fetchProviderModels OpenAI Compatible preserves exact model IDs verbatim
@@ -735,10 +735,10 @@ try {
             /达到上限被截断/
         );
 
-        // HTTP 500 does not leak raw upstream error message
+        // HTTP 500 surfaces raw upstream error summary in err.message and preserves rawMessage
         await assert.rejects(
             () => generateSummary({ mode: 'openai-compatible', baseUrl: gBaseV1Beta, model: 'gemini-fail-500' }, { prompt: 'x' }, {}, 'goog-test-key'),
-            err => err.message.includes('HTTP 500 INTERNAL') && !err.message.includes('private-google-upstream-body-xyz')
+            err => err.status === 500 && err.message.includes('HTTP 500 INTERNAL') && err.message.includes('private-google-upstream-body-xyz') && err.rawMessage === 'private-google-upstream-body-xyz'
         );
 
         // 7e. embedTexts & testProviderApi in Google Native mode

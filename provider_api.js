@@ -316,7 +316,7 @@ async function runWithAbortAndTimeout(fn, { signal, timeoutMs, timeoutMessage })
     let onAbort;
     const abortPromise = new Promise((_, reject) => {
         onAbort = () => {
-            if (guard.isTimedOut()) reject(new Error(timeoutMessage));
+            if (guard.isTimedOut()) reject(Object.assign(new Error(timeoutMessage), { code: 'TIMEOUT' }));
             else reject(createAbortError('已停止生成'));
         };
         if (activeSignal.aborted) onAbort();
@@ -326,7 +326,7 @@ async function runWithAbortAndTimeout(fn, { signal, timeoutMs, timeoutMessage })
     try {
         return await Promise.race([rawPromise, abortPromise]);
     } catch (error) {
-        if (guard.isTimedOut()) throw new Error(timeoutMessage);
+        if (guard.isTimedOut()) throw Object.assign(new Error(timeoutMessage), { code: 'TIMEOUT' });
         if (guard.isAborted()) throw createAbortError('已停止生成');
         throw error;
     } finally {
@@ -382,12 +382,30 @@ async function readErrorMeta(response) {
 
 async function buildHttpError(prefix, response) {
     const { tag, rawMessage } = await readErrorMeta(response);
-    const err = new Error(`${prefix} (HTTP ${response.status}${tag ? ' ' + tag : ''})`);
+    const summary = rawMessage ? rawMessage.replace(/\s+/g, ' ').trim().slice(0, 180) : '';
+    const err = new Error(`${prefix} (HTTP ${response.status}${tag ? ' ' + tag : ''})${summary ? `: ${summary}` : ''}`);
     err.status = response.status;
     const retryAfterMs = parseRetryAfterMs(response);
     if (retryAfterMs !== undefined) err.retryAfterMs = retryAfterMs;
     if (rawMessage) err.rawMessage = rawMessage;
     return err;
+}
+
+async function parseJsonResponse(response) {
+    if (typeof response?.text !== 'function') {
+        try {
+            return await response.json();
+        } catch {
+            throw new Error('API 返回了无效 JSON，请核对基础地址');
+        }
+    }
+    const rawText = await response.text();
+    try {
+        return JSON.parse(rawText);
+    } catch {
+        const preview = String(rawText || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+        throw new Error(`API 返回了无效 JSON，请核对基础地址${preview ? `: ${preview}` : ''}`);
+    }
 }
 
 function extractTextFromParts(content) {
@@ -483,7 +501,7 @@ function extractGoogleText(data) {
         throw err;
     }
 
-    throw new Error('API 未返回文本');
+    throw Object.assign(new Error('API 未返回文本'), { code: 'EMPTY_OUTPUT' });
 }
 
 function resolveDirectFetch(fetchFn = globalThis.fetch) {
@@ -508,8 +526,7 @@ async function compatibleRequest(kind, config, payload, keyOverride, signal) {
         body: JSON.stringify(payload)
     });
     if (!response.ok) throw await buildHttpError('API 请求失败', response);
-    try { return await response.json(); }
-    catch { throw new Error('API 返回了无效 JSON，请核对基础地址'); }
+    return await parseJsonResponse(response);
 }
 
 async function googleRequest(kind, config, endpointPath, payload, keyOverride, signal) {
@@ -524,8 +541,7 @@ async function googleRequest(kind, config, endpointPath, payload, keyOverride, s
         body: JSON.stringify(payload)
     });
     if (!response.ok) throw await buildHttpError('API 请求失败', response);
-    try { return await response.json(); }
-    catch { throw new Error('API 返回了无效 JSON，请核对基础地址'); }
+    return await parseJsonResponse(response);
 }
 
 export async function fetchProviderModels(kind, config, keyOverride, signal) {
@@ -639,7 +655,7 @@ export async function generateSummary(config, { systemPrompt = '', prompt = '', 
             { signal, timeoutMs, timeoutMessage: `酒馆主接口等待超时（已超过 ${timeoutSec} 秒），请检查模型响应速度或反代超时设置` }
         );
         if (typeof content !== 'string' || !content.trim()) {
-            throw new Error('酒馆主接口返回为空（可能上游超时或思考链占满输出）');
+            throw Object.assign(new Error('酒馆主接口返回为空（可能上游超时或思考链占满输出）'), { code: 'EMPTY_OUTPUT' });
         }
         return content;
     }
@@ -659,7 +675,7 @@ export async function generateSummary(config, { systemPrompt = '', prompt = '', 
             { signal, timeoutMs, timeoutMessage: `连接档请求等待超时（已超过 ${timeoutSec} 秒），请检查模型响应速度` }
         );
         const content = typeof result === 'string' ? result : result?.content;
-        if (typeof content !== 'string' || !content.trim()) throw new Error('连接档未返回文本');
+        if (typeof content !== 'string' || !content.trim()) throw Object.assign(new Error('连接档未返回文本'), { code: 'EMPTY_OUTPUT' });
         return content;
     }
 
@@ -694,7 +710,7 @@ export async function generateSummary(config, { systemPrompt = '', prompt = '', 
         { signal, timeoutMs, timeoutMessage: `自定义接口等待超时（已超过 ${timeoutSec} 秒），请检查模型响应速度或接口地址` }
     );
     const text = extractChoiceText(data);
-    if (typeof text !== 'string' || !text.trim()) throw new Error('API 未返回文本');
+    if (typeof text !== 'string' || !text.trim()) throw Object.assign(new Error('API 未返回文本'), { code: 'EMPTY_OUTPUT' });
     return text;
 }
 

@@ -1028,31 +1028,41 @@ async function filterOutgoingArchive(data) {
 }
 
 async function startBackfill(mode = 'gap') {
-    if (backfillJob) return;
+    if (backfillJob) {
+        toast('当前正在执行记忆提取或向量任务，请稍候', 'info');
+        return;
+    }
     const initialChatId = getContext()?.chatId;
-    if (initialChatId && activeGraphChatId !== initialChatId) {
-        await ensureChatGraphSynced(initialChatId);
-    }
-    const ctx = getContext(), chatId = ctx?.chatId;
-    if (!ctx || !chatId || chatId !== activeGraphChatId || !Array.isArray(ctx.chat)) {
-        setMemoryProgress('回填暂停：当前环境不支持回填或尚未载入聊天');
-        toast('当前环境不支持回填或尚未载入聊天', 'warning'); return;
-    }
-    const bookName = summaryBook(ctx);
-    const onlyBook = mode === 'book';
-    const s = getSettings();
-    s.backfillMode = onlyBook ? 'book' : 'gap';
-    jQuery('#eg_backfill_mode').val(s.backfillMode);
-    persistSettings();
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
-    mergeRequest++;
-    npcMergePreview = null;
-    const job = backfillJob = { stop: false, chatId, controller };
-    setMemoryProgress('正在核对当前聊天的来源');
-    const setProgress = text => {
-        if (backfillJob === job && getContext()?.chatId === chatId) setMemoryProgress(text);
+    const job = backfillJob = { stop: false, chatId: initialChatId || '', controller };
+    let completed = 0;
+    let setProgress = text => {
+        if (backfillJob === job) setMemoryProgress(text);
     };
-    const active = () => !job.stop && backfillJob === job && activeGraphChatId === chatId && getContext()?.chatId === chatId;
+    try {
+        if (initialChatId && activeGraphChatId !== initialChatId) {
+            await ensureChatGraphSynced(initialChatId);
+        }
+        if (job.stop) return;
+        const ctx = getContext(), chatId = ctx?.chatId;
+        if (!ctx || !chatId || chatId !== activeGraphChatId || !Array.isArray(ctx.chat)) {
+            setMemoryProgress('回填暂停：当前环境不支持回填或尚未载入聊天');
+            toast('当前环境不支持回填或尚未载入聊天', 'warning'); return;
+        }
+        job.chatId = chatId;
+        const bookName = summaryBook(ctx);
+        const onlyBook = mode === 'book';
+        const s = getSettings();
+        s.backfillMode = onlyBook ? 'book' : 'gap';
+        jQuery('#eg_backfill_mode').val(s.backfillMode);
+        persistSettings();
+        mergeRequest++;
+        npcMergePreview = null;
+        setMemoryProgress('正在核对当前聊天的来源');
+        setProgress = text => {
+            if (backfillJob === job && getContext()?.chatId === chatId) setMemoryProgress(text);
+        };
+        const active = () => !job.stop && backfillJob === job && activeGraphChatId === chatId && getContext()?.chatId === chatId;
     const abortErr = () => Object.assign(new Error('已停止生成'), { name: 'AbortError' });
     let lastTailReserve = onlyBook ? 0 : (s.recentWindowSize !== undefined ? Number(s.recentWindowSize) : 16);
     async function readSources() {
@@ -1093,7 +1103,6 @@ async function startBackfill(mode = 'gap') {
         lastBackfillDiagnostics = diagnostics;
         return { sources: planned, regroup };
     }
-    let completed = 0;
     let lastHeadKey = '';
     let stagnantHeadCount = 0;
     const skippedKeys = new Set();
@@ -1135,7 +1144,23 @@ async function startBackfill(mode = 'gap') {
     const isMaxTokensParamError = err => (err?.status === 400 || !err?.status) && /max_tokens|maxOutputTokens|max_completion_tokens|output token/i.test(`${err?.message || ''} ${err?.rawMessage || ''}`);
     const isOutputTruncationError = err => err?.code === 'MAX_TOKENS' || /MAX_TOKENS|达到上限被截断|仅返回思考过程/i.test(`${err?.message || ''} ${err?.rawMessage || ''}`);
     const isRecoverableDecodeError = err => ['MODEL_REFUSAL', 'INVALID_JSON', 'EMPTY_OUTPUT', 'DECODE_VALIDATION'].includes(err?.code);
-    const isSplitableBatchError = err => ['INVALID_JSON', 'EMPTY_OUTPUT', 'DECODE_VALIDATION'].includes(err?.code) || isOutputTruncationError(err) || isContextOverflowError(err);
+    const isTransientRetryError = err =>
+        err?.code === 'TIMEOUT' ||
+        [500, 502, 503, 504].includes(err?.status) ||
+        /\b(500|502|503|504)\b|bad gateway|service unavailable|gateway time-?out|failed to fetch|networkerror|econnreset|load failed/i.test(
+            `${err?.message || ''} ${err?.rawMessage || ''}`
+        );
+    const isSplitableGatewayOrTimeoutError = err =>
+        err?.code === 'TIMEOUT' ||
+        [502, 503, 504].includes(err?.status) ||
+        /\b(502|503|504)\b|bad gateway|service unavailable|gateway time-?out|超时/i.test(
+            `${err?.message || ''} ${err?.rawMessage || ''}`
+        );
+    const isSplitableBatchError = err =>
+        ['INVALID_JSON', 'EMPTY_OUTPUT', 'DECODE_VALIDATION'].includes(err?.code) ||
+        isOutputTruncationError(err) ||
+        isContextOverflowError(err) ||
+        isSplitableGatewayOrTimeoutError(err);
     const isToolCallDiscardError = err =>
         err?.status === 502 ||
         /\b502\b|bad gateway|没有工具调用|无工具调用|no tool[_\s-]?call|tool_choice|tool_calls|function_?call/i.test(
@@ -1182,7 +1207,7 @@ async function startBackfill(mode = 'gap') {
         const callOnce = async () => {
             const responseLength = omitResponseLength
                 ? undefined
-                : Math.min(budget.maxOutputTokens, Math.max(4096, 2048 + targetBatch.length * 450));
+                : Math.min(budget.maxOutputTokens, Math.max(8192, 4096 + targetBatch.length * 800));
             return await generateSummary(apiCfg, {
                 systemPrompt: attemptSysPrompt,
                 prompt,
@@ -1233,13 +1258,19 @@ async function startBackfill(mode = 'gap') {
                     if (!active()) return { aborted: true, decoded: [] };
                     continue;
                 }
+                if (isTransientRetryError(err) && retry < 2) {
+                    const delayMs = 1500 * (2 ** retry);
+                    setProgress(`检测到瞬态网络/超时/网关错误，等待 ${Math.max(1, Math.ceil(delayMs / 1000))} 秒后自动重试（第 ${retry + 1}/2 次）…`);
+                    await waitWithAbort(delayMs, controller?.signal);
+                    if (!active()) return { aborted: true, decoded: [] };
+                    continue;
+                }
                 throw err;
             }
         }
     };
 
-    try {
-        while (active()) {
+    while (active()) {
             const { sources, regroup } = await readSources();
             if (regroup || replacementPlan !== undefined) {
                 const signature = bookSignature(sources);
@@ -1371,10 +1402,10 @@ async function startBackfill(mode = 'gap') {
                     await staged.ingestEvent(item);
                 }
                 staged.rebuildDerivedIndexes();
-                if (embedder.enabled && typeof staged.ensureDistortedEmbeddings === 'function') {
+                if (embedder.enabled && typeof staged.ensureDistortedEmbeddings === 'function' && active() && !controller?.signal?.aborted) {
                     await staged.ensureDistortedEmbeddings();
                 }
-                if (!active()) return;
+                if (!active() || controller?.signal?.aborted) return;
                 const { sources: verified } = await readSources();
                 if (regroup && bookSignature(verified) !== replacementPlan) throw Error('来源已变化，请重新回填');
                 const stamps = new Map(verified.map(s => [s.key, s.stamp]));
@@ -1754,7 +1785,9 @@ Rules:
 6. For any setting, split a plainly perceptible cue from its interpretation. On a fact, mark easy-to-miss cues with "subtle":true and set "requiresAbilities" to the exact established ability names needed to perceive or interpret it. Ordinary observations need no ability. Names are story-specific. Never invent a skill or grant everyone a detail just because they share a scene.
 7. For a subtle or skilled direct observation, include "noticedCue" on the grant: the concrete opportunity, access and attention during this scene. For INFERRED, list the IDs (or shortIds like "f1") of clues already known to that character in "basisFactIds". Keep uncertain interpretations as guesses in prose. Mere presence, profession, a narrator's statement or the correct answer itself cannot supply a premise. Grant testimony separately as what the listener heard.
 8. Optional "core":true on a fact ONLY for lasting relationship/attitude turning points (usually 0-1 per scene; never routine dialogue).
-9. If nothing graph-worthy happened, still emit the block with empty arrays.`;
+9. If nothing graph-worthy happened, still emit the block with empty arrays.
+10. Set "isSecret":true ONLY for deliberate secrets, private conspiracies, hidden items/disguises, or undisclosed private matters; ordinary dialogue, public actions, and visible scene changes must be "isSecret":false.
+11. "location" must strictly match the current place explicitly stated in the prose; if no scene change occurred, keep the current scene location and never use a distant place merely mentioned in dialogue.`;
 
 const GRAPH_STATUS_BAR_ADDON = `Optional status-bar delta fields inside <ta_graph_delta> JSON (emit ONLY on real changes):
 - "status": {"<character>":{"state":"...","mood":"...","outfit":"...","goal":"...","location":"..."}} (only output keys that substantively changed this turn; fill "" to clear an old item; present characters inherit top-level "location" by default so do not repeat it)
