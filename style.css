@@ -1045,14 +1045,117 @@
 }
 .eg-child-item {
   display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 13px;
+}
+.eg-child-row {
+  display: flex;
   justify-content: space-between;
   align-items: flex-start;
   gap: 12px;
-  font-size: 13px;
+  width: 100%;
+}
+.eg-child-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.eg-child-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.eg-child-edit-btn {
+  padding: 2px 7px !important;
+  font-size: 11px !important;
+  min-height: 24px !important;
 }
 .eg-child-meta { font-size: 11px; opacity: 0.6; font-family: monospace; margin-bottom: 2px; }
 .eg-child-text { line-height: 1.4; color: inherit; opacity: 0.9; }
 .eg-child-item .eg-btn-star { font-size: 12px; opacity: 0.5; white-space: nowrap; }
+
+.eg-fact-tags {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  margin-top: 2px;
+}
+.eg-fact-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1.5px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 1.35;
+  white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.eg-fact-tag.is-entity {
+  border: 1px solid color-mix(in srgb, var(--eg-acc) 38%, var(--eg-border));
+  background: color-mix(in srgb, var(--eg-acc) 10%, transparent);
+  color: var(--eg-fg);
+}
+.eg-fact-tag.is-keyword {
+  border: 1px solid var(--eg-border);
+  background: color-mix(in srgb, var(--eg-fg) 6%, transparent);
+  color: color-mix(in srgb, var(--eg-fg) 78%, transparent);
+}
+
+.eg-fact-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 6px;
+  padding: 12px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--eg-acc) 35%, var(--eg-border));
+  background: color-mix(in srgb, var(--eg-fg) 4%, var(--eg-bg));
+}
+.eg-fact-editor-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.eg-fact-editor-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--eg-fg);
+  opacity: 0.9;
+}
+.eg-fact-editor-hint {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--eg-fg);
+  opacity: 0.62;
+}
+.eg-fact-editor :is(textarea, input[type="text"]) {
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+}
+.eg-fact-editor-actions {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+}
+@media (max-width: 780px) {
+  .eg-fact-editor-actions .eg-btn {
+    min-height: 34px;
+    padding: 6px 14px;
+  }
+}
 
 .eg-card-footer {
   display: flex;
