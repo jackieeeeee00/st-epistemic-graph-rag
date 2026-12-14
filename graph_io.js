@@ -32,21 +32,6 @@ export async function importGraphJson(text, targetGraph) {
         targetGraph.factSeq = Math.max(targetGraph.factSeq || 0, payload.factSeq);
     }
 
-    if (payload.statusOverrides && typeof targetGraph.setManualStatusOverride === 'function') {
-        const rawOverrides = Array.isArray(payload.statusOverrides)
-            ? payload.statusOverrides
-            : (typeof payload.statusOverrides === 'object' ? Object.entries(payload.statusOverrides) : []);
-        for (const entry of rawOverrides) {
-            if (!Array.isArray(entry) || entry.length < 2) continue;
-            const [rawNpc, fieldMap] = entry;
-            if (typeof rawNpc !== 'string' || !rawNpc.trim() || !fieldMap || typeof fieldMap !== 'object') continue;
-            for (const [field, ov] of Object.entries(fieldMap)) {
-                if (!ov || typeof ov !== 'object' || typeof ov.value !== 'string') continue;
-                targetGraph.setManualStatusOverride(rawNpc, field, ov.value, ov.floor);
-            }
-        }
-    }
-
     let factCount = 0;
     const grantsToApply = [];
     const warnings = [];
@@ -111,6 +96,20 @@ export async function importGraphJson(text, targetGraph) {
     }
 
     const refused = targetGraph.applyGrants(grantsToApply);
+    if (payload.statusOverrides && typeof targetGraph.setManualStatusOverride === 'function') {
+        const rawOverrides = Array.isArray(payload.statusOverrides)
+            ? payload.statusOverrides
+            : (typeof payload.statusOverrides === 'object' ? Object.entries(payload.statusOverrides) : []);
+        for (const entry of rawOverrides) {
+            if (!Array.isArray(entry) || entry.length < 2) continue;
+            const [rawNpc, fieldMap] = entry;
+            if (typeof rawNpc !== 'string' || !rawNpc.trim() || !fieldMap || typeof fieldMap !== 'object') continue;
+            for (const [field, ov] of Object.entries(fieldMap)) {
+                if (!ov || typeof ov !== 'object' || typeof ov.value !== 'string') continue;
+                targetGraph.setManualStatusOverride(rawNpc, field, ov.value, ov.floor);
+            }
+        }
+    }
     targetGraph.rebuildDerivedIndexes?.();
     if (Array.isArray(payload.archivedNpcs)) {
         for (const id of payload.archivedNpcs) {

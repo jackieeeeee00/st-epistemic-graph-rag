@@ -566,20 +566,31 @@ function parseHtmlFragment(html) {
         };
     }
 
+    const capturedStatusBarUpdates = [];
+    const openMemoryCenterCalls = [];
+    let statusBarCollapseCount = 0;
+    let capturedStatusBarCallbacks = null;
+
     const sandbox = {
         ...backfill,
         ...ghostHide,
         ...backendSync,
-        createStatusBarController: () => ({
-            mount: () => true,
-            unmount: () => {},
-            update: () => {},
-            collapse: () => {},
-            expand: () => {}
-        }),
+        createStatusBarController: (cbs = {}) => {
+            capturedStatusBarCallbacks = cbs;
+            return {
+                mount: () => true,
+                unmount: () => {},
+                update: (vm) => { capturedStatusBarUpdates.push(vm); },
+                collapse: () => { statusBarCollapseCount++; },
+                expand: () => {}
+            };
+        },
         mountMemoryWand: () => true,
         refreshMemoryPanel: () => {},
-        openMemoryCenter: () => true,
+        openMemoryCenter: (tab, opts) => {
+            openMemoryCenterCalls.push({ tab, opts });
+            return true;
+        },
         isMemoryCenterOpen: () => false,
         toggleMemoryCenter: () => {},
         createHaroFab: () => ({ mount() { return true; }, setVisible() {}, sync() {} }),
@@ -727,7 +738,45 @@ function parseHtmlFragment(html) {
     assert.equal(linMoPrompt.includes('锁紧低温柜'), false, '状态栏 state 字段绝不能混入角色记忆提示词');
     assert.equal(linMoPrompt.includes('表面合作但有所隐瞒'), false, '状态栏 relation 字段绝不能混入角色记忆提示词');
 
-    console.log('[PASS] 2. <ta_graph_delta> 状态与关系解析、卡名过滤、建图规则开关与防读心零污染');
+    // 2d. 端到端验证 renderStatusBar() 传给 statusBarController.update(vm) 的真实 viewModel 实参、总开关联动与 onOpenMemoryPanel(npcId) 精准跳转
+    context.chat = [
+        { is_user: true, is_system: false, name: '玩家', mes: '实验室情况如何？' },
+        { is_user: false, is_system: false, name: '苏晴', mes: deltaMsg }
+    ];
+    sandbox.renderStatusBar();
+    const lastVm = capturedStatusBarUpdates[capturedStatusBarUpdates.length - 1];
+    assert.ok(lastVm, 'renderStatusBar() 必须向 statusBarController.update 传入真实 viewModel');
+    assert.equal(lastVm.enabled, true);
+    assert.equal(lastVm.hasActiveChat, true);
+    assert.equal(lastVm.storyTime, '第1天·傍晚 18:20', 'vm.storyTime 必须来自 getEffectiveStatusSnapshot 的真实非空时间');
+    assert.equal(lastVm.location, '第三生物实验室', 'vm.location 必须来自 getEffectiveStatusSnapshot 的真实非空地点');
+    assert.ok(Array.isArray(lastVm.npcs) && lastVm.npcs.length === 2, 'vm.npcs 必须包含真实非空角色状态列表');
+    assert.equal(lastVm.npcCount, 2, 'vm.npcCount 必须与活跃角色数一致');
+    assert.deepEqual(lastVm.presentNpcIds, ['苏晴', '林默'], 'vm.presentNpcIds 必须为真实在场角色列表');
+    assert.deepEqual(
+        lastVm.relations.map(r => ({ from: r.from, to: r.to, label: r.label })),
+        [{ from: '苏晴', to: '林默', label: '表面合作但有所隐瞒' }],
+        'vm.relations 必须包含真实人物关系'
+    );
+
+    // 验证关闭插件总开关 s.enabled 时 vm.enabled === false
+    settings['st-epistemic-graph-rag'].enabled = false;
+    sandbox.renderStatusBar();
+    const vmWhenDisabled = capturedStatusBarUpdates[capturedStatusBarUpdates.length - 1];
+    assert.equal(vmWhenDisabled.enabled, false, '关闭插件总开关 s.enabled 时 vm.enabled 必须为 false');
+    settings['st-epistemic-graph-rag'].enabled = true;
+
+    // 验证点击状态栏「记忆中心 →」回调 onOpenMemoryPanel('阿岚') 自动收起抽屉并传 { npcId: '阿岚' }
+    assert.ok(typeof capturedStatusBarCallbacks?.onOpenMemoryPanel === 'function');
+    capturedStatusBarCallbacks.onOpenMemoryPanel('阿岚');
+    assert.equal(statusBarCollapseCount, 1, '点击状态栏跳转记忆中心时应先收起状态栏抽屉');
+    assert.deepEqual(
+        JSON.parse(JSON.stringify(openMemoryCenterCalls[openMemoryCenterCalls.length - 1])),
+        { tab: 'memories', opts: { npcId: '阿岚' } },
+        'onOpenMemoryPanel("阿岚") 必须调用 openMemoryCenter("memories", { npcId: "阿岚" })'
+    );
+
+    console.log('[PASS] 2. <ta_graph_delta> 状态与关系解析、renderStatusBar 端到端 viewModel、总开关联动、跳转目标与防读心零污染');
 }
 
 // ---------------------------------------------------------------------------
@@ -982,13 +1031,15 @@ function parseHtmlFragment(html) {
     assert.equal(memoryList.querySelectorAll('.eg-memory-card').length, 1);
     assert.ok(memoryList.querySelector('.eg-child-item'), '搜索命中子记忆关键词时应自动展开大事件细节');
 
-    // 清空搜索
+    // 清空搜索，并验证全局时间线（__ALL__）不被单角色 distortedContent 覆盖
     await panel.dispatch('click', panel.querySelector('[data-action="clearMemSearch"]'));
     assert.equal(memoryList.querySelectorAll('.eg-memory-card').length, 2);
+    assert.match(memoryList.textContent, /阿莫在医疗站找到了休眠仓钥匙。/, '全局时间线应显示客观事实而非单角色失真传闻');
+    assert.doesNotMatch(memoryList.textContent, /听说阿莫在走廊捡到了普通钥匙。/, '全局时间线不得被单角色失真传闻覆盖');
 
-    // (4) 切换到单角色“阿莫”视角，测试三类卡片（普通记忆、大事件、折叠子记忆）就地编辑
-    const amoRow = panel.querySelector('[data-wb="desktopNpcList"] [data-action="selectNpc"][data-npc-id="amo"]');
-    await panel.dispatch('click', amoRow);
+    // (4) 测试 openMemoryCenter('memories', { npcId: 'amo' }) 精准定位到目标角色“阿莫”视角，测试三类卡片（普通记忆、大事件、折叠子记忆）就地编辑
+    assert.equal(sandbox.openMemoryCenter('memories', { npcId: 'amo' }), true);
+    assert.match(memoryList.textContent, /听说阿莫在走廊捡到了普通钥匙。/, '单角色视角应展示该角色的失真传闻内容');
 
     // 4a. 普通记忆卡片就地编辑（含单角色 distortedContent 编辑、空内容拦截、失败保留输入、成功保存）
     const openAtomicEditBtn = panel.querySelector('[data-action="openFactEditor"][data-fact-id="f-atomic-1"]');

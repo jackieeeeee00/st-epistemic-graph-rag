@@ -43,8 +43,9 @@ import { createStatusBarController } from './status_bar.js';
 const statusBarController = typeof createStatusBarController === 'function'
     ? createStatusBarController({
         onOpenMemoryPanel: (npcId) => {
+            statusBarController?.collapse?.();
             if (typeof openMemoryCenter === 'function') {
-                openMemoryCenter(npcId ? 'npcs' : 'memories');
+                openMemoryCenter('memories', npcId ? { npcId } : undefined);
             }
         },
         onSaveOverride: (npcId, field, val) => wandActions.setStatusOverride(npcId, field, val),
@@ -2723,6 +2724,10 @@ function panelHtml() {
             <span>显示哈罗悬浮球（可拖拽贴边吸附）</span>
           </label>
           <label class="checkbox_label">
+            <input id="eg_status_bar_enabled" type="checkbox" ${s.statusBarEnabled !== false ? 'checked' : ''} />
+            <span>聊天区顶部动态状态栏</span>
+          </label>
+          <label class="checkbox_label">
             <input id="eg_debug" type="checkbox" ${s.debugLog ? 'checked' : ''} />
             <span>控制台输出注入内容（调试）</span>
           </label>
@@ -2782,7 +2787,13 @@ function bindPanel() {
         $('#eg_speaker').prop('hidden', mode !== 'manual');
     };
 
-    $('#eg_enabled').on('change', function () { s.enabled = Boolean($(this).prop('checked')); persistSettings(); refreshMemoryPanel(); syncHaroFab(); });
+    $('#eg_enabled').on('change', function () {
+        s.enabled = Boolean($(this).prop('checked'));
+        persistSettings();
+        refreshMemoryPanel();
+        syncHaroFab();
+        scheduleStatusBarUpdate();
+    });
     $('#eg_mask').on('change', function () { s.maskAbsentHistory = Boolean($(this).prop('checked')); persistSettings(); refreshMemoryPanel(); });
     $('#eg_auto_hide').on('change', async function () {
         s.autoHideCoveredFloors = Boolean($(this).prop('checked'));
@@ -2798,6 +2809,11 @@ function bindPanel() {
         syncHaroFab();
         refreshMemoryPanel();
     });
+    $('#eg_status_bar_enabled').prop('checked', s.statusBarEnabled !== false).on('change', function () {
+        const checked = Boolean($(this).prop('checked'));
+        void wandActions.setStatusBarEnabled(checked);
+        scheduleStatusBarUpdate();
+    });
     $('#eg_debug').on('change', function () { s.debugLog = Boolean($(this).prop('checked')); persistSettings(); refreshMemoryPanel(); });
     $('#eg_speaker_mode').val(s.speakerMode).on('change', function () {
         const mode = String($(this).val());
@@ -2805,9 +2821,15 @@ function bindPanel() {
         syncSpeakerVisibility(mode);
         persistSettings();
         refreshMemoryPanel();
+        scheduleStatusBarUpdate();
     });
     syncSpeakerVisibility(s.speakerMode);
-    $('#eg_speaker').val(s.activeSpeaker).on('input', function () { s.activeSpeaker = String($(this).val()); persistSettings(); refreshMemoryPanel(); });
+    $('#eg_speaker').val(s.activeSpeaker).on('input change', function () {
+        s.activeSpeaker = String($(this).val());
+        persistSettings();
+        refreshMemoryPanel();
+        scheduleStatusBarUpdate();
+    });
     $('#eg_window').on('change', function () { s.recentWindowSize = Number($(this).val()) || 16; persistSettings(); refreshMemoryPanel(); });
     $('#eg_topk').on('change', function () { s.topK = Number($(this).val()) || 8; persistSettings(); refreshMemoryPanel(); });
 
@@ -2999,8 +3021,10 @@ function renderStatusBar() {
     statusBarUpdateFrame = null;
     const ctx = getContext();
     const s = getSettings();
-    const snap = typeof graph.getExportableSnapshot === 'function' ? graph.getExportableSnapshot() : null;
     const scenePart = getSceneParticipation(ctx?.chat);
+    const snap = typeof graph.getEffectiveStatusSnapshot === 'function'
+        ? graph.getEffectiveStatusSnapshot({ sceneParticipation: scenePart?.present })
+        : null;
     const followState = resolveFollowState(ctx);
     const { pluginHidden } = countGhostHiddenFloors(ctx?.chat);
     const syncLabel = backendSyncStatus === 'synced'
@@ -3017,23 +3041,35 @@ function renderStatusBar() {
         ? followState.activeNpc
         : (followState.isSceneMode ? '群像视角' : '自动跟随');
 
-    const coreFacts = typeof graph.getCoreFacts === 'function'
-        ? graph.getCoreFacts()
-        : (snap?.coreFacts || []);
+    const presentNpcIds = snap?.presentNpcIds || scenePart?.present || [];
+    const presentSet = new Set(presentNpcIds);
+    const scenePresentSet = new Set(scenePart?.present || []);
+    const remoteHeard = Array.isArray(scenePart?.heardPlayer)
+        ? [...new Set(scenePart.heardPlayer.filter(id => id && !isNpcArchivedSafe(id) && !scenePresentSet.has(id)))]
+        : [];
+    const resolvedFollowNpc = followState?.resolvedNpc ? graph.resolveNpcId(followState.resolvedNpc) : '';
+    const remoteCallbackNpc = (
+        resolvedFollowNpc &&
+        graph.npcs.has(resolvedFollowNpc) &&
+        !isNpcArchivedSafe(resolvedFollowNpc) &&
+        !presentSet.has(resolvedFollowNpc)
+    )
+        ? resolvedFollowNpc
+        : (remoteHeard.length === 1 ? remoteHeard[0] : (scenePart?.remoteCallbackNpc || ''));
 
     const viewModel = {
-        enabled: s.enabled !== false && s.statusBarEnabled !== false,
-        hasActiveChat: Boolean(ctx?.chatId),
+        enabled: Boolean(s.enabled !== false && s.statusBarEnabled !== false),
+        hasActiveChat: Boolean(ctx?.chatId && ctx.chatId === activeGraphChatId),
         chatId: ctx?.chatId || '',
-        storyTime: snap?.storyTime || graph.storyTime || '',
-        location: snap?.location || graph.location || '',
+        storyTime: snap?.storyTime || graph.timeAnchor?.currentLabel || '',
+        location: snap?.location || '',
         npcs: snap?.npcs || [],
-        presentNpcIds: scenePart?.present || [],
-        remoteCallbackNpc: scenePart?.remoteCallbackNpc || '',
+        presentNpcIds,
+        remoteCallbackNpc,
         relations: snap?.relations || [],
-        coreFacts,
+        coreFacts: snap?.coreFacts || [],
         followLabel,
-        npcCount: graph.npcs.size,
+        npcCount: snap ? snap.npcs.length : activeNpcEntries().length,
         factCount: graph.facts.size,
         coveredFloorCount: graph.coveredFloors.size,
         pluginHiddenCount: pluginHidden,

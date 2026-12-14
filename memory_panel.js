@@ -1177,8 +1177,8 @@ function renderFactCard(item, { isAllView = selectedNpcId === '__ALL__' } = {}) 
     const shortId = item.shortId || item.factId;
     const floorNum = Number(item.messageId ?? 0);
     const srcLabel = sourceTypeLabel(item.sourceType, item.sourceNpc);
-    const isDistorted = Boolean(item.distortedContent);
-    const displayText = item.distortedContent || item.content || '';
+    const isDistorted = Boolean(!isAllView && item.distortedContent);
+    const displayText = (!isAllView && item.distortedContent) || item.content || '';
     const conflict = item.conflictRumor;
     const isEditingSelf = Boolean(editingFactId && editingFactId === item.factId);
     const tagsHtml = renderFactTagsHtml(item);
@@ -1210,7 +1210,7 @@ function renderFactCard(item, { isAllView = selectedNpcId === '__ALL__' } = {}) 
                <div class="eg-child-row">
                  <div class="eg-child-main">
                    <div class="eg-child-meta">${cFloor===-1?'开局':`F${cFloor}`} · ${escapeHtml(c.shortId||c.factId)}</div>
-                   <div class="eg-child-text">${escapeHtml(c.distortedContent||c.content)}</div>
+                   <div class="eg-child-text">${escapeHtml((!isAllView && c.distortedContent) || c.content)}</div>
                    ${renderFactTagsHtml(c)}
                  </div>
                  <div class="eg-child-actions">
@@ -2616,11 +2616,17 @@ export function toggleMemoryCenter(initialTab = 'memories') {
     return openMemoryCenter(initialTab);
 }
 
-export function openMemoryCenter(initialTab = 'memories') {
+export function openMemoryCenter(initialTab = 'memories', options = {}) {
     if (!actions?.getState) return false;
     activeTab = VALID_TABS.has(initialTab) ? initialTab : 'memories';
+    const targetNpcId = typeof options?.npcId === 'string' && options.npcId.trim() ? options.npcId.trim() : '';
     if (isOpen()) {
         activePopup = popup;
+        if (targetNpcId) {
+            selectedNpcId = targetNpcId;
+            editingFactId = '';
+            editingFactDraft = null;
+        }
         switchTab(activeTab);
         refreshMemoryPanel();
         actions?.onPanelStateChange?.(true);
@@ -2633,7 +2639,7 @@ export function openMemoryCenter(initialTab = 'memories') {
     }
     apiDirty = { summary: false, vector: false };
     pendingMetaSave = null;
-    selectedNpcId = '';
+    selectedNpcId = targetNpcId;
     npcSearchQuery = '';
     npcSortMode = 'active';
     memorySearchQuery = '';

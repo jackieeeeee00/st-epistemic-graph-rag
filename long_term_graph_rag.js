@@ -812,6 +812,8 @@ export class LongTermEpistemicGraph {
         }
         const targetFactId = fact.id;
         const safePatch = patch && typeof patch === 'object' ? patch : {};
+        const oldFactEntities = Array.isArray(fact.entities) ? [...fact.entities] : [];
+        const oldFactKeywords = Array.isArray(fact.keywords) ? [...fact.keywords] : [];
 
         let nextContent = null;
         if (Object.prototype.hasOwnProperty.call(safePatch, 'content') && safePatch.content !== undefined) {
@@ -884,10 +886,40 @@ export class LongTermEpistemicGraph {
         if (fact.consolidatedInto) {
             const parent = this.facts.get(fact.consolidatedInto);
             if (parent && parent.isEpisode) {
-                const prevEntities = Array.isArray(parent.entities) ? parent.entities : [];
-                const prevKeywords = Array.isArray(parent.keywords) ? parent.keywords : [];
-                parent.entities = [...new Set([...prevEntities, ...(Array.isArray(fact.entities) ? fact.entities : [])])];
-                parent.keywords = [...new Set([...prevKeywords, ...(Array.isArray(fact.keywords) ? fact.keywords : [])])];
+                const nextChildEntities = Array.isArray(fact.entities) ? fact.entities : [];
+                const nextChildKeywords = Array.isArray(fact.keywords) ? fact.keywords : [];
+                const nextChildEntSet = new Set(nextChildEntities);
+                const nextChildKwSet = new Set(nextChildKeywords);
+
+                const siblingEntSet = new Set();
+                const siblingKwSet = new Set();
+                const childIds = Array.isArray(parent.childFactIds) ? parent.childFactIds : [];
+                for (const cid of childIds) {
+                    if (cid === targetFactId) continue;
+                    const sib = this.facts.get(cid);
+                    if (!sib) continue;
+                    if (Array.isArray(sib.entities)) {
+                        for (const e of sib.entities) siblingEntSet.add(e);
+                    }
+                    if (Array.isArray(sib.keywords)) {
+                        for (const k of sib.keywords) siblingKwSet.add(k);
+                    }
+                }
+
+                const removedEntities = new Set(
+                    oldFactEntities.filter(e => !nextChildEntSet.has(e) && !siblingEntSet.has(e))
+                );
+                const removedKeywords = new Set(
+                    oldFactKeywords.filter(k => !nextChildKwSet.has(k) && !siblingKwSet.has(k))
+                );
+
+                const prevEntities = (Array.isArray(parent.entities) ? parent.entities : [])
+                    .filter(e => !removedEntities.has(e));
+                const prevKeywords = (Array.isArray(parent.keywords) ? parent.keywords : [])
+                    .filter(k => !removedKeywords.has(k));
+
+                parent.entities = [...new Set([...prevEntities, ...nextChildEntities])];
+                parent.keywords = [...new Set([...prevKeywords, ...nextChildKeywords])];
                 delete parent._termsCache;
                 parentUpdated = true;
             }

@@ -651,7 +651,21 @@ console.log('=== 验证 Stage 2: 状态栏事件溯源派生、楼层覆写水�
     assert.ok(parentEp.entities.includes('神秘祭坛'), '子记忆新增实体应同步并入父大事件 entities');
     assert.ok(parentEp.keywords.includes('星象密码'), '子记忆新增关键词应同步并入父大事件 keywords');
     assert.ok(g.entities.get('神秘祭坛')?.has(ep.id), '父大事件的新增实体应同步写入 this.entities 索引');
-    console.log('[PASS] 7. updateFact 原子编辑、向量/缓存精准失效、1-Hop 桥接转跳召回与父大事件词项同步');
+
+    // 7e. 折叠子记忆删除某转跳词/关键词且兄弟子记忆也不再包含该词时，父大事件同步移除该词并清缓存（保留其他兄弟仍持有的词）
+    parentEp._termsCache = new Set(['stale']);
+    const subRemove = g.updateFact('f_seed', {
+        entities: ['Alice', '锈蚀铜钥'],
+        keywords: ['抽屉']
+    });
+    assert.equal(subRemove.ok, true);
+    assert.equal(subRemove.parentUpdated, true);
+    assert.equal(parentEp.entities.includes('神秘祭坛'), false, '子记忆删除独有转跳词后，父大事件 entities 应同步移除');
+    assert.equal(parentEp.keywords.includes('星象密码'), false, '子记忆删除独有关键词后，父大事件 keywords 应同步移除');
+    assert.equal(parentEp.keywords.includes('羊皮卷'), true, '父大事件及兄弟子记忆仍持有的关键词必须保留');
+    assert.equal(parentEp._termsCache, undefined, '父大事件更新词项后必须清除 _termsCache');
+    assert.equal(Boolean(g.entities.get('神秘祭坛')?.has(ep.id)), false, 'this.entities 倒排索引应同步移除已删转跳词与父大事件的关联');
+    console.log('[PASS] 7. updateFact 原子编辑、向量/缓存精准失效、1-Hop 桥接转跳召回与父大事件词项增删同步');
 }
 
 console.log('=== Stage 2 全部 7 组核心断言通过 ===');
