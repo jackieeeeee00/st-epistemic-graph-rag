@@ -2386,7 +2386,7 @@ export class LongTermEpistemicGraph {
         let originalChat = [];
         let floors;
         let recentWindowSize = 0;
-        let isolationMode = 'strict';
+        let isolationMode = 'cache_friendly';
         let steppedWindow = false;
         let windowStartOverride = null;
         if (Array.isArray(optionsOrOriginal)) {
@@ -2395,7 +2395,7 @@ export class LongTermEpistemicGraph {
         } else if (optionsOrOriginal && typeof optionsOrOriginal === 'object') {
             originalChat = optionsOrOriginal.originalChat || [];
             recentWindowSize = optionsOrOriginal.recentWindowSize ?? 0;
-            isolationMode = optionsOrOriginal.isolationMode || 'strict';
+            isolationMode = optionsOrOriginal.isolationMode || 'cache_friendly';
             steppedWindow = Boolean(optionsOrOriginal.steppedWindow);
             if (Number.isInteger(optionsOrOriginal.windowStart) && optionsOrOriginal.windowStart >= 0) {
                 windowStartOverride = optionsOrOriginal.windowStart;
@@ -2502,7 +2502,7 @@ export class LongTermEpistemicGraph {
         const {
             originalChat = chatArray,
             steppedWindow = false,
-            isolationMode = 'strict'
+            isolationMode = 'cache_friendly'
         } = options;
         const projected = chatArray.slice();
         const floors = this.sourceFloors(chatArray, originalChat);

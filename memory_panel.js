@@ -592,7 +592,7 @@ function settingsTabHtml(state = {}) {
     const s = state.settings || {};
     const speakerMode = s.speakerMode || 'follow';
     const activeSpeaker = String(s.activeSpeaker || '');
-    const isolationMode = s.isolationMode || 'strict';
+    const isolationMode = s.isolationMode || 'cache_friendly';
     const recentWindowSize = Number(s.recentWindowSize) || 16;
     const topK = Number(s.topK) || 8;
     const maxPromptChars = Number(s.maxPromptChars) || 3200;
@@ -629,8 +629,8 @@ function settingsTabHtml(state = {}) {
             <div class="eg-field">
               <span>防读心强度</span>
               <select class="eg-text-pole" data-config-field="isolationMode">
-                <option value="strict" ${isolationMode === 'strict' ? 'selected' : ''}>严格物理遮蔽（推荐）</option>
-                <option value="cache_friendly" ${isolationMode === 'cache_friendly' ? 'selected' : ''}>缓存优先软隔离（长文省费）</option>
+                <option value="cache_friendly" ${isolationMode === 'cache_friendly' ? 'selected' : ''}>缓存优先软隔离（推荐）</option>
+                <option value="strict" ${isolationMode === 'strict' ? 'selected' : ''}>严格物理遮蔽</option>
               </select>
             </div>
             <div class="eg-field">
@@ -1228,7 +1228,7 @@ async function saveSettingsFromPanel() {
         ? String(activeSpeakerEl.value || '').trim()
         : String(cur.activeSpeaker || '').trim();
     const isolationModeEl = panel.querySelector('[data-config-field="isolationMode"]');
-    const isolationMode = isolationModeEl ? (isolationModeEl.value || 'strict') : (cur.isolationMode || 'strict');
+    const isolationMode = isolationModeEl ? (isolationModeEl.value || 'cache_friendly') : (cur.isolationMode || 'cache_friendly');
     const recentWindowInput = panel.querySelector('[data-config-field="recentWindowSize"]');
     const topKInput = panel.querySelector('[data-config-field="topK"]');
     const maxPromptCharsInput = panel.querySelector('[data-config-field="maxPromptChars"]');
@@ -2195,7 +2195,7 @@ export function refreshMemoryPanel() {
     syncField('activeSpeaker', s.activeSpeaker || '');
     const activeSpeakerField = panel.querySelector('[data-config="activeSpeaker"]');
     if (activeSpeakerField) activeSpeakerField.hidden = speakerMode !== 'manual';
-    syncField('isolationMode', s.isolationMode || 'strict');
+    syncField('isolationMode', s.isolationMode || 'cache_friendly');
     syncField('recentWindowSize', Number(s.recentWindowSize) || 16);
     syncField('topK', Number(s.topK) || 8);
     syncField('maxPromptChars', Number(s.maxPromptChars) || 3200);

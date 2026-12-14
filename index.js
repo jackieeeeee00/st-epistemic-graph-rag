@@ -70,7 +70,7 @@ const defaultSettings = {
     recentWindowSize: 16,
     topK: 8,
     maskAbsentHistory: true,
-    isolationMode: 'strict',
+    isolationMode: 'cache_friendly',
     steppedWindow: true,
     maxPromptChars: 3200,
     hideUnresolvedLedger: false,
@@ -841,7 +841,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
     const recentWindow = Math.max(4, Number(s.recentWindowSize) || 16);
     const rawCutoff = Math.max(0, totalMessages - recentWindow);
     const cutoff = s.steppedWindow ? Math.floor(rawCutoff / 6) * 6 : rawCutoff;
-    const isolationMode = s.isolationMode === 'cache_friendly' ? 'cache_friendly' : 'strict';
+    const isolationMode = s.isolationMode === 'strict' ? 'strict' : 'cache_friendly';
 
     const queryText = buildCleanQuery(chat, precomputedFloors, resolvedNpc, isSceneMode, currentStoryFilter(s));
     const querySpec = buildStructuredQuery(chat, precomputedFloors, resolvedNpc, isSceneMode, currentStoryFilter(s));
@@ -2781,7 +2781,7 @@ function bindPanel() {
             originalChat: chat,
             floors,
             recentWindowSize: Number(s.recentWindowSize) || 16,
-            isolationMode: s.isolationMode || 'strict',
+            isolationMode: s.isolationMode || 'cache_friendly',
             steppedWindow: Boolean(s.steppedWindow)
         });
         const querySpec = buildStructuredQuery(history, floors, resolvedNpc, false, currentStoryFilter(s));

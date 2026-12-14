@@ -21,7 +21,7 @@ const settings = {
         recentWindowSize: 16,
         topK: 8,
         maskAbsentHistory: true,
-        isolationMode: 'strict',
+        isolationMode: 'cache_friendly',
         steppedWindow: true,
         maxPromptChars: 3200
     }

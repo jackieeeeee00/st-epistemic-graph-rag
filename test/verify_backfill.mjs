@@ -100,9 +100,11 @@ const coveredFloor = { mes_id: 98, name: 'Narrator', mes: 'Cy hid the brass key 
 const playerFloor = { mes_id: 100, is_user: true, name: 'Player', mes: 'Where is the key?' };
 boundaryGraph.coveredFloors.set(98, floorStamp(coveredFloor));
 boundaryGraph.ensureNpc('Ada');
-const outbound = boundaryGraph.sanitizeChatHistoryForNpc([coveredFloor, { mes_id: 99, name: 'Ada', mes: 'The weather is clear.' }, playerFloor], 'Ada', 16);
-assert.doesNotMatch(outbound[0].mes, /Cy hid the brass key/, 'verified covered nearby source with no knowledge grant is masked');
-assert.equal(outbound.at(-1).mes, playerFloor.mes, 'last player input remains intact');
+const outboundStrict = boundaryGraph.sanitizeChatHistoryForNpc([coveredFloor, { mes_id: 99, name: 'Ada', mes: 'The weather is clear.' }, playerFloor], 'Ada', 16, { isolationMode: 'strict' });
+assert.doesNotMatch(outboundStrict[0].mes, /Cy hid the brass key/, 'verified covered nearby source with no knowledge grant is masked in strict mode');
+const outboundDefault = boundaryGraph.sanitizeChatHistoryForNpc([coveredFloor, { mes_id: 99, name: 'Ada', mes: 'The weather is clear.' }, playerFloor], 'Ada', 16);
+assert.match(outboundDefault[0].mes, /Cy hid the brass key/, 'default cache_friendly preserves covered nearby source in recent window');
+assert.equal(outboundDefault.at(-1).mes, playerFloor.mes, 'last player input remains intact');
 
 // Regression checks for smaller default batches, decodeBatch resilience, and Chinese punctuation matching
 const c = { key: 'c', stamp: 'c1', refs: [[3, 's3']], text: 'source c' };
