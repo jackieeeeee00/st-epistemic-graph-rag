@@ -556,7 +556,11 @@ export function createStatusBarController(options = {}) {
             if (!npcId || !field) return;
             const val = findFieldInputValue(rootEl, npcId, field);
             if (typeof onSaveOverride === 'function') {
-                await onSaveOverride(npcId, field, val);
+                const res = await onSaveOverride(npcId, field, val);
+                if (res?.ok !== false) {
+                    uiState.editingNpcId = null;
+                    syncVisibilityAndRender();
+                }
             }
             return;
         }
@@ -566,7 +570,11 @@ export function createStatusBarController(options = {}) {
             const field = readAttr(actionEl, 'sbarField', 'data-sbar-field');
             if (!npcId || !field) return;
             if (typeof onClearOverride === 'function') {
-                await onClearOverride(npcId, field);
+                const res = await onClearOverride(npcId, field);
+                if (res?.ok !== false) {
+                    uiState.editingNpcId = null;
+                    syncVisibilityAndRender();
+                }
             }
             return;
         }

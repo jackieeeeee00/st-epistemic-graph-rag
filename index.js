@@ -2436,8 +2436,14 @@ const wandActions = {
             }
             const res = graph.setManualStatusOverride(npcId, field, value);
             if (!res?.ok) return res;
+            if (mounted && currentChatId() === chatId) {
+                renderStatusBar();
+                updateStatus();
+            }
             await persistCurrentGraph(chatId);
-            updateStatus();
+            if (mounted && currentChatId() === chatId) {
+                updateStatus();
+            }
             return res;
         });
     },
@@ -2463,9 +2469,15 @@ const wandActions = {
             }
             const cleared = graph.clearManualStatusOverride(npcId, field);
             if (cleared) {
+                if (mounted && currentChatId() === chatId) {
+                    renderStatusBar();
+                    updateStatus();
+                }
                 await persistCurrentGraph(chatId);
             }
-            updateStatus();
+            if (mounted && currentChatId() === chatId) {
+                updateStatus();
+            }
             return { ok: Boolean(cleared), npcId: graph.resolveNpcId(npcId), field: field || null };
         });
     },

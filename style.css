@@ -794,8 +794,32 @@
 }
 @media (max-width: 780px) {
   .eg-mobile-npc-bar { display: flex; }
+  .eg-mobile-npc-bar-top {
+    gap: 4px;
+    flex-wrap: nowrap;
+  }
+  .eg-mobile-picker-trigger {
+    padding: 10px 10px;
+    gap: 6px;
+    font-size: 14px;
+  }
+  .eg-mobile-picker-trigger > [data-wb="mobilePickerLabel"] {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .eg-mobile-picker-trigger > span:last-child,
+  .eg-mobile-head-toggle {
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .eg-mobile-head-toggle {
+    padding: 4px 8px;
+    margin-right: 8px;
+  }
   .eg-memory-workbench.is-mobile-header-collapsed .eg-mobile-picker-trigger {
-    padding: 8px 12px;
+    padding: 8px 10px;
     font-size: 14px;
   }
   .eg-memory-workbench.is-mobile-header-collapsed .eg-mobile-quick-strip,

@@ -1257,8 +1257,11 @@ function parseItemSourceIndex(item) {
     const rawIdx = item?.source ?? item?.sourceIndex;
     if (typeof rawIdx === 'number' && Number.isInteger(rawIdx) && rawIdx >= 0) return rawIdx;
     if (typeof rawIdx === 'string') {
-        const m = rawIdx.match(/\d+/);
-        if (m) return Number(m[0]);
+        const m = rawIdx.match(/-?\d+/);
+        if (m) {
+            const parsed = Number(m[0]);
+            return Number.isInteger(parsed) && parsed >= 0 ? parsed : null;
+        }
     }
     return null;
 }

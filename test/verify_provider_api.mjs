@@ -882,4 +882,37 @@ try {
     }
 }
 
+// 6. buildHttpError API Key 脱敏测试
+{
+    const redactServer = createServer((req, res) => {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+            error: {
+                message: 'Invalid keys sk-test1234567890abcdef and AIzaSyDummySecretKey123456789'
+            }
+        }));
+    });
+    await new Promise(resolve => redactServer.listen(0, '127.0.0.1', resolve));
+    const { port } = redactServer.address();
+    try {
+        await assert.rejects(
+            () => providerApi.testProviderApi('summary', {
+                mode: 'openai-compatible',
+                apiFormat: 'openai',
+                baseUrl: `http://127.0.0.1:${port}/v1`,
+                model: 'gpt-4o-mini',
+                apiKey: 'sk-dummy-test-key'
+            }),
+            err => {
+                assert.equal(err.message.includes('sk-test1234567890abcdef'), false, 'err.message 不得泄露 sk- 明文 Key');
+                assert.equal(err.message.includes('AIzaSyDummySecretKey123456789'), false, 'err.message 不得泄露 AIza 明文 Key');
+                assert.ok(err.message.includes('***'), 'err.message 应包含 *** 脱敏标记');
+                return true;
+            }
+        );
+    } finally {
+        redactServer.close();
+    }
+}
+
 console.log('[PASS] verify_provider_api: OpenAI + Google Native + model list + refusal retry all passed');

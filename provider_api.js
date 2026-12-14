@@ -380,14 +380,22 @@ async function readErrorMeta(response) {
     return { tag, rawMessage };
 }
 
+function redactApiKeys(text) {
+    if (!text) return '';
+    return String(text)
+        .replace(/sk-[A-Za-z0-9_-]{8,}/g, '***')
+        .replace(/AIza[A-Za-z0-9_-]{10,}/g, '***');
+}
+
 async function buildHttpError(prefix, response) {
     const { tag, rawMessage } = await readErrorMeta(response);
-    const summary = rawMessage ? rawMessage.replace(/\s+/g, ' ').trim().slice(0, 180) : '';
+    const safeRaw = redactApiKeys(rawMessage);
+    const summary = safeRaw ? safeRaw.replace(/\s+/g, ' ').trim().slice(0, 180) : '';
     const err = new Error(`${prefix} (HTTP ${response.status}${tag ? ' ' + tag : ''})${summary ? `: ${summary}` : ''}`);
     err.status = response.status;
     const retryAfterMs = parseRetryAfterMs(response);
     if (retryAfterMs !== undefined) err.retryAfterMs = retryAfterMs;
-    if (rawMessage) err.rawMessage = rawMessage;
+    if (safeRaw) err.rawMessage = safeRaw;
     return err;
 }
 

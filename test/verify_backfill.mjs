@@ -348,6 +348,32 @@ assert.throws(() => decodeBatch(JSON.stringify({
     const emptyNoReserve = formatEmptySmartBackfillMessage({ tailReserve: 0 });
     assert.doesNotMatch(emptyNoReserve, /保留最近 0 楼/, 'zero reserve omits recent-floor clause');
     assert.match(emptyNoReserve, /当前没有可提取的旧楼或可核对总结条目/, 'zero reserve still explains absence of extractable sources');
+
+    // Negative string source index ("-1") must be rejected rather than parsed as 1
+    const negRes = decodeBatch(
+        JSON.stringify({
+            items: [
+                {
+                    source: 0,
+                    facts: [{ id: 'f_ok', content: '正常事实0', quote: '原文0' }],
+                    participants: ['A'],
+                    grants: [{ npcId: 'A', factId: 'f_ok', sourceType: 'ACTOR', quote: '原文0' }]
+                },
+                {
+                    source: '-1',
+                    facts: [{ id: 'f_neg', content: '不应被映射到 source 1', quote: '原文1' }],
+                    participants: ['A'],
+                    grants: [{ npcId: 'A', factId: 'f_neg', sourceType: 'ACTOR', quote: '原文1' }]
+                }
+            ]
+        }),
+        [
+            { key: '["chat",0]', book: false, stamp: '0', refs: [[0, '0']], text: '原文0' },
+            { key: '["chat",1]', book: false, stamp: '1', refs: [[1, '1']], text: '原文1' }
+        ]
+    );
+    assert.equal(negRes.length, 1, 'negative source index "-1" must return null and not map to source 1');
+    assert.equal(negRes[0].facts[0].content, '正常事实0');
 }
 
 console.log('[PASS] worldbook-first backfill: provenance, gaps, resume, quote validation, coverage, and story-only rules');

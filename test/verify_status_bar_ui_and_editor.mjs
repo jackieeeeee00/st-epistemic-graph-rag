@@ -1129,4 +1129,35 @@ function parseHtmlFragment(html) {
     console.log('[PASS] 3. memory_panel.js v2 状态栏开关、转跳词/检索词标签、增强搜索与三类卡片就地编辑');
 }
 
+// 4. 状态栏覆写保存/清空时必须立即刷新 DOM（不等待耗时后端 saveMetadata）且关闭编辑态
+{
+    const indexSrc = fs.readFileSync(new URL('../index.js', import.meta.url), 'utf8');
+    const setOverrideBlock = indexSrc.slice(
+        indexSrc.indexOf('async setStatusOverride('),
+        indexSrc.indexOf('async clearStatusOverride(')
+    );
+    assert.ok(
+        setOverrideBlock.indexOf('renderStatusBar()') >= 0 &&
+        setOverrideBlock.indexOf('renderStatusBar()') < setOverrideBlock.indexOf('await persistCurrentGraph(chatId)'),
+        'setStatusOverride 必须在 await persistCurrentGraph 前立即调用 renderStatusBar() 刷新 DOM'
+    );
+    const clearOverrideBlock = indexSrc.slice(
+        indexSrc.indexOf('async clearStatusOverride('),
+        indexSrc.indexOf('async setStatusBarEnabled(')
+    );
+    assert.ok(
+        clearOverrideBlock.indexOf('renderStatusBar()') >= 0 &&
+        clearOverrideBlock.indexOf('renderStatusBar()') < clearOverrideBlock.indexOf('await persistCurrentGraph(chatId)'),
+        'clearStatusOverride 必须在 await persistCurrentGraph 前立即调用 renderStatusBar() 刷新 DOM'
+    );
+    const sbarSrc = fs.readFileSync(new URL('../status_bar.js', import.meta.url), 'utf8');
+    const saveActionBlock = sbarSrc.slice(
+        sbarSrc.indexOf("if (action === 'save-override')"),
+        sbarSrc.indexOf("if (action === 'clear-override')")
+    );
+    assert.match(saveActionBlock, /uiState\.editingNpcId\s*=\s*null/, 'save-override 成功后应退出编辑态');
+    assert.match(saveActionBlock, /syncVisibilityAndRender\(\)/, 'save-override 成功后应立即重绘状态栏');
+    console.log('[PASS] 4. 状态栏行内覆写即时刷新 DOM 与退出编辑态回归断言');
+}
+
 console.log('=== Stage 3B 全部 UI / 解析 / 编辑回归断言通过 🚀 ===');
