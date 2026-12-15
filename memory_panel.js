@@ -17,6 +17,8 @@ let mergePreview = null;
 let mergePreviewSeq = 0;
 let memorySearchQuery = '';
 let memoryFilter = 'all';
+let editingFactId = '';
+let editingFactDraft = null;
 const expandedEpisodeIds = new Set();
 let clearConfirmArmed = false;
 let clearConfirmTimer = null;
@@ -27,8 +29,14 @@ const isApiDirty = () => Boolean(apiDirty.summary || apiDirty.vector);
 const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 
 function parseTagList(raw) {
+    if (Array.isArray(raw)) {
+        return raw
+            .flatMap(item => String(item ?? '').split(/[,，、;\n\r]+/))
+            .map(s => s.trim())
+            .filter(Boolean);
+    }
     return String(raw || '')
-        .split(/[,，]/)
+        .split(/[,，、;\n\r]+/)
         .map(s => s.trim())
         .filter(Boolean);
 }
@@ -258,7 +266,7 @@ function panelHtml(state = {}) {
     const pluginHiddenCount = Number(inspector.pluginHiddenCount) || 0;
     const timelineLabel = inspector.timeAnchor?.currentLabel ? ` · 时间轴：${escapeHtml(inspector.timeAnchor.currentLabel)}` : '';
     const chatLabel = inspector.chatId || state.chatName || (state.hasChat ? '当前聊天' : '未打开聊天');
-    const version = "v0.8.10-dev.4";
+    const version = "v0.8.10-dev.6";
     
     return `
   <div id="${ROOT_ID}" class="eg-panel-modal">
@@ -337,13 +345,16 @@ function memoriesTabHtml(state = {}) {
         </aside>
 
         <!-- Right Workbench -->
-        <main class="eg-memory-workbench">
+        <main class="eg-memory-workbench${mobileHeaderCollapsed ? ' is-mobile-header-collapsed' : ''}">
           <!-- Mobile strip -->
           <div class="eg-mobile-npc-bar">
-            <button class="eg-mobile-picker-trigger" id="mobilePickerBtn">
-              <span data-wb="mobilePickerLabel">🧭 全部角色时间线</span>
-              <span style="font-size:12px;color:var(--hr-accent);">切换角色 ▾</span>
-            </button>
+            <div class="eg-mobile-npc-bar-top">
+              <button class="eg-mobile-picker-trigger" id="mobilePickerBtn">
+                <span data-wb="mobilePickerLabel">🧭 全部角色时间线</span>
+                <span style="font-size:12px;color:var(--hr-accent);">切换角色 ▾</span>
+              </button>
+              <button type="button" class="eg-btn eg-btn-ghost eg-mobile-head-toggle" data-action="toggleMobileHeaderCollapse" aria-expanded="${mobileHeaderCollapsed ? 'false' : 'true'}">${mobileHeaderCollapsed ? '展开筛选 ▾' : '收起顶部 ▴'}</button>
+            </div>
             <div class="eg-mobile-quick-strip" data-wb="mobileQuickStrip"></div>
           </div>
           
@@ -367,7 +378,7 @@ function memoriesTabHtml(state = {}) {
             <div class="eg-wb-filter-row">
               <div class="eg-search-box" style="flex:1;">
                 <span class="eg-search-icon">🔎</span>
-                <input class="text_pole" type="search" data-wb="search" value="${escapeHtml(memorySearchQuery)}" placeholder="搜索记忆内容、地点、底层细节...">
+                <input class="text_pole" type="search" data-wb="search" value="${escapeHtml(memorySearchQuery)}" placeholder="搜索记忆内容、转跳词、关键词、底层细节...">
                 <button class="eg-search-clear${memorySearchQuery ? ' visible' : ''}" data-action="clearMemSearch">×</button>
               </div>
               <div class="eg-filter-pills" role="group">
@@ -592,13 +603,14 @@ function settingsTabHtml(state = {}) {
     const s = state.settings || {};
     const speakerMode = s.speakerMode || 'follow';
     const activeSpeaker = String(s.activeSpeaker || '');
-    const isolationMode = s.isolationMode || 'strict';
+    const isolationMode = s.isolationMode || 'cache_friendly';
     const recentWindowSize = Number(s.recentWindowSize) || 16;
     const topK = Number(s.topK) || 8;
     const maxPromptChars = Number(s.maxPromptChars) || 3200;
     const maskAbsentHistory = s.maskAbsentHistory !== false;
     const hideUnresolvedLedger = Boolean(s.hideUnresolvedLedger);
     const showHaroFab = s.showHaroFab !== false;
+    const statusBarEnabled = s.statusBarEnabled !== false;
 
     return `
     <div class="eg-tab-body" data-tabpanel="settings" role="tabpanel">
@@ -629,8 +641,8 @@ function settingsTabHtml(state = {}) {
             <div class="eg-field">
               <span>防读心强度</span>
               <select class="eg-text-pole" data-config-field="isolationMode">
-                <option value="strict" ${isolationMode === 'strict' ? 'selected' : ''}>严格物理遮蔽（推荐）</option>
-                <option value="cache_friendly" ${isolationMode === 'cache_friendly' ? 'selected' : ''}>缓存优先软隔离（长文省费）</option>
+                <option value="cache_friendly" ${isolationMode === 'cache_friendly' ? 'selected' : ''}>缓存优先软隔离（推荐）</option>
+                <option value="strict" ${isolationMode === 'strict' ? 'selected' : ''}>严格物理遮蔽</option>
               </select>
             </div>
             <div class="eg-field">
@@ -665,6 +677,13 @@ function settingsTabHtml(state = {}) {
                 <div class="eg-toggle-sub">在聊天界面保留可拖拽贴边吸附的快捷入口</div>
               </div>
               <div class="eg-switch ${showHaroFab ? 'on' : ''}" role="switch" aria-checked="${showHaroFab ? 'true' : 'false'}" data-action="toggleSetting" data-field="showHaroFab"></div>
+            </div>
+            <div class="eg-toggle-row eg-row">
+              <div>
+                <strong>聊天区动态状态栏（顶部可折叠）</strong>
+                <div class="eg-toggle-sub">在聊天区顶部实时展示时间、地点、在场角色状态与关系抽屉</div>
+              </div>
+              <div class="eg-switch ${statusBarEnabled ? 'on' : ''}" role="switch" aria-checked="${statusBarEnabled ? 'true' : 'false'}" data-action="toggleSetting" data-field="statusBarEnabled"></div>
             </div>
           </div>
 
@@ -740,6 +759,7 @@ function renderNarratorCandidates(panel, state) {
 let npcSearchQuery = '';
 let npcSortMode = 'active'; // active, count, name
 let bgCollapsed = false;
+let mobileHeaderCollapsed = false;
 
 function collectWorkbenchNpcs(npcs, inspector) {
     const activeRaw = Array.isArray(npcs) ? npcs : [];
@@ -921,6 +941,15 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
     const panel = root();
     if (!panel) return;
     syncSearchClearButtons(panel);
+    const workbench = panel.querySelector('.eg-memory-workbench');
+    if (workbench) {
+        workbench.classList.toggle('is-mobile-header-collapsed', mobileHeaderCollapsed);
+    }
+    const mobileCollapseBtn = panel.querySelector('[data-action="toggleMobileHeaderCollapse"]');
+    if (mobileCollapseBtn) {
+        mobileCollapseBtn.textContent = mobileHeaderCollapsed ? '展开筛选 ▾' : '收起顶部 ▴';
+        mobileCollapseBtn.setAttribute?.('aria-expanded', String(!mobileHeaderCollapsed));
+    }
     
     const inspector = state.inspector || {};
     const npcs = Array.isArray(inspector.npcs) ? inspector.npcs : [];
@@ -1048,8 +1077,17 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
         const children = Array.isArray(item.childFacts) ? item.childFacts : [];
         if (memoryFilter !== 'all' && !matchesFilter(item) && !children.some(matchesFilter)) return false;
         if (!q) return true;
-        const childHay = children.map(c => [c.content, c.distortedContent, c.shortId, c.storyTime].filter(Boolean).join(' ')).join(' ');
+        const childHay = children.map(c => [
+            c.content,
+            c.distortedContent,
+            c.shortId,
+            c.storyTime,
+            ...(Array.isArray(c.entities) ? c.entities : []),
+            ...(Array.isArray(c.keywords) ? c.keywords : [])
+        ].filter(Boolean).join(' ')).join(' ');
         const knowerHay = Array.isArray(item.knowers) ? item.knowers.map(k => k.name).join(' ') : '';
+        const entityHay = Array.isArray(item.entities) ? item.entities.join(' ') : '';
+        const keywordHay = Array.isArray(item.keywords) ? item.keywords.join(' ') : '';
         const haystack = [
             item.content,
             item.distortedContent,
@@ -1057,6 +1095,8 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
             item.shortId,
             item.timeRangeLabel,
             sourceTypeLabel(item.sourceType, item.sourceNpc),
+            entityHay,
+            keywordHay,
             childHay,
             knowerHay
         ].filter(Boolean).join(' ').toLowerCase();
@@ -1084,13 +1124,77 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
     listNode.innerHTML = html;
 }
 
+function renderFactTagsHtml(item) {
+    const entities = Array.isArray(item?.entities)
+        ? item.entities.map(s => String(s ?? '').trim()).filter(Boolean)
+        : [];
+    const keywords = Array.isArray(item?.keywords)
+        ? item.keywords.map(s => String(s ?? '').trim()).filter(Boolean)
+        : [];
+    if (!entities.length && !keywords.length) return '';
+    const entHtml = entities.map(ent =>
+        `<span class="eg-fact-tag is-entity" title="转跳词 / 桥接实体：用于跨记忆 1-Hop / 2-Hop 自动联结">🔗 ${escapeHtml(ent)}</span>`
+    ).join('');
+    const kwHtml = keywords.map(kw =>
+        `<span class="eg-fact-tag is-keyword" title="检索关键词：用于对话直接命中与细节下钻">#${escapeHtml(kw)}</span>`
+    ).join('');
+    return `<div class="eg-fact-tags">${entHtml}${kwHtml}</div>`;
+}
+
+function renderFactEditorHtml(item, { isAllView = false, isChild = false } = {}) {
+    const factId = String(item?.factId || '');
+    const hasDraft = Boolean(editingFactDraft && editingFactDraft.factId === factId);
+    const contentVal = hasDraft && editingFactDraft.content !== undefined
+        ? String(editingFactDraft.content)
+        : String(item?.content ?? '');
+    const showDistorted = !isAllView && Boolean(item?.distortedContent);
+    const distortedVal = hasDraft && editingFactDraft.distortedContent !== undefined
+        ? String(editingFactDraft.distortedContent)
+        : String(item?.distortedContent ?? '');
+    const entitiesVal = hasDraft && editingFactDraft.entities !== undefined
+        ? String(editingFactDraft.entities)
+        : (Array.isArray(item?.entities) ? item.entities.join('、') : '');
+    const keywordsVal = hasDraft && editingFactDraft.keywords !== undefined
+        ? String(editingFactDraft.keywords)
+        : (Array.isArray(item?.keywords) ? item.keywords.join('、') : '');
+    const contentLabel = item?.isEpisode ? '大事件总览摘要' : '原子记忆内容';
+
+    return `<div class="eg-fact-editor" data-fact-editor="${escapeHtml(factId)}" data-fact-id="${escapeHtml(factId)}" data-is-child="${isChild ? '1' : '0'}">
+      <label class="eg-fact-editor-field">
+        <span class="eg-fact-editor-label">${contentLabel}</span>
+        <textarea class="eg-text-pole" data-role="edit-content" rows="3" value="${escapeHtml(contentVal)}">${escapeHtml(contentVal)}</textarea>
+      </label>
+      ${showDistorted ? `<label class="eg-fact-editor-field">
+        <span class="eg-fact-editor-label">该角色听闻内容</span>
+        <textarea class="eg-text-pole" data-role="edit-distorted" rows="2" placeholder="留空则恢复为客观原文" value="${escapeHtml(distortedVal)}">${escapeHtml(distortedVal)}</textarea>
+        <span class="eg-fact-editor-hint">留空则恢复为客观原文</span>
+      </label>` : ''}
+      <label class="eg-fact-editor-field">
+        <span class="eg-fact-editor-label">转跳关键词 / 桥接实体 (entities)</span>
+        <input class="eg-text-pole" type="text" data-role="edit-entities" value="${escapeHtml(entitiesVal)}" placeholder="例如：角色名、关键道具、地点">
+        <span class="eg-fact-editor-hint">用于 1-Hop / 2-Hop 跨记忆自动跳转联结（逗号、顿号或换行分隔）</span>
+      </label>
+      <label class="eg-fact-editor-field">
+        <span class="eg-fact-editor-label">检索关键词 (keywords)</span>
+        <input class="eg-text-pole" type="text" data-role="edit-keywords" value="${escapeHtml(keywordsVal)}" placeholder="例如：触发词、动作、特征">
+        <span class="eg-fact-editor-hint">用于对话直接匹配与大事件细节下钻（逗号、顿号或换行分隔）</span>
+      </label>
+      <div class="eg-fact-editor-actions">
+        <button type="button" class="eg-btn eg-btn-accent" data-action="saveFactEditor" data-fact-id="${escapeHtml(factId)}" data-is-child="${isChild ? '1' : '0'}">保存修改</button>
+        <button type="button" class="eg-btn eg-btn-ghost" data-action="cancelFactEditor" data-fact-id="${escapeHtml(factId)}" data-is-child="${isChild ? '1' : '0'}">取消</button>
+      </div>
+    </div>`;
+}
+
 function renderFactCard(item, { isAllView = selectedNpcId === '__ALL__' } = {}) {
     const shortId = item.shortId || item.factId;
     const floorNum = Number(item.messageId ?? 0);
     const srcLabel = sourceTypeLabel(item.sourceType, item.sourceNpc);
-    const isDistorted = Boolean(item.distortedContent);
-    const displayText = item.distortedContent || item.content || '';
+    const isDistorted = Boolean(!isAllView && item.distortedContent);
+    const displayText = (!isAllView && item.distortedContent) || item.content || '';
     const conflict = item.conflictRumor;
+    const isEditingSelf = Boolean(editingFactId && editingFactId === item.factId);
+    const tagsHtml = renderFactTagsHtml(item);
     const knowersHtml = (isAllView && Array.isArray(item.knowers) && item.knowers.length)
         ? `<div class="eg-fact-knowers"><span>知情：</span>${item.knowers.map(k => `<button type="button" class="eg-knower-tag" data-action="selectNpc" data-npc-id="${escapeHtml(k.id)}">${escapeHtml(k.name || k.id)}</button>`).join('')}</div>`
         : '';
@@ -1099,12 +1203,14 @@ function renderFactCard(item, { isAllView = selectedNpcId === '__ALL__' } = {}) 
     if(item.isCore) cls.push('is-core');
     if(item.isEpisode) cls.push('is-episode');
     if(item.isSecret) cls.push('is-secret');
+    if(isEditingSelf) cls.push('is-editing');
     
     let childHtml = '';
     if(item.isEpisode) {
        const children = Array.isArray(item.childFacts) ? item.childFacts : [];
        const childCount = children.length || (Array.isArray(item.childFactIds) ? item.childFactIds.length : 0);
-       const isExpanded = expandedEpisodeIds.has(item.factId);
+       const hasEditingChild = Boolean(editingFactId && children.some(c => c?.factId === editingFactId));
+       const isExpanded = expandedEpisodeIds.has(item.factId) || hasEditingChild;
        const floorText = Array.isArray(item.floorRange) && item.floorRange.length >= 2
                 ? `F${item.floorRange[0]}~${item.floorRange[1]}`
                 : `F${floorNum}`;
@@ -1112,17 +1218,25 @@ function renderFactCard(item, { isAllView = selectedNpcId === '__ALL__' } = {}) 
        if (isExpanded && children.length) {
           childHtml = `<div class="eg-episode-children">${children.map(c => {
              const cFloor = Number(c.messageId ?? 0);
-             return `<div class="eg-child-item">
-               <div>
-                 <div class="eg-child-meta">${cFloor===-1?'开局':`F${cFloor}`} · ${escapeHtml(c.shortId||c.factId)}</div>
-                 <div class="eg-child-text">${escapeHtml(c.distortedContent||c.content)}</div>
+             const cEditing = Boolean(editingFactId && editingFactId === c.factId);
+             return `<div class="eg-child-item${cEditing ? ' is-editing' : ''}" data-child-fact-id="${escapeHtml(c.factId)}">
+               <div class="eg-child-row">
+                 <div class="eg-child-main">
+                   <div class="eg-child-meta">${cFloor===-1?'开局':`F${cFloor}`} · ${escapeHtml(c.shortId||c.factId)}</div>
+                   <div class="eg-child-text">${escapeHtml((!isAllView && c.distortedContent) || c.content)}</div>
+                   ${renderFactTagsHtml(c)}
+                 </div>
+                 <div class="eg-child-actions">
+                   <button type="button" class="eg-btn eg-btn-ghost eg-child-edit-btn" data-action="openFactEditor" data-fact-id="${escapeHtml(c.factId)}" data-is-child="1">编辑</button>
+                   <button type="button" class="eg-btn-star ${c.isCore ? 'is-core' : ''}" data-action="toggleFactCore" data-fact-id="${escapeHtml(c.factId)}" data-is-core="${c.isCore ? '1' : '0'}" aria-pressed="${c.isCore ? 'true' : 'false'}" title="升格独立核心记忆">${c.isCore?'⭐':'☆'}</button>
+                 </div>
                </div>
-               <button type="button" class="eg-btn-star ${c.isCore ? 'is-core' : ''}" data-action="toggleFactCore" data-fact-id="${escapeHtml(c.factId)}" data-is-core="${c.isCore ? '1' : '0'}" aria-pressed="${c.isCore ? 'true' : 'false'}" title="升格独立核心记忆">${c.isCore?'⭐':'☆'}</button>
+               ${cEditing ? renderFactEditorHtml(c, { isAllView, isChild: true }) : ''}
              </div>`;
           }).join('')}</div>`;
        }
        
-       return `<article class="${cls.join(' ')}">
+       return `<article class="${cls.join(' ')}" data-fact-id="${escapeHtml(item.factId)}">
           <div class="eg-card-top">
             <div class="eg-card-badges">
               ${item.isCore ? '<span class="eg-badge eg-badge-core">⭐ 核心</span>' : ''}
@@ -1134,18 +1248,21 @@ function renderFactCard(item, { isAllView = selectedNpcId === '__ALL__' } = {}) 
             ${!item.isEpisode ? `<button type="button" class="eg-btn-star ${item.isCore?'is-core':''}" data-action="toggleFactCore" data-fact-id="${escapeHtml(item.factId)}" data-is-core="${item.isCore ? '1' : '0'}" aria-pressed="${item.isCore ? 'true' : 'false'}">${item.isCore?'⭐':'☆'}</button>` : ''}
           </div>
           <div class="eg-card-content">${escapeHtml(displayText)}</div>
+          ${tagsHtml}
           ${knowersHtml}
+          ${isEditingSelf ? renderFactEditorHtml(item, { isAllView, isChild: false }) : ''}
           ${childHtml}
           <div class="eg-card-footer">
             <div class="eg-card-actions">
               <button type="button" class="eg-btn eg-btn-ghost" data-action="toggleEpisodeExpand" data-fact-id="${escapeHtml(item.factId)}">${isExpanded ? '收起细节 ▴' : `展开 ${childCount} 条细节 ▾`}</button>
+              <button type="button" class="eg-btn eg-btn-ghost" data-action="openFactEditor" data-fact-id="${escapeHtml(item.factId)}" data-is-child="0">编辑</button>
               <button type="button" class="eg-btn eg-btn-ghost" data-action="unconsolidateEpisode" data-fact-id="${escapeHtml(item.factId)}">解除合并</button>
             </div>
           </div>
        </article>`;
     }
     
-    return `<article class="${cls.join(' ')}">
+    return `<article class="${cls.join(' ')}" data-fact-id="${escapeHtml(item.factId)}">
        <div class="eg-card-top">
          <div class="eg-card-badges">
            ${item.isCore ? '<span class="eg-badge eg-badge-core">⭐ 核心</span>' : ''}
@@ -1156,10 +1273,13 @@ function renderFactCard(item, { isAllView = selectedNpcId === '__ALL__' } = {}) 
          <button type="button" class="eg-btn-star ${item.isCore?'is-core':''}" data-action="toggleFactCore" data-fact-id="${escapeHtml(item.factId)}" data-is-core="${item.isCore ? '1' : '0'}" aria-pressed="${item.isCore ? 'true' : 'false'}">${item.isCore?'⭐':'☆'}</button>
        </div>
        <div class="eg-card-content">${escapeHtml(displayText)}</div>
+       ${tagsHtml}
        ${conflict ? `<div style="font-size:12px; color:var(--hr-red); margin-top:4px;">冲突存疑: ${escapeHtml(conflict.distortedContent||'')}</div>` : ''}
        ${knowersHtml}
+       ${isEditingSelf ? renderFactEditorHtml(item, { isAllView, isChild: false }) : ''}
        <div class="eg-card-footer">
          <div class="eg-card-actions">
+           <button type="button" class="eg-btn eg-btn-ghost" data-action="openFactEditor" data-fact-id="${escapeHtml(item.factId)}" data-is-child="0">编辑</button>
            ${!isAllView ? `<button type="button" class="eg-btn eg-btn-ghost" data-action="revokeFact" data-fact-id="${escapeHtml(item.factId)}">忘却</button>` : ''}
            <button type="button" class="eg-btn eg-btn-ghost" data-action="deleteFact" data-fact-id="${escapeHtml(item.factId)}" style="color:var(--hr-red);">删除</button>
          </div>
@@ -1217,10 +1337,11 @@ function readBool(panel, key, fallback) {
     return Boolean(fallback);
 }
 
-async function saveSettingsFromPanel() {
+async function saveSettingsFromPanel(options = {}) {
     const panel = root();
     if (!panel || !actions?.saveConfig) return;
     const cur = actions?.getState?.()?.settings || {};
+    const prevStatusBarEnabled = cur.statusBarEnabled !== false;
     const speakerModeEl = panel.querySelector('[data-config-field="speakerMode"]');
     const speakerMode = speakerModeEl ? (speakerModeEl.value || 'follow') : (cur.speakerMode || 'follow');
     const activeSpeakerEl = panel.querySelector('[data-config-field="activeSpeaker"]');
@@ -1228,7 +1349,7 @@ async function saveSettingsFromPanel() {
         ? String(activeSpeakerEl.value || '').trim()
         : String(cur.activeSpeaker || '').trim();
     const isolationModeEl = panel.querySelector('[data-config-field="isolationMode"]');
-    const isolationMode = isolationModeEl ? (isolationModeEl.value || 'strict') : (cur.isolationMode || 'strict');
+    const isolationMode = isolationModeEl ? (isolationModeEl.value || 'cache_friendly') : (cur.isolationMode || 'cache_friendly');
     const recentWindowInput = panel.querySelector('[data-config-field="recentWindowSize"]');
     const topKInput = panel.querySelector('[data-config-field="topK"]');
     const maxPromptCharsInput = panel.querySelector('[data-config-field="maxPromptChars"]');
@@ -1244,6 +1365,7 @@ async function saveSettingsFromPanel() {
     const hideUnresolvedLedger = readBool(panel, 'hideUnresolvedLedger', cur.hideUnresolvedLedger ?? false);
     const autoHideCoveredFloors = readBool(panel, 'autoHideCoveredFloors', cur.autoHideCoveredFloors ?? true);
     const showHaroFab = readBool(panel, 'showHaroFab', cur.showHaroFab ?? true);
+    const statusBarEnabled = readBool(panel, 'statusBarEnabled', cur.statusBarEnabled ?? true);
     const skipRefusedSources = readBool(panel, 'skipRefusedSources', cur.skipRefusedSources ?? false);
     const inlineConsolidateEnabled = readBool(panel, 'inlineConsolidateEnabled', cur.inlineConsolidateEnabled ?? true);
 
@@ -1258,6 +1380,7 @@ async function saveSettingsFromPanel() {
         hideUnresolvedLedger,
         autoHideCoveredFloors,
         showHaroFab,
+        statusBarEnabled,
         skipRefusedSources,
         inlineConsolidateEnabled
     };
@@ -1280,6 +1403,9 @@ async function saveSettingsFromPanel() {
     if (excludeRegexEl) patch.excludeRegex = String(excludeRegexEl.value || '');
 
     await actions.saveConfig(patch);
+    if ((options.forceStatusBarSync || statusBarEnabled !== prevStatusBarEnabled) && typeof actions?.setStatusBarEnabled === 'function') {
+        await actions.setStatusBarEnabled(statusBarEnabled);
+    }
     setNotice('✓ 已自动保存', 'ok');
 }
 
@@ -1570,6 +1696,16 @@ async function handleClick(event) {
             renderWorkbench(actions?.getState?.(), { listOnly: false });
             return;
         }
+        if (action === 'toggleMobileHeaderCollapse') {
+            mobileHeaderCollapsed = !mobileHeaderCollapsed;
+            const workbench = panel?.querySelector('.eg-memory-workbench');
+            if (workbench) {
+                workbench.classList.toggle('is-mobile-header-collapsed', mobileHeaderCollapsed);
+            }
+            button.textContent = mobileHeaderCollapsed ? '展开筛选 ▾' : '收起顶部 ▴';
+            button.setAttribute?.('aria-expanded', String(!mobileHeaderCollapsed));
+            return;
+        }
         if (action === 'toggleSetting') {
             const field = button.dataset.field;
             const isOn = button.classList.toggle('on');
@@ -1580,7 +1716,7 @@ async function handleClick(event) {
                     el.setAttribute?.('aria-checked', String(isOn));
                 });
             }
-            await saveSettingsFromPanel();
+            await saveSettingsFromPanel({ forceStatusBarSync: field === 'statusBarEnabled' });
             return;
         }
         if (action === 'toggleNarratorBackground') {
@@ -1685,8 +1821,109 @@ async function handleClick(event) {
         }
         if (action === 'selectNpc') {
             selectedNpcId = button.dataset.npcId || '';
+            editingFactId = '';
+            editingFactDraft = null;
             panel?.querySelector('#mobileDrawer')?.classList.remove('open');
             renderWorkbench(actions?.getState?.());
+            return;
+        }
+        if (action === 'openFactEditor') {
+            const factId = button.dataset.factId || '';
+            if (!factId) return;
+            if (editingFactId === factId) {
+                editingFactId = '';
+                editingFactDraft = null;
+            } else {
+                editingFactId = factId;
+                editingFactDraft = null;
+            }
+            renderWorkbench(actions?.getState?.(), { listOnly: true });
+            return;
+        }
+        if (action === 'cancelFactEditor') {
+            editingFactId = '';
+            editingFactDraft = null;
+            renderWorkbench(actions?.getState?.(), { listOnly: true });
+            return;
+        }
+        if (action === 'saveFactEditor') {
+            const factId = button.dataset.factId || editingFactId || '';
+            if (!factId) return;
+            const editorBox = button.closest('.eg-fact-editor')
+                || panel?.querySelector(`.eg-fact-editor[data-fact-id="${factId}"]`)
+                || panel?.querySelector('.eg-fact-editor');
+            const contentInput = editorBox?.querySelector('[data-role="edit-content"]');
+            const distortedInput = editorBox?.querySelector('[data-role="edit-distorted"]');
+            const entitiesInput = editorBox?.querySelector('[data-role="edit-entities"]');
+            const keywordsInput = editorBox?.querySelector('[data-role="edit-keywords"]');
+
+            const rawContent = String(contentInput?.value ?? '');
+            const content = rawContent.trim();
+            const rawDistorted = distortedInput ? String(distortedInput.value ?? '') : undefined;
+            const rawEntities = String(entitiesInput?.value ?? '');
+            const rawKeywords = String(keywordsInput?.value ?? '');
+
+            editingFactDraft = {
+                factId,
+                content: rawContent,
+                distortedContent: rawDistorted,
+                entities: rawEntities,
+                keywords: rawKeywords
+            };
+
+            if (!content) {
+                setNotice('记忆内容不能为空，请填写后再保存', 'warn', 0);
+                return;
+            }
+            if (!actions?.updateFact) {
+                setNotice('当前版本暂不支持编辑记忆', 'error', 0);
+                return;
+            }
+            const state = actions?.getState?.() || {};
+            const currentChatId = state.inspector?.chatId || state.chatName || '';
+            if (!state.hasChat || !currentChatId) {
+                setNotice('请先打开聊天', 'error', 0);
+                return;
+            }
+            const patch = {
+                content,
+                entities: parseTagList(rawEntities),
+                keywords: parseTagList(rawKeywords)
+            };
+            if (distortedInput && selectedNpcId && selectedNpcId !== '__ALL__') {
+                patch.npcId = selectedNpcId;
+                patch.distortedContent = rawDistorted.trim();
+            }
+
+            button.disabled = true;
+            const prevLabel = button.textContent;
+            button.textContent = '保存中…';
+            try {
+                const res = await actions.updateFact(currentChatId, factId, patch);
+                if (res && res.ok === false) {
+                    const reasonMsg = res.reason === 'empty_content'
+                        ? '记忆内容不能为空'
+                        : res.reason === 'backfill_running'
+                            ? '回填期间不能编辑记忆，请等待当前任务完成'
+                            : res.reason === 'invalid_chat'
+                                ? '当前聊天已切换，请刷新后重试'
+                                : res.reason === 'not_found'
+                                    ? '该条记忆不存在或已被删除'
+                                    : (res.message || '保存记忆修改失败');
+                    throw new Error(reasonMsg);
+                }
+                editingFactId = '';
+                editingFactDraft = null;
+                setNotice('✓ 已保存记忆与转跳词', 'ok');
+                refreshMemoryPanel();
+            } catch (err) {
+                setNotice(err?.message || String(err), 'error', 0);
+            } finally {
+                if (button.isConnected) {
+                    button.disabled = false;
+                    button.textContent = prevLabel;
+                }
+            }
             return;
         }
         if (action === 'setFilter') {
@@ -1852,11 +2089,19 @@ async function handleClick(event) {
             if (!npcId || npcId === '__ALL__') return;
             if (!factId || !actions?.revokeNpcFact) return;
             await actions.revokeNpcFact(npcId, factId);
+            if (editingFactId === factId) {
+                editingFactId = '';
+                editingFactDraft = null;
+            }
             setNotice(`✓ 已让「${npcId}」忘却该条记忆`, 'ok');
         } else if (action === 'deleteFact') {
             const factId = button.dataset.factId;
             if (!factId || !actions?.deleteFact) return;
             await actions.deleteFact(factId);
+            if (editingFactId === factId) {
+                editingFactId = '';
+                editingFactDraft = null;
+            }
             setNotice('✓ 已删除该条记忆', 'ok');
         } else if (action === 'previewFloor') {
             const panelNode = root();
@@ -1951,6 +2196,8 @@ function bindPanel() {
     const panel = root();
         if (target.matches('[data-wb="npcSelect"]')) {
             selectedNpcId = target.value;
+            editingFactId = '';
+            editingFactDraft = null;
             renderWorkbench(actions?.getState?.());
             return;
         }
@@ -2071,6 +2318,22 @@ function bindPanel() {
             renderWorkbench(actions?.getState?.(), { listOnly: true });
             return;
         }
+        const editorBox = target.closest('.eg-fact-editor');
+        if (editorBox) {
+            const fId = editorBox.dataset.factId || editingFactId;
+            if (fId) {
+                editingFactDraft = {
+                    factId: fId,
+                    content: String(editorBox.querySelector('[data-role="edit-content"]')?.value ?? ''),
+                    distortedContent: editorBox.querySelector('[data-role="edit-distorted"]')
+                        ? String(editorBox.querySelector('[data-role="edit-distorted"]')?.value ?? '')
+                        : undefined,
+                    entities: String(editorBox.querySelector('[data-role="edit-entities"]')?.value ?? ''),
+                    keywords: String(editorBox.querySelector('[data-role="edit-keywords"]')?.value ?? '')
+                };
+            }
+            return;
+        }
         const api = target.closest('.egm-api');
         if (!api) return;
         const kind = api.dataset.api;
@@ -2125,7 +2388,53 @@ function bindPanel() {
 
 let activePopup = null;
 let viewportCleanup = null;
-const DEFAULT_TRUE_SWITCHES = new Set(['maskAbsentHistory', 'autoHideCoveredFloors', 'showHaroFab', 'inlineConsolidateEnabled']);
+const DEFAULT_TRUE_SWITCHES = new Set(['maskAbsentHistory', 'autoHideCoveredFloors', 'showHaroFab', 'statusBarEnabled', 'inlineConsolidateEnabled']);
+
+function syncPanelFromSettings(panel, s = {}) {
+    if (!panel) return;
+    const recentWindowVal = String(Number(s.recentWindowSize) || 16);
+    panel.querySelectorAll('[data-state="recentWindow"]').forEach(el => {
+        el.textContent = recentWindowVal;
+    });
+
+    const syncField = (name, value, isCheckbox = false) => {
+        const el = panel.querySelector(`[data-config-field="${name}"]`);
+        if (!el || document.activeElement === el) return;
+        if (isCheckbox) el.checked = Boolean(value);
+        else el.value = String(value ?? '');
+    };
+    const speakerMode = s.speakerMode || 'follow';
+    syncField('speakerMode', speakerMode);
+    syncField('activeSpeaker', s.activeSpeaker || '');
+    const activeSpeakerField = panel.querySelector('[data-config="activeSpeaker"]');
+    if (activeSpeakerField) activeSpeakerField.hidden = speakerMode !== 'manual';
+    syncField('isolationMode', s.isolationMode || 'cache_friendly');
+    syncField('recentWindowSize', Number(s.recentWindowSize) || 16);
+    syncField('topK', Number(s.topK) || 8);
+    syncField('maxPromptChars', Number(s.maxPromptChars) || 3200);
+    const rawSyncBatchTokens = Number(s.backfillBatchTokens);
+    syncField('backfillBatchTokens', Number.isFinite(rawSyncBatchTokens) && rawSyncBatchTokens > 0
+        ? Math.min(200000, Math.max(1500, Math.round(rawSyncBatchTokens)))
+        : 0);
+    syncField('maskAbsentHistory', s.maskAbsentHistory !== false, true);
+    syncField('hideUnresolvedLedger', Boolean(s.hideUnresolvedLedger), true);
+    syncField('autoHideCoveredFloors', s.autoHideCoveredFloors !== false, true);
+    syncField('showHaroFab', s.showHaroFab !== false, true);
+    syncField('statusBarEnabled', s.statusBarEnabled !== false, true);
+    syncField('skipRefusedSources', Boolean(s.skipRefusedSources), true);
+    syncField('inlineConsolidateEnabled', s.inlineConsolidateEnabled !== false, true);
+    panel.querySelectorAll('.eg-switch[data-field]').forEach(sw => {
+        const field = sw.dataset.field;
+        if (!field) return;
+        const isOn = field in s ? Boolean(s[field]) : DEFAULT_TRUE_SWITCHES.has(field);
+        sw.classList.toggle('on', isOn);
+        sw.setAttribute?.('aria-checked', String(isOn));
+    });
+    syncField('includeTags', s.includeTags || '');
+    syncField('includeRegex', s.includeRegex || '');
+    syncField('excludeTags', s.excludeTags || '');
+    syncField('excludeRegex', s.excludeRegex || '');
+}
 
 function runViewportCleanup() {
     if (typeof viewportCleanup === 'function') {
@@ -2179,43 +2488,7 @@ export function refreshMemoryPanel() {
     if (backendSyncNode) backendSyncNode.textContent = `酒馆后端同步状态：${formatBackendSyncText(inspector)}`;
 
     const s = state.settings || {};
-    const recentWindowVal = String(Number(s.recentWindowSize) || 16);
-    panel.querySelectorAll('[data-state="recentWindow"]').forEach(el => {
-        el.textContent = recentWindowVal;
-    });
-
-    const syncField = (name, value, isCheckbox = false) => {
-        const el = panel.querySelector(`[data-config-field="${name}"]`);
-        if (!el || document.activeElement === el) return;
-        if (isCheckbox) el.checked = Boolean(value);
-        else el.value = String(value ?? '');
-    };
-    const speakerMode = s.speakerMode || 'follow';
-    syncField('speakerMode', speakerMode);
-    syncField('activeSpeaker', s.activeSpeaker || '');
-    const activeSpeakerField = panel.querySelector('[data-config="activeSpeaker"]');
-    if (activeSpeakerField) activeSpeakerField.hidden = speakerMode !== 'manual';
-    syncField('isolationMode', s.isolationMode || 'strict');
-    syncField('recentWindowSize', Number(s.recentWindowSize) || 16);
-    syncField('topK', Number(s.topK) || 8);
-    syncField('maxPromptChars', Number(s.maxPromptChars) || 3200);
-    const rawSyncBatchTokens = Number(s.backfillBatchTokens);
-    syncField('backfillBatchTokens', Number.isFinite(rawSyncBatchTokens) && rawSyncBatchTokens > 0
-        ? Math.min(200000, Math.max(1500, Math.round(rawSyncBatchTokens)))
-        : 0);
-    syncField('maskAbsentHistory', s.maskAbsentHistory !== false, true);
-    syncField('hideUnresolvedLedger', Boolean(s.hideUnresolvedLedger), true);
-    syncField('autoHideCoveredFloors', s.autoHideCoveredFloors !== false, true);
-    syncField('showHaroFab', s.showHaroFab !== false, true);
-    syncField('skipRefusedSources', Boolean(s.skipRefusedSources), true);
-    syncField('inlineConsolidateEnabled', s.inlineConsolidateEnabled !== false, true);
-    panel.querySelectorAll('.eg-switch[data-field]').forEach(sw => {
-        const field = sw.dataset.field;
-        if (!field) return;
-        const isOn = field in s ? Boolean(s[field]) : DEFAULT_TRUE_SWITCHES.has(field);
-        sw.classList.toggle('on', isOn);
-        sw.setAttribute?.('aria-checked', String(isOn));
-    });
+    syncPanelFromSettings(panel, s);
 
     const applyConsolidationPreview = (p) => {
         if (root() && root() !== panel) return;
@@ -2275,10 +2548,6 @@ export function refreshMemoryPanel() {
     panel.querySelectorAll('[data-action="runEpisodeConsolidation"]').forEach((btn) => {
         btn.disabled = !state.hasChat || Boolean(state.running);
     });
-    syncField('includeTags', s.includeTags || '');
-    syncField('includeRegex', s.includeRegex || '');
-    syncField('excludeTags', s.excludeTags || '');
-    syncField('excludeRegex', s.excludeRegex || '');
     const prefixInput = panel.querySelector('[data-api="summary"] [data-field="customSystemPrefix"]');
     if (prefixInput && document.activeElement !== prefixInput && !apiDirty.summary) {
         prefixInput.value = String(state.summaryApi?.customSystemPrefix || '');
@@ -2370,11 +2639,17 @@ export function toggleMemoryCenter(initialTab = 'memories') {
     return openMemoryCenter(initialTab);
 }
 
-export function openMemoryCenter(initialTab = 'memories') {
+export function openMemoryCenter(initialTab = 'memories', options = {}) {
     if (!actions?.getState) return false;
     activeTab = VALID_TABS.has(initialTab) ? initialTab : 'memories';
+    const targetNpcId = typeof options?.npcId === 'string' && options.npcId.trim() ? options.npcId.trim() : '';
     if (isOpen()) {
         activePopup = popup;
+        if (targetNpcId) {
+            selectedNpcId = targetNpcId;
+            editingFactId = '';
+            editingFactDraft = null;
+        }
         switchTab(activeTab);
         refreshMemoryPanel();
         actions?.onPanelStateChange?.(true);
@@ -2387,11 +2662,13 @@ export function openMemoryCenter(initialTab = 'memories') {
     }
     apiDirty = { summary: false, vector: false };
     pendingMetaSave = null;
-    selectedNpcId = '';
+    selectedNpcId = targetNpcId;
     npcSearchQuery = '';
     npcSortMode = 'active';
     memorySearchQuery = '';
     memoryFilter = 'all';
+    editingFactId = '';
+    editingFactDraft = null;
     seedPreview = null;
     mergeDraft = null;
     mergePreview = null;
@@ -2421,6 +2698,8 @@ export function openMemoryCenter(initialTab = 'memories') {
             seedPreview = null;
             mergeDraft = null;
             mergePreview = null;
+            editingFactId = '';
+            editingFactDraft = null;
             mergePreviewSeq++;
             popup = null;
             activePopup = null;

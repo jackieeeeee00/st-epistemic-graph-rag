@@ -464,22 +464,40 @@ for (const absentUserFloor of [3, 5, 7]) {
         `手动锁定神崎莲视角时，第 ${absentUserFloor} 楼不在场已覆盖 User 楼层应正常隔离`
     );
 }
-const sanitizedManualRen = graphInstance.sanitizeChatHistoryForNpc(
+const sanitizedManualRenStrict = graphInstance.sanitizeChatHistoryForNpc(
+    context.chat.map(m => ({ ...m })),
+    '神崎莲',
+    16,
+    { originalChat: context.chat, isolationMode: 'strict' }
+);
+assert.equal(
+    sanitizedManualRenStrict[1].mes,
+    rawChat[1].mes,
+    'sanitizeChatHistoryForNpc 严格模式下，在场的第 1 楼已覆盖 User 楼层必须保留原文'
+);
+for (const absentUserFloor of [3, 5, 7]) {
+    assert.match(
+        sanitizedManualRenStrict[absentUserFloor].mes,
+        new RegExp(`第${absentUserFloor}楼历史隔离：该事件发生时 神崎莲 不在场`),
+        `sanitizeChatHistoryForNpc 严格模式下，第 ${absentUserFloor} 楼不在场已覆盖 User 楼层必须被隔离`
+    );
+}
+const sanitizedManualRenDefault = graphInstance.sanitizeChatHistoryForNpc(
     context.chat.map(m => ({ ...m })),
     '神崎莲',
     16,
     { originalChat: context.chat }
 );
 assert.equal(
-    sanitizedManualRen[1].mes,
+    sanitizedManualRenDefault[1].mes,
     rawChat[1].mes,
-    'sanitizeChatHistoryForNpc 直接调用时，在场的第 1 楼已覆盖 User 楼层必须保留原文'
+    'sanitizeChatHistoryForNpc 默认模式下，在场的第 1 楼已覆盖 User 楼层保留原文'
 );
 for (const absentUserFloor of [3, 5, 7]) {
-    assert.match(
-        sanitizedManualRen[absentUserFloor].mes,
-        new RegExp(`第${absentUserFloor}楼历史隔离：该事件发生时 神崎莲 不在场`),
-        `sanitizeChatHistoryForNpc 直接调用时，第 ${absentUserFloor} 楼不在场已覆盖 User 楼层必须被隔离`
+    assert.equal(
+        sanitizedManualRenDefault[absentUserFloor].mes,
+        rawChat[absentUserFloor].mes,
+        `sanitizeChatHistoryForNpc 默认 cache_friendly 模式下，第 ${absentUserFloor} 楼不在场已覆盖 User 楼层在近期窗口内保留原文`
     );
 }
 settings['st-epistemic-graph-rag'].speakerMode = 'follow';

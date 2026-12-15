@@ -37,8 +37,10 @@ for (const [ability, cue, meaning] of [
     assert.deepEqual(await ids(distracted), []);
     assert.deepEqual(await ids(absent), []);
     const raw = [{ mes_id: 4, mes: '旁白：' + meaning }, { is_user: true, mes: '你听见了什么？' }];
-    const outgoing = g.sanitizeChatHistoryForNpc(raw, novice);
-    assert.ok(outgoing[0].mes.includes(cue) && !outgoing[0].mes.includes(meaning));
+    const outgoingStrict = g.sanitizeChatHistoryForNpc(raw, novice, 16, { isolationMode: 'strict' });
+    assert.ok(outgoingStrict[0].mes.includes(cue) && !outgoingStrict[0].mes.includes(meaning));
+    const outgoingDefault = g.sanitizeChatHistoryForNpc(raw, novice);
+    assert.ok(outgoingDefault[0].mes.includes(meaning), '默认缓存优先模式下近期窗口保留原文');
     assert.equal(raw[0].mes, '旁白：' + meaning);
     assert.equal(g.grantKnowledge(infer(novice, 'ordinary', 'missing')), false);
     assert.equal(g.grantKnowledge({ ...infer(expert, 'ordinary', 'cue'), learnedAtMsg: 3 }), false);

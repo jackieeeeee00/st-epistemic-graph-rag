@@ -184,6 +184,50 @@ function remapRefArray(arr, remapFn) {
     return out;
 }
 
+export const STATUS_FIELDS = ['location', 'state', 'mood', 'outfit', 'goal'];
+
+function cloneStatusOverrideFieldMap(fieldMap) {
+    const out = {};
+    if (!fieldMap || typeof fieldMap !== 'object') return out;
+    for (const field of STATUS_FIELDS) {
+        const ov = fieldMap[field];
+        if (!ov || typeof ov !== 'object') continue;
+        if (typeof ov.value !== 'string') continue;
+        const floor = Number.isFinite(Number(ov.floor)) ? Math.max(0, Math.floor(Number(ov.floor))) : 0;
+        out[field] = {
+            value: ov.value.trim().slice(0, 60),
+            floor
+        };
+    }
+    return out;
+}
+
+function normalizeTagInputList(input) {
+    const rawItems = Array.isArray(input)
+        ? input.flatMap(item => (typeof item === 'string' ? item.split(/[,，、;；\r\n]+/) : []))
+        : (typeof input === 'string' ? input.split(/[,，、;；\r\n]+/) : []);
+    const seen = new Set();
+    const out = [];
+    for (const raw of rawItems) {
+        const trimmed = raw.trim();
+        if (!trimmed || seen.has(trimmed)) continue;
+        seen.add(trimmed);
+        out.push(trimmed);
+    }
+    return out;
+}
+
+function eventHasNpcRef(ev, isRefFn) {
+    if (!ev || typeof ev !== 'object') return false;
+    if (Array.isArray(ev.participants) && ev.participants.some(isRefFn)) return true;
+    if (Array.isArray(ev.userMsgPresent) && ev.userMsgPresent.some(isRefFn)) return true;
+    if (isRefFn(ev.worldbookSeed?.subject)) return true;
+    if (Array.isArray(ev.worldbookSeed?.knowers) && ev.worldbookSeed.knowers.some(isRefFn)) return true;
+    if (ev.statusDelta && typeof ev.statusDelta === 'object' && Object.keys(ev.statusDelta).some(isRefFn)) return true;
+    if (Array.isArray(ev.relationDelta) && ev.relationDelta.some(r => r && (isRefFn(r.from) || isRefFn(r.to)))) return true;
+    return false;
+}
+
 function remapEventRecord(ev, remapFn) {
     if (!ev || typeof ev !== 'object') return ev;
     const next = {
@@ -202,6 +246,59 @@ function remapEventRecord(ev, remapFn) {
                 ? { knowers: remapRefArray(ev.worldbookSeed.knowers, remapFn) }
                 : {})
         };
+    }
+    if (ev.statusDelta && typeof ev.statusDelta === 'object') {
+        const nextStatus = {};
+        const entries = Object.entries(ev.statusDelta);
+        for (const pass of [0, 1]) {
+            for (const [rawKey, fields] of entries) {
+                if (!fields || typeof fields !== 'object') continue;
+                const mappedKey = typeof rawKey === 'string' ? remapFn(rawKey) : rawKey;
+                if (typeof mappedKey !== 'string' || !mappedKey.trim()) continue;
+                const cleanKey = mappedKey.trim();
+                const isNative = cleanKey === rawKey;
+                if ((pass === 0 && isNative) || (pass === 1 && !isNative)) continue;
+                for (const f of STATUS_FIELDS) {
+                    if (typeof fields[f] === 'string') {
+                        if (!nextStatus[cleanKey]) nextStatus[cleanKey] = {};
+                        nextStatus[cleanKey][f] = fields[f].trim().slice(0, 60);
+                    }
+                }
+            }
+        }
+        if (Object.keys(nextStatus).length > 0) {
+            next.statusDelta = nextStatus;
+        } else {
+            delete next.statusDelta;
+        }
+    }
+    if (Array.isArray(ev.relationDelta)) {
+        const relMap = new Map();
+        for (const rel of ev.relationDelta) {
+            if (!rel || typeof rel !== 'object') continue;
+            const rawFrom = typeof rel.from === 'string' ? rel.from.trim() : '';
+            const rawTo = typeof rel.to === 'string' ? rel.to.trim() : '';
+            if (!rawFrom || !rawTo) continue;
+            const mappedFrom = remapFn(rawFrom);
+            const mappedTo = remapFn(rawTo);
+            if (typeof mappedFrom !== 'string' || typeof mappedTo !== 'string') continue;
+            const cleanFrom = mappedFrom.trim();
+            const cleanTo = mappedTo.trim();
+            if (!cleanFrom || !cleanTo || cleanFrom === cleanTo) continue;
+            const label = typeof rel.label === 'string' ? rel.label.trim().slice(0, 60) : '';
+            const key = `${cleanFrom}\u0000${cleanTo}`;
+            const isNative = cleanFrom === rawFrom && cleanTo === rawTo;
+            const existing = relMap.get(key);
+            if (!existing || isNative || !existing._isNative) {
+                relMap.set(key, { from: cleanFrom, to: cleanTo, label, _isNative: isNative });
+            }
+        }
+        const nextRels = Array.from(relMap.values()).map(({ from, to, label }) => ({ from, to, label }));
+        if (nextRels.length > 0) {
+            next.relationDelta = nextRels;
+        } else {
+            delete next.relationDelta;
+        }
     }
     return next;
 }
@@ -511,6 +608,7 @@ export class LongTermEpistemicGraph {
         this.factSeq = 0;                  // 单调递增短编号序列
         this.swipeBranches = new Map();    // Map<floorIndex, Map<swipeId, Snapshot>> (最多保留最近 3 个楼层)
         this.timeAnchor = null;            // { baseLabel, baseFloor, currentLabel, currentFloor, autoCreated }
+        this.statusOverrides = new Map();  // npcId -> { [field]: { value: string, floor: number } }
         this.consolidationCooldownKeys = new Set();
         this.consolidationAttempts = new Map();
     }
@@ -704,6 +802,139 @@ export class LongTermEpistemicGraph {
         return true;
     }
 
+    /**
+     * 原子记忆与转跳关键词/失真认知边编辑 API
+     */
+    updateFact(factId, patch = {}) {
+        const fact = this.facts.get(factId) || this.resolveFactRef(factId);
+        if (!fact) {
+            return { ok: false, reason: 'not_found' };
+        }
+        const targetFactId = fact.id;
+        const safePatch = patch && typeof patch === 'object' ? patch : {};
+        const oldFactEntities = Array.isArray(fact.entities) ? [...fact.entities] : [];
+        const oldFactKeywords = Array.isArray(fact.keywords) ? [...fact.keywords] : [];
+
+        let nextContent = null;
+        if (Object.prototype.hasOwnProperty.call(safePatch, 'content') && safePatch.content !== undefined) {
+            nextContent = typeof safePatch.content === 'string' ? safePatch.content.trim() : '';
+            if (!nextContent) {
+                return { ok: false, reason: 'empty_content' };
+            }
+        }
+
+        let contentChanged = false;
+        if (nextContent !== null && nextContent !== fact.content) {
+            fact.content = nextContent;
+            fact.embedding = null;
+            fact.embeddingSpace = null;
+            contentChanged = true;
+        }
+
+        if (Object.prototype.hasOwnProperty.call(safePatch, 'entities') && safePatch.entities !== undefined) {
+            const rawEntities = normalizeTagInputList(safePatch.entities);
+            const seenEnts = new Set();
+            const normalizedEntities = [];
+            for (const item of rawEntities) {
+                const resolved = this.resolveNpcId(item);
+                const finalEnt = this.npcs.has(resolved) ? resolved : item;
+                if (finalEnt && !seenEnts.has(finalEnt)) {
+                    seenEnts.add(finalEnt);
+                    normalizedEntities.push(finalEnt);
+                }
+            }
+            fact.entities = normalizedEntities;
+        }
+
+        if (Object.prototype.hasOwnProperty.call(safePatch, 'keywords') && safePatch.keywords !== undefined) {
+            fact.keywords = normalizeTagInputList(safePatch.keywords);
+        }
+
+        if (Object.prototype.hasOwnProperty.call(safePatch, 'isCore') && safePatch.isCore !== undefined && !fact.isEpisode) {
+            this.setFactCore(targetFactId, Boolean(safePatch.isCore));
+        }
+
+        if (Object.prototype.hasOwnProperty.call(safePatch, 'isSecret') && safePatch.isSecret !== undefined) {
+            fact.isSecret = Boolean(safePatch.isSecret);
+        }
+
+        let distortedChanged = false;
+        if (
+            typeof safePatch.npcId === 'string' &&
+            safePatch.npcId.trim() &&
+            Object.prototype.hasOwnProperty.call(safePatch, 'distortedContent') &&
+            safePatch.distortedContent !== undefined
+        ) {
+            const resolvedNpc = this.resolveNpcId(safePatch.npcId.trim());
+            const edge = this.knowledgeEdges.get(resolvedNpc)?.get(targetFactId);
+            if (edge) {
+                const trimmed = typeof safePatch.distortedContent === 'string' ? safePatch.distortedContent.trim() : '';
+                const nextDistorted = trimmed || null;
+                if (edge.distortedContent !== nextDistorted) {
+                    distortedChanged = true;
+                }
+                edge.distortedContent = nextDistorted;
+                edge.distortedEmbedding = null;
+                edge.distortedEmbeddingSpace = null;
+                delete edge._termsCache;
+            }
+        }
+
+        delete fact._termsCache;
+
+        let parentUpdated = false;
+        if (fact.consolidatedInto) {
+            const parent = this.facts.get(fact.consolidatedInto);
+            if (parent && parent.isEpisode) {
+                const nextChildEntities = Array.isArray(fact.entities) ? fact.entities : [];
+                const nextChildKeywords = Array.isArray(fact.keywords) ? fact.keywords : [];
+                const nextChildEntSet = new Set(nextChildEntities);
+                const nextChildKwSet = new Set(nextChildKeywords);
+
+                const siblingEntSet = new Set();
+                const siblingKwSet = new Set();
+                const childIds = Array.isArray(parent.childFactIds) ? parent.childFactIds : [];
+                for (const cid of childIds) {
+                    if (cid === targetFactId) continue;
+                    const sib = this.facts.get(cid);
+                    if (!sib) continue;
+                    if (Array.isArray(sib.entities)) {
+                        for (const e of sib.entities) siblingEntSet.add(e);
+                    }
+                    if (Array.isArray(sib.keywords)) {
+                        for (const k of sib.keywords) siblingKwSet.add(k);
+                    }
+                }
+
+                const removedEntities = new Set(
+                    oldFactEntities.filter(e => !nextChildEntSet.has(e) && !siblingEntSet.has(e))
+                );
+                const removedKeywords = new Set(
+                    oldFactKeywords.filter(k => !nextChildKwSet.has(k) && !siblingKwSet.has(k))
+                );
+
+                const prevEntities = (Array.isArray(parent.entities) ? parent.entities : [])
+                    .filter(e => !removedEntities.has(e));
+                const prevKeywords = (Array.isArray(parent.keywords) ? parent.keywords : [])
+                    .filter(k => !removedKeywords.has(k));
+
+                parent.entities = [...new Set([...prevEntities, ...nextChildEntities])];
+                parent.keywords = [...new Set([...prevKeywords, ...nextChildKeywords])];
+                delete parent._termsCache;
+                parentUpdated = true;
+            }
+        }
+
+        this.rebuildDerivedIndexes();
+        return {
+            ok: true,
+            fact,
+            contentChanged,
+            distortedChanged,
+            parentUpdated
+        };
+    }
+
     setAbilities(npcId, values) {
         const abilities = abilityNames(values);
         const resolved = this.ensureNpc(npcId);
@@ -852,11 +1083,7 @@ export class LongTermEpistemicGraph {
 
         let affectedEventCount = 0;
         for (const ev of this.events.values()) {
-            const hit = (Array.isArray(ev.participants) && ev.participants.some(isSourceRef)) ||
-                (Array.isArray(ev.userMsgPresent) && ev.userMsgPresent.some(isSourceRef)) ||
-                isSourceRef(ev.worldbookSeed?.subject) ||
-                (Array.isArray(ev.worldbookSeed?.knowers) && ev.worldbookSeed.knowers.some(isSourceRef));
-            if (hit) affectedEventCount++;
+            if (eventHasNpcRef(ev, isSourceRef)) affectedEventCount++;
         }
 
         let affectedFactCount = 0;
@@ -883,10 +1110,7 @@ export class LongTermEpistemicGraph {
         for (const branchMap of this.swipeBranches.values()) {
             for (const snap of branchMap.values()) {
                 const hit = (Array.isArray(snap.events) && snap.events.some(([, ev]) =>
-                    (Array.isArray(ev?.participants) && ev.participants.some(isSourceRef)) ||
-                    (Array.isArray(ev?.userMsgPresent) && ev.userMsgPresent.some(isSourceRef)) ||
-                    isSourceRef(ev?.worldbookSeed?.subject) ||
-                    (Array.isArray(ev?.worldbookSeed?.knowers) && ev.worldbookSeed.knowers.some(isSourceRef))
+                    eventHasNpcRef(ev, isSourceRef)
                 )) ||
                 (Array.isArray(snap.facts) && snap.facts.some(([, fact]) =>
                     Array.isArray(fact?.entities) && fact.entities.some(isSourceRef)
@@ -991,14 +1215,34 @@ export class LongTermEpistemicGraph {
             if (changed) this.knowledgeEdges.set(otherNpcId, nextOtherEdges);
         }
 
-        // 3. 迁移事件参与者、userMsgPresent、worldbookSeed
+        // 3. 迁移事件参与者、userMsgPresent、worldbookSeed、statusDelta、relationDelta
         for (const [evId, ev] of this.events) {
-            const needsUpdate = (Array.isArray(ev.participants) && ev.participants.some(isSourceRef)) ||
-                (Array.isArray(ev.userMsgPresent) && ev.userMsgPresent.some(isSourceRef)) ||
-                isSourceRef(ev.worldbookSeed?.subject) ||
-                (Array.isArray(ev.worldbookSeed?.knowers) && ev.worldbookSeed.knowers.some(isSourceRef));
-            if (needsUpdate) {
+            if (eventHasNpcRef(ev, isSourceRef)) {
                 this.events.set(evId, remapEventRecord(ev, remapRef));
+            }
+        }
+
+        // 3b. 迁移手工状态覆写表 statusOverrides（冲突时保留 floor 更高者）
+        for (const [key, srcFieldMap] of [...this.statusOverrides.entries()]) {
+            if (!isSourceRef(key)) continue;
+            this.statusOverrides.delete(key);
+            if (!srcFieldMap || typeof srcFieldMap !== 'object') continue;
+            const targetFieldMap = { ...(this.statusOverrides.get(targetId) || {}) };
+            for (const field of STATUS_FIELDS) {
+                const srcOv = srcFieldMap[field];
+                if (!srcOv || typeof srcOv !== 'object' || typeof srcOv.value !== 'string') continue;
+                const srcFloor = Number.isFinite(Number(srcOv.floor)) ? Number(srcOv.floor) : 0;
+                const existingOv = targetFieldMap[field];
+                const existingFloor = existingOv && Number.isFinite(Number(existingOv.floor)) ? Number(existingOv.floor) : -Infinity;
+                if (!existingOv || srcFloor > existingFloor) {
+                    targetFieldMap[field] = {
+                        value: srcOv.value.trim().slice(0, 60),
+                        floor: srcFloor
+                    };
+                }
+            }
+            if (Object.keys(targetFieldMap).length > 0) {
+                this.statusOverrides.set(targetId, targetFieldMap);
             }
         }
 
@@ -1090,7 +1334,10 @@ export class LongTermEpistemicGraph {
     /**
      * 录入客观事件与拆解后的原子事实切片（原子预校验 + 批量向量化）
      */
-    async ingestEvent({ event, facts = [], epistemicGrants = [] }, options = {}) {
+    async ingestEvent(
+        { event, facts = [], epistemicGrants = [], status = null, statusDelta = null, relations = null, relationDelta = null },
+        options = {}
+    ) {
         const validFacts = [];
         for (const f of facts) {
             if (!f || typeof f.id !== 'string' || !f.id.trim() || typeof f.content !== 'string' || !f.content.trim()) {
@@ -1128,22 +1375,160 @@ export class LongTermEpistemicGraph {
             }
         }
 
-        const expandedParticipants = Array.isArray(event.participants)
-            ? this.expandParticipants(event.participants)
-            : event.participants;
+        const {
+            status: evStatus,
+            statusDelta: evStatusDelta,
+            relations: evRelations,
+            relationDelta: evRelationDelta,
+            ...restEvent
+        } = event || {};
+        const rawStatusInput = statusDelta ?? status ?? evStatusDelta ?? evStatus ?? null;
+        const rawRelationInput = relationDelta ?? relations ?? evRelationDelta ?? evRelations ?? null;
 
-        const coveredPairFloors = Array.isArray(event.coveredPairFloors)
-            ? [...new Set(event.coveredPairFloors.filter(idx => Number.isInteger(idx) && idx >= 0))].sort((a, b) => a - b)
+        const isFiltered = typeof options?.isFilteredCardTitle === 'function' ? options.isFilteredCardTitle : null;
+        const isBlockedNpcName = (name) => {
+            if (typeof name !== 'string' || !name.trim()) return true;
+            const trimmed = name.trim();
+            if (isFiltered && isFiltered(trimmed)) return true;
+            const resolved = this.resolveNpcId(trimmed);
+            if (typeof resolved !== 'string' || !resolved.trim()) return true;
+            if (isFiltered && isFiltered(resolved)) return true;
+            return false;
+        };
+
+        const expandedParticipants = Array.isArray(restEvent.participants)
+            ? this.expandParticipants(restEvent.participants)
+            : restEvent.participants;
+
+        const coveredPairFloors = Array.isArray(restEvent.coveredPairFloors)
+            ? [...new Set(restEvent.coveredPairFloors.filter(idx => Number.isInteger(idx) && idx >= 0))].sort((a, b) => a - b)
             : null;
         const eventRecord = {
-            ...event,
+            ...restEvent,
             participants: expandedParticipants,
-            floorStamp: event.floorStamp ?? null,
-            userMsgPresent: Array.isArray(event.userMsgPresent)
-                ? this.expandParticipants(event.userMsgPresent, expandedParticipants)
+            floorStamp: restEvent.floorStamp ?? null,
+            userMsgPresent: Array.isArray(restEvent.userMsgPresent)
+                ? this.expandParticipants(restEvent.userMsgPresent, expandedParticipants)
                 : null,
             ...(coveredPairFloors ? { coveredPairFloors } : {})
         };
+
+        // 入库清洗与防模型全量复读剪枝
+        if (rawStatusInput || rawRelationInput) {
+            const msgId = Number.isFinite(Number(eventRecord.messageId)) ? Number(eventRecord.messageId) : 0;
+            const priorSnap = this.getEffectiveStatusSnapshot({ upToFloor: msgId - 1 });
+            const priorStatusByNpc = new Map();
+            for (const npc of priorSnap.npcs) {
+                priorStatusByNpc.set(npc.id, npc);
+            }
+            const priorRelByKey = new Map();
+            for (const rel of priorSnap.relations) {
+                priorRelByKey.set(`${rel.from}\u0000${rel.to}`, rel.label);
+            }
+
+            if (rawStatusInput) {
+                const rawStatusEntries = [];
+                if (Array.isArray(rawStatusInput)) {
+                    for (const item of rawStatusInput) {
+                        if (!item || typeof item !== 'object') continue;
+                        const rawName = item.npcId ?? item.npc ?? item.name ?? item.id;
+                        if (typeof rawName === 'string' && rawName.trim()) {
+                            rawStatusEntries.push([rawName, item]);
+                        }
+                    }
+                } else if (typeof rawStatusInput === 'object') {
+                    for (const [rawName, fieldsObj] of Object.entries(rawStatusInput)) {
+                        if (fieldsObj && typeof fieldsObj === 'object') {
+                            rawStatusEntries.push([rawName, fieldsObj]);
+                        }
+                    }
+                }
+
+                const candidateByNpc = new Map();
+                for (const [rawName, fieldsObj] of rawStatusEntries) {
+                    if (isBlockedNpcName(rawName)) continue;
+                    const npcId = this.resolveNpcId(rawName.trim());
+                    let bucket = candidateByNpc.get(npcId);
+                    for (const field of STATUS_FIELDS) {
+                        if (!Object.prototype.hasOwnProperty.call(fieldsObj, field) || fieldsObj[field] === undefined) {
+                            continue;
+                        }
+                        const rawVal = fieldsObj[field];
+                        let cleanVal;
+                        if (rawVal === null || rawVal === '') {
+                            cleanVal = '';
+                        } else if (typeof rawVal === 'string') {
+                            cleanVal = rawVal.trim().slice(0, 60);
+                        } else {
+                            continue;
+                        }
+                        if (!bucket) {
+                            bucket = {};
+                            candidateByNpc.set(npcId, bucket);
+                        }
+                        bucket[field] = cleanVal;
+                    }
+                }
+
+                const prunedStatusDelta = {};
+                for (const [npcId, bucket] of candidateByNpc) {
+                    const priorNpc = priorStatusByNpc.get(npcId);
+                    const npcDelta = {};
+                    for (const field of STATUS_FIELDS) {
+                        if (!Object.prototype.hasOwnProperty.call(bucket, field)) continue;
+                        const nextVal = bucket[field];
+                        const prevVal = priorNpc ? (priorNpc[field] || '') : '';
+                        if (nextVal === prevVal) continue;
+                        npcDelta[field] = nextVal;
+                    }
+                    if (Object.keys(npcDelta).length > 0) {
+                        prunedStatusDelta[npcId] = npcDelta;
+                        if (typeof eventRecord.messageId === 'number' && eventRecord.messageId >= 0) {
+                            this.ensureNpc(npcId);
+                        }
+                    }
+                }
+                if (Object.keys(prunedStatusDelta).length > 0) {
+                    eventRecord.statusDelta = prunedStatusDelta;
+                }
+            }
+
+            if (Array.isArray(rawRelationInput)) {
+                const candidateRelMap = new Map();
+                for (const item of rawRelationInput) {
+                    if (!item || typeof item !== 'object') continue;
+                    const rawFrom = typeof item.from === 'string' ? item.from.trim() : '';
+                    const rawTo = typeof item.to === 'string' ? item.to.trim() : '';
+                    if (isBlockedNpcName(rawFrom) || isBlockedNpcName(rawTo)) continue;
+                    const from = this.resolveNpcId(rawFrom);
+                    const to = this.resolveNpcId(rawTo);
+                    if (from === to) continue;
+                    let cleanLabel;
+                    if (item.label === null || item.label === undefined || item.label === '') {
+                        cleanLabel = '';
+                    } else if (typeof item.label === 'string') {
+                        cleanLabel = item.label.trim().slice(0, 60);
+                    } else {
+                        continue;
+                    }
+                    candidateRelMap.set(`${from}\u0000${to}`, { from, to, label: cleanLabel });
+                }
+
+                const prunedRelations = [];
+                for (const [key, rel] of candidateRelMap) {
+                    const prevLabel = priorRelByKey.get(key) || '';
+                    if (rel.label === prevLabel) continue;
+                    prunedRelations.push(rel);
+                    if (typeof eventRecord.messageId === 'number' && eventRecord.messageId >= 0) {
+                        this.ensureNpc(rel.from);
+                        this.ensureNpc(rel.to);
+                    }
+                }
+                if (prunedRelations.length > 0) {
+                    eventRecord.relationDelta = prunedRelations;
+                }
+            }
+        }
 
         this.events.set(eventRecord.id, eventRecord);
         if (typeof eventRecord.messageId === 'number' && Array.isArray(eventRecord.participants)) {
@@ -1307,6 +1692,339 @@ export class LongTermEpistemicGraph {
             this.timeAnchor.currentFloor = this.timeAnchor.baseFloor;
         }
         return this.timeAnchor;
+    }
+
+    _getMaxNonNegativeEventFloor() {
+        let maxFloor = 0;
+        for (const ev of this.events.values()) {
+            if (ev && !ev.worldbookSeed && Number.isFinite(ev.messageId) && ev.messageId >= 0) {
+                if (ev.messageId > maxFloor) maxFloor = ev.messageId;
+            }
+        }
+        return maxFloor;
+    }
+
+    setManualStatusOverride(npcId, field, value, floor = null) {
+        if (typeof field !== 'string' || !STATUS_FIELDS.includes(field)) {
+            return { ok: false, reason: 'invalid_field' };
+        }
+        const rawNpc = typeof npcId === 'string' ? npcId.trim() : '';
+        if (!rawNpc) {
+            return { ok: false, reason: 'invalid_npc' };
+        }
+        const resolvedNpc = this.ensureNpc(this.resolveNpcId(rawNpc));
+        const effectiveFloor = (floor !== null && floor !== undefined && Number.isFinite(Number(floor)))
+            ? Math.max(0, Math.floor(Number(floor)))
+            : this._getMaxNonNegativeEventFloor();
+        const cleanValue = value == null ? '' : String(value).trim().slice(0, 60);
+
+        const existing = this.statusOverrides.get(resolvedNpc) || {};
+        existing[field] = { value: cleanValue, floor: effectiveFloor };
+        this.statusOverrides.set(resolvedNpc, existing);
+
+        return {
+            ok: true,
+            npcId: resolvedNpc,
+            field,
+            value: cleanValue,
+            floor: effectiveFloor
+        };
+    }
+
+    clearManualStatusOverride(npcId, field = null) {
+        const rawNpc = typeof npcId === 'string' ? npcId.trim() : '';
+        if (!rawNpc) return false;
+        const resolvedNpc = this.resolveNpcId(rawNpc);
+        const existing = this.statusOverrides.get(resolvedNpc);
+        if (!existing) return false;
+
+        if (field === null || field === undefined || field === '') {
+            this.statusOverrides.delete(resolvedNpc);
+            return true;
+        }
+        if (Object.prototype.hasOwnProperty.call(existing, field)) {
+            delete existing[field];
+            if (Object.keys(existing).length === 0) {
+                this.statusOverrides.delete(resolvedNpc);
+            }
+            return true;
+        }
+        return false;
+    }
+
+    getEffectiveStatusSnapshot(options = {}) {
+        const upToFloor = (
+            options?.upToFloor !== undefined &&
+            options?.upToFloor !== null &&
+            Number.isFinite(Number(options.upToFloor))
+        )
+            ? Number(options.upToFloor)
+            : Infinity;
+
+        const sortedEvents = [];
+        for (const ev of this.events.values()) {
+            if (!ev || typeof ev !== 'object') continue;
+            if (ev.worldbookSeed) continue;
+            if (!Number.isFinite(ev.messageId) || ev.messageId < 0 || ev.messageId > upToFloor) continue;
+            sortedEvents.push(ev);
+        }
+        sortedEvents.sort((a, b) => a.messageId - b.messageId);
+
+        const maxFloor = sortedEvents.length > 0 ? sortedEvents[sortedEvents.length - 1].messageId : 0;
+
+        let location = '';
+        let latestEventStoryTime = '';
+        for (const ev of sortedEvents) {
+            if (typeof ev.location === 'string' && ev.location.trim()) {
+                location = ev.location.trim();
+            }
+            const normTs = normalizeStoryTime(ev.timestamp);
+            if (normTs) {
+                latestEventStoryTime = normTs;
+            }
+        }
+        const storyTime = this.timeAnchor?.currentLabel || latestEventStoryTime || '';
+
+        let rawPresentList = [];
+        const extScene = Array.isArray(options?.sceneParticipation)
+            ? options.sceneParticipation
+            : (options?.sceneParticipation instanceof Set
+                ? [...options.sceneParticipation]
+                : (Array.isArray(options?.sceneParticipation?.present)
+                    ? options.sceneParticipation.present
+                    : null));
+        if (extScene && extScene.length > 0) {
+            rawPresentList = extScene;
+        } else {
+            let bestPresenceFloor = -Infinity;
+            let bestPresenceSet = null;
+            for (const [msgId, set] of this.messagePresence.entries()) {
+                if (!Number.isFinite(msgId) || msgId < 0 || msgId > upToFloor) continue;
+                if (set && set.size > 0 && msgId > bestPresenceFloor) {
+                    bestPresenceFloor = msgId;
+                    bestPresenceSet = set;
+                }
+            }
+            if (bestPresenceSet) {
+                rawPresentList = [...bestPresenceSet];
+            } else {
+                for (let i = sortedEvents.length - 1; i >= 0; i--) {
+                    const pts = sortedEvents[i]?.participants;
+                    if (Array.isArray(pts) && pts.length > 0) {
+                        rawPresentList = pts;
+                        break;
+                    }
+                }
+            }
+        }
+
+        const presentNpcIds = [];
+        const presentSet = new Set();
+        for (const rawName of rawPresentList) {
+            if (typeof rawName !== 'string' || !rawName.trim()) continue;
+            const resolved = this.resolveNpcId(rawName.trim());
+            if (!resolved || this.isNpcArchived(resolved) || presentSet.has(resolved)) continue;
+            presentSet.add(resolved);
+            presentNpcIds.push(resolved);
+        }
+
+        const statusByNpc = new Map();
+        const fieldFloorByNpc = new Map();
+        const lastSeenByNpc = new Map();
+        const relationsMap = new Map();
+
+        const ensureNpcState = (npcId) => {
+            if (!statusByNpc.has(npcId)) {
+                statusByNpc.set(npcId, { location: '', state: '', mood: '', outfit: '', goal: '' });
+            }
+            if (!fieldFloorByNpc.has(npcId)) {
+                fieldFloorByNpc.set(npcId, { location: -1, state: -1, mood: -1, outfit: -1, goal: -1 });
+            }
+        };
+
+        for (const ev of sortedEvents) {
+            const floor = ev.messageId;
+            if (Array.isArray(ev.participants)) {
+                for (const p of ev.participants) {
+                    if (typeof p !== 'string' || !p.trim()) continue;
+                    const pid = this.resolveNpcId(p.trim());
+                    if (pid) {
+                        lastSeenByNpc.set(pid, Math.max(lastSeenByNpc.get(pid) ?? -1, floor));
+                    }
+                }
+            }
+            if (ev.statusDelta && typeof ev.statusDelta === 'object') {
+                for (const [rawNpc, deltaFields] of Object.entries(ev.statusDelta)) {
+                    if (!deltaFields || typeof deltaFields !== 'object') continue;
+                    if (typeof rawNpc !== 'string' || !rawNpc.trim()) continue;
+                    const npcId = this.resolveNpcId(rawNpc.trim());
+                    if (!npcId) continue;
+                    lastSeenByNpc.set(npcId, Math.max(lastSeenByNpc.get(npcId) ?? -1, floor));
+                    ensureNpcState(npcId);
+                    const st = statusByNpc.get(npcId);
+                    const ff = fieldFloorByNpc.get(npcId);
+                    for (const field of STATUS_FIELDS) {
+                        if (Object.prototype.hasOwnProperty.call(deltaFields, field) && typeof deltaFields[field] === 'string') {
+                            st[field] = deltaFields[field];
+                            ff[field] = floor;
+                        }
+                    }
+                }
+            }
+            if (Array.isArray(ev.relationDelta)) {
+                for (const rel of ev.relationDelta) {
+                    if (!rel || typeof rel !== 'object') continue;
+                    const rawFrom = typeof rel.from === 'string' ? rel.from.trim() : '';
+                    const rawTo = typeof rel.to === 'string' ? rel.to.trim() : '';
+                    if (!rawFrom || !rawTo) continue;
+                    const from = this.resolveNpcId(rawFrom);
+                    const to = this.resolveNpcId(rawTo);
+                    if (!from || !to || from === to) continue;
+                    const key = `${from}\u0000${to}`;
+                    const label = typeof rel.label === 'string' ? rel.label.trim() : '';
+                    if (label === '') {
+                        relationsMap.delete(key);
+                    } else {
+                        relationsMap.set(key, { from, to, label, floor });
+                    }
+                }
+            }
+        }
+
+        for (const [msgId, set] of this.messagePresence.entries()) {
+            if (!Number.isFinite(msgId) || msgId < 0 || msgId > upToFloor || !set) continue;
+            for (const rawId of set) {
+                if (typeof rawId !== 'string' || !rawId.trim()) continue;
+                const pid = this.resolveNpcId(rawId.trim());
+                if (pid) {
+                    lastSeenByNpc.set(pid, Math.max(lastSeenByNpc.get(pid) ?? -1, msgId));
+                }
+            }
+        }
+
+        const overriddenByNpc = new Map();
+        for (const [rawNpc, fieldMap] of this.statusOverrides.entries()) {
+            if (!fieldMap || typeof fieldMap !== 'object') continue;
+            if (typeof rawNpc !== 'string' || !rawNpc.trim()) continue;
+            const npcId = this.resolveNpcId(rawNpc.trim());
+            if (!npcId) continue;
+            ensureNpcState(npcId);
+            const st = statusByNpc.get(npcId);
+            const ff = fieldFloorByNpc.get(npcId);
+            for (const field of STATUS_FIELDS) {
+                const ov = fieldMap[field];
+                if (!ov || typeof ov !== 'object' || typeof ov.value !== 'string') continue;
+                const ovFloor = Number.isFinite(Number(ov.floor)) ? Number(ov.floor) : 0;
+                if (ovFloor > upToFloor) continue;
+                const lastFieldFloor = ff[field] ?? -1;
+                if (lastFieldFloor <= ovFloor) {
+                    st[field] = ov.value;
+                    if (!overriddenByNpc.has(npcId)) overriddenByNpc.set(npcId, new Set());
+                    overriddenByNpc.get(npcId).add(field);
+                }
+            }
+        }
+
+        const allActiveCoreFacts = [];
+        for (const f of this.facts.values()) {
+            if (!f || !f.isCore || f.isEpisode || f.consolidatedInto) continue;
+            if (Number.isFinite(f.messageId) && f.messageId > upToFloor) continue;
+            if (f.supersededBy) {
+                const supFact = this.facts.get(f.supersededBy);
+                if (!supFact || !Number.isFinite(supFact.messageId) || supFact.messageId <= upToFloor) {
+                    continue;
+                }
+            }
+            allActiveCoreFacts.push(f);
+        }
+        allActiveCoreFacts.sort((a, b) => ((b.messageId ?? 0) - (a.messageId ?? 0)) || ((b.orderIndex ?? 0) - (a.orderIndex ?? 0)));
+
+        const coreFacts = allActiveCoreFacts.slice(0, 12).map(f => ({
+            factId: f.id,
+            shortId: f.shortId || f.id,
+            content: f.content,
+            storyTime: normalizeStoryTime(f.timestamp) || (typeof f.timestamp === 'string' ? f.timestamp.trim() : ''),
+            messageId: f.messageId
+        }));
+
+        const allNpcIds = new Set([
+            ...this.npcs.keys(),
+            ...presentNpcIds,
+            ...statusByNpc.keys(),
+            ...overriddenByNpc.keys()
+        ]);
+
+        const presentOrderMap = new Map();
+        presentNpcIds.forEach((id, idx) => presentOrderMap.set(id, idx));
+
+        const npcs = [];
+        for (const npcId of allNpcIds) {
+            if (!npcId || this.isNpcArchived(npcId)) continue;
+            const npcObj = this.npcs.get(npcId);
+            const st = statusByNpc.get(npcId) || { location: '', state: '', mood: '', outfit: '', goal: '' };
+            const ovSet = overriddenByNpc.get(npcId);
+            const overriddenFields = ovSet ? STATUS_FIELDS.filter(f => ovSet.has(f)) : [];
+            const npcEdges = this.knowledgeEdges.get(npcId);
+
+            const npcCoreFacts = [];
+            for (const f of allActiveCoreFacts) {
+                const edge = npcEdges?.get(f.id);
+                const knownByEdge = Boolean(edge && (edge.learnedAtMsg ?? f.messageId ?? 0) <= upToFloor && edge.sourceType !== 'RUMOR_FALSE');
+                const relatedByEntity = Array.isArray(f.entities) && f.entities.some(ent => this.resolveNpcId(ent) === npcId);
+                if (knownByEdge || relatedByEntity) {
+                    npcCoreFacts.push({
+                        factId: f.id,
+                        shortId: f.shortId || f.id,
+                        content: f.content,
+                        storyTime: normalizeStoryTime(f.timestamp) || (typeof f.timestamp === 'string' ? f.timestamp.trim() : '')
+                    });
+                    if (npcCoreFacts.length >= 3) break;
+                }
+            }
+
+            npcs.push({
+                id: npcId,
+                name: npcObj?.name || npcId,
+                aliases: Array.isArray(npcObj?.aliases) ? [...npcObj.aliases] : [],
+                abilities: Array.isArray(npcObj?.abilities) ? [...npcObj.abilities] : [],
+                isPresent: presentSet.has(npcId),
+                archived: false,
+                location: st.location || '',
+                state: st.state || '',
+                mood: st.mood || '',
+                outfit: st.outfit || '',
+                goal: st.goal || '',
+                overriddenFields,
+                coreFacts: npcCoreFacts,
+                lastSeenFloor: lastSeenByNpc.has(npcId) ? lastSeenByNpc.get(npcId) : null
+            });
+        }
+
+        npcs.sort((a, b) => {
+            if (a.isPresent !== b.isPresent) return a.isPresent ? -1 : 1;
+            if (a.isPresent && b.isPresent) {
+                return (presentOrderMap.get(a.id) ?? 0) - (presentOrderMap.get(b.id) ?? 0);
+            }
+            const seenDiff = (b.lastSeenFloor ?? -1) - (a.lastSeenFloor ?? -1);
+            if (seenDiff !== 0) return seenDiff;
+            return a.id.localeCompare(b.id);
+        });
+
+        const relations = [];
+        for (const rel of relationsMap.values()) {
+            if (this.isNpcArchived(rel.from) || this.isNpcArchived(rel.to)) continue;
+            relations.push(rel);
+        }
+
+        return {
+            storyTime,
+            location,
+            maxFloor,
+            presentNpcIds,
+            npcs,
+            relations,
+            coreFacts
+        };
     }
 
     applyGrants(grants) {
@@ -1782,6 +2500,7 @@ export class LongTermEpistemicGraph {
         const asksDayBeforeYesterday = /前天|前晚|前日/.test(timeQueryText);
         const asksToday = /今天|今早|今晚|刚才|刚刚/.test(timeQueryText);
 
+        const seedScoreMap = new Map();
         const rarity = term => Math.log((1 + visible.size) / (byTerm.get(term)?.length || 1));
         for (const [factId, { fact, edge, text, terms, entities, nonLiteralKeywords }] of visible) {
             const isSupersededInNpcMind = isFactSupersededInMind(fact);
@@ -1796,13 +2515,17 @@ export class LongTermEpistemicGraph {
             const lexicalScore = overlap / (K + overlap);
 
             let similarity = lexicalScore;
+            let vecScore = 0;
             if (queryVec) {
                 if (edge.distortedContent && edge.distortedEmbeddingSpace === space && edge.distortedEmbedding?.length === queryVec.length) {
                     similarity = this.embedder.cosineSimilarity(queryVec, edge.distortedEmbedding);
+                    vecScore = similarity;
                 } else if (!edge.distortedContent && fact.embeddingSpace === space && fact.embedding?.length === queryVec.length) {
                     similarity = this.embedder.cosineSimilarity(queryVec, fact.embedding);
+                    vecScore = similarity;
                 }
             }
+            seedScoreMap.set(factId, { lexicalScore, vecScore });
 
             const age = Math.max(0, (currentMsgId ?? 0) - (edge.learnedAtMsg || 0));
             const recencyScore = 1 / (1 + 0.004 * age);
@@ -1967,10 +2690,15 @@ export class LongTermEpistemicGraph {
         }
 
         // 1-Hop 实体扩散（修复小图死锁：visible.size >= 6 才过滤高频词）
+        // 仅允许有实际词法命中或有效语义向量命中的种子发起 1-Hop 扩散，避免无关近因楼层盲目扩散
         const neighbors = new Map();
         const npcLower = resolvedNpc.toLowerCase();
         const hop1SeedMap = new Map();
-        for (const s of sortedSeeds.slice(0, 4)) hop1SeedMap.set(s.factId, s);
+        const validSortedSeeds = sortedSeeds.filter(s => {
+            const hit = seedScoreMap.get(s.factId);
+            return hit && (hit.lexicalScore > 0 || hit.vecScore >= 0.3);
+        });
+        for (const s of validSortedSeeds.slice(0, 4)) hop1SeedMap.set(s.factId, s);
         for (const s of visibleBridgeSeeds.slice(0, 3)) {
             if (!hop1SeedMap.has(s.factId)) hop1SeedMap.set(s.factId, s);
         }
@@ -1991,9 +2719,15 @@ export class LongTermEpistemicGraph {
                 if (!linked || linked.length < 2 || (visible.size >= 6 && linked.length * 2 > visible.size)) continue;
                 for (const id of linked) {
                     const neighbor = candidateMap.get(id);
-                    if (!neighbor || selectedIds.has(id) || neighbor.isSupersededInNpcMind) continue;
+                    if (!neighbor || id === seed.factId || selectedIds.has(id) || neighbor.isSupersededInNpcMind) continue;
                     if (hasVisibleFilter && visibleFullFloors.has(neighbor.messageId)) continue;
-                    if (!neighbors.has(id)) neighbors.set(id, { terms: new Set(), hop: 1 });
+                    if (!neighbors.has(id)) {
+                        neighbors.set(id, { terms: new Set(), hop: 1, pathCount: 1, extraWeight: 0 });
+                    } else {
+                        const existing = neighbors.get(id);
+                        existing.pathCount += 1;
+                        existing.extraWeight = Math.min(2.0, existing.extraWeight + rarity(term) * 0.75 * 0.35);
+                    }
                     neighbors.get(id).terms.add(term);
                 }
             }
@@ -2004,7 +2738,7 @@ export class LongTermEpistemicGraph {
             .map(([id, info]) => {
                 const cand = candidateMap.get(id);
                 const termRarity = [...info.terms].reduce((sum, t) => sum + rarity(t), 0);
-                return { id, hop1Score: (cand?.score || 0) * 0.75 + termRarity * 0.25 };
+                return { id, hop1Score: (cand?.score || 0) * 0.75 + termRarity * 0.25 + (info.extraWeight || 0) * 0.1 };
             })
             .sort((a, b) => b.hop1Score - a.hop1Score)
             .slice(0, 4)
@@ -2022,9 +2756,16 @@ export class LongTermEpistemicGraph {
                 if (!linked) continue;
                 for (const id2 of linked) {
                     const neighbor2 = candidateMap.get(id2);
-                    if (selectedIds.has(id2) || neighbors.has(id2) || !neighbor2 || neighbor2.isSupersededInNpcMind) continue;
+                    if (id2 === h1Id || selectedIds.has(id2) || !neighbor2 || neighbor2.isSupersededInNpcMind) continue;
                     if (hasVisibleFilter && visibleFullFloors.has(neighbor2.messageId)) continue;
-                    neighbors.set(id2, { terms: new Set([ent]), hop: 2 });
+                    if (neighbors.has(id2)) {
+                        const existing = neighbors.get(id2);
+                        existing.pathCount += 1;
+                        existing.extraWeight = Math.min(2.0, existing.extraWeight + rarity(ent) * 0.45 * 0.35);
+                        existing.terms.add(ent);
+                        continue;
+                    }
+                    neighbors.set(id2, { terms: new Set([ent]), hop: 2, pathCount: 1, extraWeight: 0 });
                 }
             }
         }
@@ -2033,10 +2774,12 @@ export class LongTermEpistemicGraph {
             const clues = [...info.terms].sort((a, b) => rarity(b) - rarity(a));
             const baseFact = candidateMap.get(id);
             const hopMult = info.hop === 1 ? 0.75 : 0.45;
+            const baseWeight = clues.reduce((sum, t) => sum + rarity(t), 0) * hopMult;
+            const convergenceMult = Math.min(1.35, 1 + 0.15 * Math.max(0, (info.pathCount || 1) - 1));
             return {
-                fact: { ...baseFact, score: baseFact.score * hopMult },
+                fact: { ...baseFact, score: baseFact.score * hopMult * convergenceMult },
                 via: clues[0],
-                weight: clues.reduce((sum, t) => sum + rarity(t), 0) * hopMult
+                weight: baseWeight + (info.extraWeight || 0)
             };
         });
         links.sort((a, b) => b.weight - a.weight || b.fact.score - a.fact.score);
@@ -2386,7 +3129,7 @@ export class LongTermEpistemicGraph {
         let originalChat = [];
         let floors;
         let recentWindowSize = 0;
-        let isolationMode = 'strict';
+        let isolationMode = 'cache_friendly';
         let steppedWindow = false;
         let windowStartOverride = null;
         if (Array.isArray(optionsOrOriginal)) {
@@ -2395,7 +3138,7 @@ export class LongTermEpistemicGraph {
         } else if (optionsOrOriginal && typeof optionsOrOriginal === 'object') {
             originalChat = optionsOrOriginal.originalChat || [];
             recentWindowSize = optionsOrOriginal.recentWindowSize ?? 0;
-            isolationMode = optionsOrOriginal.isolationMode || 'strict';
+            isolationMode = optionsOrOriginal.isolationMode || 'cache_friendly';
             steppedWindow = Boolean(optionsOrOriginal.steppedWindow);
             if (Number.isInteger(optionsOrOriginal.windowStart) && optionsOrOriginal.windowStart >= 0) {
                 windowStartOverride = optionsOrOriginal.windowStart;
@@ -2502,7 +3245,7 @@ export class LongTermEpistemicGraph {
         const {
             originalChat = chatArray,
             steppedWindow = false,
-            isolationMode = 'strict'
+            isolationMode = 'cache_friendly'
         } = options;
         const projected = chatArray.slice();
         const floors = this.sourceFloors(chatArray, originalChat);
@@ -2926,11 +3669,7 @@ export class LongTermEpistemicGraph {
                 snapEventIds.add(evId);
                 snapEvents.push([
                     evId,
-                    {
-                        ...ev,
-                        participants: Array.isArray(ev.participants) ? [...ev.participants] : ev.participants,
-                        ...(Array.isArray(ev.coveredPairFloors) ? { coveredPairFloors: [...ev.coveredPairFloors] } : {})
-                    }
+                    remapEventRecord(ev, v => v)
                 ]);
                 if (Array.isArray(ev.coveredPairFloors)) {
                     for (const pIdx of ev.coveredPairFloors) {
@@ -3073,6 +3812,25 @@ export class LongTermEpistemicGraph {
         this.messagePresence = shiftMapKeys(this.messagePresence);
         this.coveredFloors = shiftMapKeys(this.coveredFloors);
         this.swipeBranches = shiftMapKeys(this.swipeBranches);
+        for (const [npcId, fieldMap] of [...this.statusOverrides.entries()]) {
+            if (!fieldMap || typeof fieldMap !== 'object') {
+                this.statusOverrides.delete(npcId);
+                continue;
+            }
+            for (const field of STATUS_FIELDS) {
+                const ov = fieldMap[field];
+                if (!ov || typeof ov !== 'object') continue;
+                const fl = Number(ov.floor);
+                if (fl === deletedIndex) {
+                    delete fieldMap[field];
+                } else if (Number.isFinite(fl) && fl > deletedIndex) {
+                    ov.floor = fl - 1;
+                }
+            }
+            if (Object.keys(fieldMap).length === 0) {
+                this.statusOverrides.delete(npcId);
+            }
+        }
         this.rebuildDerivedIndexes();
         if (this.timeAnchor && Number.isInteger(this.timeAnchor.baseFloor) && this.timeAnchor.baseFloor > deletedIndex) {
             this.timeAnchor.baseFloor -= 1;
@@ -3136,6 +3894,23 @@ export class LongTermEpistemicGraph {
         }
         for (const k of [...this.swipeBranches.keys()]) {
             if (k >= minFloor) this.swipeBranches.delete(k);
+        }
+        for (const [npcId, fieldMap] of [...this.statusOverrides.entries()]) {
+            if (!fieldMap || typeof fieldMap !== 'object') {
+                this.statusOverrides.delete(npcId);
+                continue;
+            }
+            for (const field of STATUS_FIELDS) {
+                const ov = fieldMap[field];
+                if (!ov || typeof ov !== 'object') continue;
+                const fl = Number(ov.floor);
+                if (Number.isFinite(fl) && fl >= minFloor) {
+                    delete fieldMap[field];
+                }
+            }
+            if (Object.keys(fieldMap).length === 0) {
+                this.statusOverrides.delete(npcId);
+            }
         }
         this.rebuildDerivedIndexes();
         this.recomputeCurrentStoryTime();
@@ -3976,12 +4751,15 @@ export class LongTermEpistemicGraph {
                 ...(distortedEmbedding && { distortedEmbedding: exportVec(distortedEmbedding) })
             };
         };
+        const serializedOverrides = Array.from(this.statusOverrides.entries())
+            .map(([npcId, fieldMap]) => [npcId, cloneStatusOverrideFieldMap(fieldMap)])
+            .filter(([, fieldMap]) => Object.keys(fieldMap).length > 0);
         return {
             factSeq: this.factSeq,
             npcs: Array.from(this.npcs.entries()),
             archivedNpcs: Array.from(this.archivedNpcs),
             entities: Array.from(this.entities.entries()).map(([k, set]) => [k, Array.from(set)]),
-            events: Array.from(this.events.entries()),
+            events: Array.from(this.events.entries()).map(([k, ev]) => [k, remapEventRecord(ev, v => v)]),
             facts: Array.from(this.facts.entries()).map(([k, v]) => [k, serializeFact(v)]),
             knowledgeEdges: Array.from(this.knowledgeEdges.entries()).map(([npcId, edgeMap]) => [
                 npcId,
@@ -3993,12 +4771,13 @@ export class LongTermEpistemicGraph {
             ]),
             coveredFloors: Array.from(this.coveredFloors.entries()),
             ...(this.timeAnchor ? { timeAnchor: { ...this.timeAnchor } } : {}),
+            ...(serializedOverrides.length > 0 ? { statusOverrides: serializedOverrides } : {}),
             swipeBranches: Array.from(this.swipeBranches.entries()).map(([floor, branchMap]) => [
                 floor,
                 Array.from(branchMap.entries()).map(([swipeId, snap]) => [
                     swipeId,
                     {
-                        events: snap.events,
+                        events: (snap.events || []).map(([evId, ev]) => [evId, remapEventRecord(ev, v => v)]),
                         facts: snap.facts.map(([fid, f]) => [fid, serializeFact(f)]),
                         edges: snap.edges.map(([nid, fid, e]) => [nid, fid, serializeEdge(e)]),
                         presence: snap.presence ? Array.from(snap.presence) : null,
@@ -4008,6 +4787,22 @@ export class LongTermEpistemicGraph {
                 ])
             ])
         };
+    }
+
+    toJSON(options = {}) {
+        const opts = (options && typeof options === 'object') ? options : {};
+        return this.serialize(opts);
+    }
+
+    fromJSON(data) {
+        this.deserialize(data);
+        return this;
+    }
+
+    static fromJSON(data) {
+        const g = new LongTermEpistemicGraph();
+        g.deserialize(data);
+        return g;
     }
 
     deserialize(data) {
@@ -4081,6 +4876,22 @@ export class LongTermEpistemicGraph {
         this.timeAnchor = data.timeAnchor && typeof data.timeAnchor === 'object'
             ? { ...data.timeAnchor }
             : null;
+        this.statusOverrides = new Map();
+        const rawOverrides = Array.isArray(data.statusOverrides)
+            ? data.statusOverrides
+            : (data.statusOverrides && typeof data.statusOverrides === 'object'
+                ? Object.entries(data.statusOverrides)
+                : []);
+        for (const entry of rawOverrides) {
+            if (!Array.isArray(entry) || entry.length < 2) continue;
+            const [rawNpc, rawFieldMap] = entry;
+            if (typeof rawNpc !== 'string' || !rawNpc.trim()) continue;
+            const resolvedNpc = this.resolveNpcId(rawNpc.trim());
+            const clonedMap = cloneStatusOverrideFieldMap(rawFieldMap);
+            if (resolvedNpc && Object.keys(clonedMap).length > 0) {
+                this.statusOverrides.set(resolvedNpc, clonedMap);
+            }
+        }
         this.swipeBranches = new Map((data.swipeBranches || []).map(([floor, branches]) => [
             Number(floor),
             new Map((branches || []).map(([swipeId, snap]) => [

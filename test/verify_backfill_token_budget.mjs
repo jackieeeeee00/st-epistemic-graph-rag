@@ -37,7 +37,7 @@ assert.equal(backfill.estimateTokens(undefined), 0);
     assert.equal(gemini.mode, 'auto');
     assert.equal(gemini.inputTokens, 100000);
     assert.equal(gemini.maxOutputTokens, 32768);
-    assert.equal(gemini.maxCount, 80);
+    assert.equal(gemini.maxCount, 24);
 
     const claude = backfill.resolveBackfillBudget({ model: 'claude-sonnet-4-20250514' });
     assert.equal(claude.inputTokens, 100000);
@@ -50,7 +50,7 @@ assert.equal(backfill.estimateTokens(undefined), 0);
     const deepseek = backfill.resolveBackfillBudget({ model: 'deepseek-chat' });
     assert.equal(deepseek.inputTokens, 48000);
     assert.equal(deepseek.maxOutputTokens, 8192);
-    assert.equal(deepseek.maxCount, 40);
+    assert.equal(deepseek.maxCount, 24);
 
     const unknownWithCtx = backfill.resolveBackfillBudget({ model: 'custom-model', maxContext: 16000 });
     assert.equal(unknownWithCtx.inputTokens, Math.floor(16000 * 0.65));

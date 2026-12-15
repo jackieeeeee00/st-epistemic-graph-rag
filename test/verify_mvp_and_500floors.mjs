@@ -73,9 +73,11 @@ async function runTests() {
         { mes_id: 25, name: '小李', mes: '小张，我跟你说，小王下午去过仓库。' },
         { mes_id: 30, name: '玩家', is_user: true, mes: '小张，你知道仓库里的钥匙在哪吗？' }
     ];
-    const sanitizedForZhang = graph.sanitizeChatHistoryForNpc(mockChat, '小张', 16);
-    assert.ok(!sanitizedForZhang[0].mes.includes('青铜钥匙'), '第20楼原文中的青铜钥匙必须对小张物理遮蔽');
-    console.log('[PASS] 测试 2：聊天历史物理遮蔽通过 -> 第20楼原文已对小张隔离:', sanitizedForZhang[0].mes);
+    const sanitizedForZhangStrict = graph.sanitizeChatHistoryForNpc(mockChat, '小张', 16, { isolationMode: 'strict' });
+    assert.ok(!sanitizedForZhangStrict[0].mes.includes('青铜钥匙'), '严格模式下第20楼原文中的青铜钥匙必须对小张物理遮蔽');
+    const sanitizedForZhangDefault = graph.sanitizeChatHistoryForNpc(mockChat, '小张', 16);
+    assert.ok(sanitizedForZhangDefault[0].mes.includes('青铜钥匙'), '默认缓存优先模式下近期窗口保留原文不遮蔽');
+    console.log('[PASS] 测试 2：聊天历史遮蔽模式通过 -> 严格模式隔离:', sanitizedForZhangStrict[0].mes, '| 默认缓存优先保留原文:', sanitizedForZhangDefault[0].mes);
 
     // [测试 3] 小李把钥匙秘密告知小张后，小张能否正确召回并使用信息
     graph.propagateFact({
