@@ -1160,4 +1160,133 @@ function parseHtmlFragment(html) {
     console.log('[PASS] 4. 状态栏行内覆写即时刷新 DOM 与退出编辑态回归断言');
 }
 
+// 5. 手机端状态栏核心记忆垂直两行堆叠布局、超长 storyTime 换行、点击 toggle-core-expand 展开/收起与空卡片提示
+{
+    const longTime = '第35天·午后15:41—15:43（2025年11月22日）';
+    const longContent = '林岚在暴雨夜的钟楼顶层与沈墨达成秘密协议：'.repeat(8); // > 150 chars
+    assert.ok(longContent.length >= 150, '测试核心记忆应不少于 150 字');
+
+    const mobileVm = {
+        enabled: true,
+        hasActiveChat: true,
+        chatId: 'mobile-stack-chat',
+        storyTime: longTime,
+        location: '旧港区钟楼顶层露天观测台',
+        presentNpcIds: ['LinLan', 'BlankNpc'],
+        npcs: [
+            {
+                id: 'LinLan',
+                name: '林岚',
+                isPresent: true,
+                state: '',
+                mood: '',
+                outfit: '',
+                goal: '',
+                abilities: [],
+                coreFacts: [
+                    { factId: 'cf-long-1', storyTime: longTime, content: longContent }
+                ]
+            },
+            {
+                id: 'BlankNpc',
+                name: '路人甲',
+                isPresent: true,
+                state: '',
+                mood: '',
+                outfit: '',
+                goal: '',
+                abilities: [],
+                coreFacts: []
+            }
+        ],
+        relations: [{ from: 'LinLan', to: 'BlankNpc', label: '在暴雨夜达成长期暗中联络协议的秘密观察对象' }],
+        coreFacts: [
+            { factId: 'cf-long-1', storyTime: longTime, content: longContent }
+        ]
+    };
+
+    // 5a. Tab 1 & Tab 3 均渲染 .eg-sbar-core-meta + .eg-sbar-core-text 垂直堆叠结构，且无状态字段空卡片文案正确
+    const tab1Html = renderStatusBarHtml(mobileVm, { expanded: true, activeTab: 'npcs' });
+    assert.match(tab1Html, /class="eg-sbar-core-item\s*"[^>]*data-sbar-action="toggle-core-expand"/);
+    assert.match(tab1Html, /<div class="eg-sbar-core-meta"><span class="eg-sbar-core-star"[^>]*>⭐<\/span><span class="eg-sbar-core-time">第35天·午后15:41—15:43（2025年11月22日）<\/span><\/div><div class="eg-sbar-core-text">/);
+    assert.match(tab1Html, /暂无状态记录（对话推进后自动更新，或点右上角「改状态」手填）/);
+
+    const tab3Html = renderStatusBarHtml(mobileVm, { expanded: true, activeTab: 'runtime' });
+    assert.match(tab3Html, /class="eg-sbar-core-row eg-sbar-core-item\s*"[^>]*data-sbar-action="toggle-core-expand"/);
+    assert.match(tab3Html, /class="eg-sbar-core-meta"/);
+    assert.match(tab3Html, /class="eg-sbar-core-text eg-sbar-core-content"/);
+
+    // 5b. CSS 规则断言：.eg-sbar-core-item 为 flex-direction: column；.eg-sbar-core-time 允许换行不强制 nowrap；.eg-sbar-core-text 默认 3 行截断，.is-expanded 展开全文
+    const coreItemCss = styleCss.match(/\.eg-sbar-core-item,\s*\.eg-sbar-core-row\s*\{[\s\S]*?\}/)?.[0] || '';
+    assert.match(coreItemCss, /display:\s*flex/, '.eg-sbar-core-item 必须为 flex 容器');
+    assert.match(coreItemCss, /flex-direction:\s*column/, '.eg-sbar-core-item 必须为 flex-direction: column 垂直堆叠');
+    assert.match(coreItemCss, /align-items:\s*stretch/, '.eg-sbar-core-item 必须 align-items: stretch');
+
+    const coreTimeCss = styleCss.match(/\.eg-sbar-core-time\s*\{[\s\S]*?\}/)?.[0] || '';
+    assert.match(coreTimeCss, /white-space:\s*normal/, '.eg-sbar-core-time 必须允许自动换行 white-space: normal');
+    assert.match(coreTimeCss, /word-break:\s*break-word/, '.eg-sbar-core-time 必须 word-break: break-word');
+    assert.doesNotMatch(coreTimeCss, /white-space:\s*nowrap/, '.eg-sbar-core-time 严禁强制 white-space: nowrap 挤压正文');
+
+    const coreTextCss = styleCss.match(/\.eg-sbar-core-text,\s*\.eg-sbar-core-content\s*\{[\s\S]*?\}/)?.[0] || '';
+    assert.match(coreTextCss, /width:\s*100%/, '.eg-sbar-core-text 必须占满 100% 宽度');
+    assert.match(coreTextCss, /-webkit-line-clamp:\s*3/, '.eg-sbar-core-text 默认应 3 行截断');
+
+    const coreExpandedCss = styleCss.match(/\.eg-sbar-core-item\.is-expanded[\s\S]*?\{[\s\S]*?\}/)?.[0] || '';
+    assert.match(coreExpandedCss, /-webkit-line-clamp:\s*unset/, '.is-expanded 时必须解除 3 行截断');
+
+    // 5c. 交互验证：点击 toggle-core-expand 切换 .is-expanded 展开/收起，且绝不关闭抽屉
+    const sheld = new MiniElement('div', { id: 'sheld' });
+    const chatEl = new MiniElement('div', { id: 'chat' });
+    sheld.appendChild(chatEl);
+    const docListeners = new Map();
+    const prevDoc = globalThis.document;
+    globalThis.document = {
+        querySelector: sel => (sel === '#chat' ? chatEl : (sel === '#sheld' ? sheld : null)),
+        getElementById: id => (id === 'eg-status-bar' ? sheld.querySelector('#eg-status-bar') : null),
+        createElement: tag => new MiniElement(tag),
+        addEventListener: (type, fn) => {
+            if (!docListeners.has(type)) docListeners.set(type, []);
+            docListeners.get(type).push(fn);
+        },
+        removeEventListener: (type, fn) => {
+            if (!docListeners.has(type)) return;
+            docListeners.set(type, docListeners.get(type).filter(f => f !== fn));
+        }
+    };
+    try {
+        const controller = createStatusBarController();
+        assert.equal(controller.mount(), true);
+        controller.update(mobileVm);
+        controller.expand('npcs');
+        const rootEl = controller.getRootElement();
+        let coreItem = rootEl.querySelector('.eg-sbar-core-item');
+        assert.ok(coreItem, '应渲染出核心记忆项 .eg-sbar-core-item');
+        assert.equal(coreItem.classList.contains('is-expanded'), false, '初始核心记忆应处于 3 行收起态');
+        assert.equal(coreItem.getAttribute('aria-expanded'), 'false');
+
+        // 模拟真实点击（先触发 document capture，再冒泡至 rootEl）
+        const textNode = coreItem.querySelector('.eg-sbar-core-text');
+        for (const fn of (docListeners.get('click') || [])) fn({ target: textNode });
+        await rootEl.dispatch('click', textNode);
+
+        assert.equal(controller.getUiState().expanded, true, '点击核心记忆展开绝不能关闭状态栏抽屉');
+        coreItem = rootEl.querySelector('.eg-sbar-core-item');
+        assert.equal(coreItem.classList.contains('is-expanded'), true, '首次点击后应添加 .is-expanded 展开全文');
+        assert.equal(coreItem.getAttribute('aria-expanded'), 'true');
+
+        // 再次点击收起
+        await rootEl.dispatch('click', coreItem);
+        assert.equal(controller.getUiState().expanded, true, '再次点击核心记忆收起同样不能关闭状态栏抽屉');
+        coreItem = rootEl.querySelector('.eg-sbar-core-item');
+        assert.equal(coreItem.classList.contains('is-expanded'), false, '再次点击后应移除 .is-expanded 收起全文');
+        assert.equal(coreItem.getAttribute('aria-expanded'), 'false');
+
+        controller.unmount();
+    } finally {
+        globalThis.document = prevDoc;
+    }
+
+    console.log('[PASS] 5. 手机端核心记忆垂直堆叠、超长 storyTime 换行、toggle-core-expand 展开收起与空卡片提示');
+}
+
 console.log('=== Stage 3B 全部 UI / 解析 / 编辑回归断言通过 🚀 ===');

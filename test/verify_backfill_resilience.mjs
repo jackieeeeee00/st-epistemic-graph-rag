@@ -20,16 +20,35 @@ const indexSrc = readFileSync(join(__dirname, '../index.js'), 'utf-8');
 // 1. provider_api.js: EMPTY_OUTPUT, TIMEOUT, rawMessage summary, non-JSON preview
 // ============================================================================
 {
-    // 1a. EMPTY_OUTPUT for tavern & profile
+    // 1a. EMPTY_OUTPUT for tavern & profile (blank return + "No message generated" thrown)
     await assert.rejects(
         () => providerApi.generateSummary({ mode: 'tavern' }, { prompt: 'u' }, { generateRaw: async () => '   ' }),
         err => err.code === 'EMPTY_OUTPUT'
+    );
+    await assert.rejects(
+        () => providerApi.generateSummary({ mode: 'tavern' }, { prompt: 'u' }, {
+            generateRaw: async () => { throw new Error('No message generated'); }
+        }),
+        err => err.code === 'EMPTY_OUTPUT' &&
+            err.message.includes('酒馆主接口未生成文本') &&
+            err.message.includes('No message generated') &&
+            err.rawMessage === 'No message generated'
     );
     await assert.rejects(
         () => providerApi.generateSummary({ mode: 'profile', profileId: 'p1' }, { prompt: 'u' }, {
             ConnectionManagerRequestService: { sendRequest: async () => ({ content: '' }) }
         }),
         err => err.code === 'EMPTY_OUTPUT'
+    );
+    await assert.rejects(
+        () => providerApi.generateSummary({ mode: 'profile', profileId: 'p1' }, { prompt: 'u' }, {
+            ConnectionManagerRequestService: {
+                sendRequest: async () => { throw new Error('No message generated'); }
+            }
+        }),
+        err => err.code === 'EMPTY_OUTPUT' &&
+            err.message.includes('连接档未生成文本') &&
+            err.message.includes('No message generated')
     );
 
     // 1b. TIMEOUT code for tavern
@@ -194,7 +213,7 @@ const indexSrc = readFileSync(join(__dirname, '../index.js'), 'utf-8');
         .replace(/^import[\s\S]*?;\r?\n/gm, '')
         .replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)/g, '');
 
-    async function runScenario({ chat, handler, onReady = null }) {
+    async function runScenario({ chat, handler, onReady = null, summaryApi = null, contextExtra = {}, useRealGenerateSummary = false }) {
         const calls = [];
         const toasts = [];
         const settings = {
@@ -205,7 +224,7 @@ const indexSrc = readFileSync(join(__dirname, '../index.js'), 'utf-8');
                 backfillBatchTokens: 100000,
                 autoHideCoveredFloors: false,
                 skipRefusedSources: false,
-                summaryApi: { mode: 'openai-compatible', baseUrl: 'https://example.com/v1', model: 'gemini-2.5-pro' },
+                summaryApi: summaryApi || { mode: 'openai-compatible', baseUrl: 'https://example.com/v1', model: 'gemini-2.5-pro' },
             },
         };
         const context = {
@@ -217,6 +236,7 @@ const indexSrc = readFileSync(join(__dirname, '../index.js'), 'utf-8');
             loadWorldInfo: async () => null,
             saveMetadata: async () => {},
             saveChat: async () => {},
+            ...contextExtra,
         };
         const graphInstance = new LongTermEpistemicGraph(new EmbeddingService({ enableRemoteVector: false }));
         let readyPromise;
@@ -227,10 +247,15 @@ const indexSrc = readFileSync(join(__dirname, '../index.js'), 'utf-8');
             ...backendSync,
             ...providerApi,
             ...worldbookSeed,
-            generateSummary: async (_cfg, opts) => {
-                calls.push(opts);
-                return handler(opts, calls.length);
-            },
+            generateSummary: useRealGenerateSummary
+                ? async (cfg, opts, ctxArg, keyOverride) => {
+                    calls.push(opts);
+                    return providerApi.generateSummary(cfg, opts, ctxArg, keyOverride);
+                }
+                : async (_cfg, opts) => {
+                    calls.push(opts);
+                    return handler(opts, calls.length);
+                },
             mountMemoryWand: () => true,
             refreshMemoryPanel: () => {},
             openMemoryCenter: () => true,
@@ -345,6 +370,100 @@ const indexSrc = readFileSync(join(__dirname, '../index.js'), 'utf-8');
             assert.ok(toasts.some(t => t.type === 'info' && t.msg.includes('请稍候')), 'concurrent startBackfill shows info toast');
         },
     });
+
+    // 3d. End-to-end "No message generated" with real providerApi.generateSummary + TRANS-AM kernel:
+    //     1) First attempt with bypass=true throws Error('No message generated') -> tagged EMPTY_OUTPUT -> switches to non-bypass (bypassTransAmFetch=false, SOURCE 0) and succeeds immediately!
+    const prevKernel = globalThis.__taCoreKernel__;
+    globalThis.__taCoreKernel__ = { installed: true };
+    try {
+        const rawCalls = [];
+        const res3d = await runScenario({
+            chat: [chat4[0]],
+            summaryApi: { mode: 'tavern' },
+            useRealGenerateSummary: true,
+            contextExtra: {
+                generateRaw: async (rawOpts) => {
+                    rawCalls.push(rawOpts.prompt);
+                    if (rawCalls.length === 1) {
+                        assert.ok(rawOpts.prompt.includes('[SOURCE 0]\n'), '首次请求应走旁路 [SOURCE 0]');
+                        throw new Error('No message generated');
+                    }
+                    assert.ok(rawOpts.prompt.includes('\nSOURCE 0\n'), '非旁路重试应切换为 SOURCE 0');
+                    return makeReply(rawOpts.prompt);
+                }
+            }
+        });
+        assert.equal(rawCalls.length, 2, 'TRANS-AM 非旁路回退应在 2 次调用内成功');
+        assert.equal(res3d.calls[0].bypassTransAmFetch, true);
+        assert.equal(res3d.calls[1].bypassTransAmFetch, false);
+        assert.equal(res3d.graphInstance.facts.size, 1);
+
+        // 3e. TRANS-AM non-bypass fallback hits 502 tool-discard error -> immediately restores forceToolFreeBypass = true without infinite loop, then succeeds
+        const calls3e = [];
+        const res3e = await runScenario({
+            chat: [chat4[0]],
+            summaryApi: { mode: 'tavern' },
+            useRealGenerateSummary: true,
+            contextExtra: {
+                generateRaw: async (rawOpts) => {
+                    calls3e.push(rawOpts.prompt);
+                    if (calls3e.length === 1) throw new Error('No message generated');
+                    if (calls3e.length === 2) throw Object.assign(new Error('HTTP 502 Bad Gateway: no tool call'), { status: 502 });
+                    assert.ok(rawOpts.prompt.includes('[SOURCE 0]\n'), '502 后必须立即恢复旁路 [SOURCE 0]');
+                    return makeReply(rawOpts.prompt);
+                }
+            }
+        });
+        assert.equal(calls3e.length, 3);
+        assert.equal(res3e.calls[0].bypassTransAmFetch, true);
+        assert.equal(res3e.calls[1].bypassTransAmFetch, false);
+        assert.equal(res3e.calls[2].bypassTransAmFetch, true);
+        assert.equal(res3e.graphInstance.facts.size, 1);
+    } finally {
+        if (prevKernel === undefined) delete globalThis.__taCoreKernel__;
+        else globalThis.__taCoreKernel__ = prevKernel;
+    }
+
+    // 3f. End-to-end "No message generated" on 4-floor batch (without kernel, floor 0 triggers safety block unless escaped:true):
+    //     triggers short-backoff retry -> binary split (4 -> 2 -> 1) -> single-floor escaped:true (\uXXXX) recovery -> all 4 floors succeed!
+    const seenSplitCounts = [];
+    let sawEscapedFloor0 = false;
+    const res3f = await runScenario({
+        chat: chat4,
+        summaryApi: { mode: 'tavern' },
+        useRealGenerateSummary: true,
+        contextExtra: {
+            generateRaw: async (rawOpts) => {
+                const isEscaped = rawOpts.prompt.includes('ARCHIVE ENCODING NOTICE');
+                const count = [...rawOpts.prompt.matchAll(/^\[?SOURCE \d+\]?$/gm)].length;
+                seenSplitCounts.push({ count, isEscaped });
+                // Floor 0 contains "档案0" — simulate upstream returning "No message generated" whenever floor 0 is sent unescaped
+                if (!isEscaped && rawOpts.prompt.includes('档案0')) {
+                    throw new Error('No message generated');
+                }
+                if (isEscaped) {
+                    sawEscapedFloor0 = true;
+                    assert.equal(count, 1, 'escaped:true 兜底应在单楼 (activeBatch.length === 1) 触发');
+                    assert.ok(rawOpts.prompt.includes('\\u6863\\u68480') || !rawOpts.prompt.includes('档案0'), 'escaped:true 必须使用 \\uXXXX Unicode 编码');
+                    return JSON.stringify({
+                        items: [{
+                            source: 0,
+                            storyTime: '第1天·夜',
+                            facts: [{ id: 'f0', content: '第0楼：林岚检查了档案0。', quote: '第0楼：林岚检查了档案0。' }],
+                            participants: ['林岚'],
+                            grants: [{ npcId: '林岚', factId: 'f0', sourceType: 'ACTOR', quote: '第0楼：林岚检查了档案0。' }]
+                        }]
+                    });
+                }
+                return makeReply(rawOpts.prompt);
+            }
+        }
+    });
+    assert.ok(seenSplitCounts.some(x => x.count === 4 && !x.isEscaped), '应先尝试 4 条整批');
+    assert.ok(seenSplitCounts.some(x => x.count === 2 && !x.isEscaped), 'EMPTY_OUTPUT 必须触发 4 -> 2 二分拆批');
+    assert.ok(seenSplitCounts.some(x => x.count === 1 && !x.isEscaped), 'EMPTY_OUTPUT 必须继续拆批至单楼 1');
+    assert.equal(sawEscapedFloor0, true, '单楼仍遇 No message generated 时必须激活 escaped:true (\\uXXXX) 兜底成功');
+    assert.equal(res3f.graphInstance.facts.size, 4, '拆批与单楼转义兜底后全部 4 楼应完整入库');
 }
 
 console.log('[PASS] verify_backfill_resilience: provider_api error codes/summaries, backfill JSON tolerance/budget/rules, and index retry/split/lock all passed');

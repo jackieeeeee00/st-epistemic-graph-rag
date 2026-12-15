@@ -649,19 +649,41 @@ export async function fetchProviderModels(kind, config, keyOverride, signal) {
     });
 }
 
-export async function generateSummary(config, { systemPrompt = '', prompt = '', responseLength = undefined, signal = undefined, timeoutMs = 300000 } = {}, ctx = {}, keyOverride) {
+const EMPTY_GENERATION_ERR_RE = /no message generated|empty response|empty message|empty completion|no content generated/i;
+
+function normalizeEmptyGenerationError(err, label = '酒馆主接口') {
+    if (!err || err.name === 'AbortError' || err.code === 'TIMEOUT') return err;
+    const origMsg = String(err?.message || err || '').trim();
+    if (!origMsg || !EMPTY_GENERATION_ERR_RE.test(origMsg)) return err;
+    const detail = /^no message generated$/i.test(origMsg) ? 'No message generated' : origMsg;
+    const upgradedMsg = `${label}未生成文本（${detail}：可能触发安全拦截、思考链占满输出或上游空返回）`;
+    const wrapped = new Error(upgradedMsg);
+    wrapped.code = 'EMPTY_OUTPUT';
+    wrapped.rawMessage = err.rawMessage || origMsg;
+    if (err.status !== undefined) wrapped.status = err.status;
+    wrapped.cause = err;
+    return wrapped;
+}
+
+export async function generateSummary(config, { systemPrompt = '', prompt = '', responseLength = undefined, signal = undefined, timeoutMs = 300000, bypassTransAmFetch = true } = {}, ctx = {}, keyOverride) {
     const normalized = normalizeProviderConfig('summary', config);
     const hasExplicitLength = hasExplicitResponseLength(responseLength);
     const timeoutSec = Math.max(1, Math.round((Number(timeoutMs) || 300000) / 1000));
+    const runMaybeBypass = fn => (bypassTransAmFetch === false ? fn() : withTransAmFetchBypass(fn));
 
     if (normalized.mode === 'tavern') {
         if (typeof ctx.generateRaw !== 'function') throw new Error('当前上下文不支持酒馆原生生成');
         const rawOpts = { systemPrompt, prompt, trimNames: false };
         if (hasExplicitLength) rawOpts.responseLength = responseLength;
-        const content = await runWithAbortAndTimeout(
-            () => withTransAmFetchBypass(() => ctx.generateRaw(rawOpts)),
-            { signal, timeoutMs, timeoutMessage: `酒馆主接口等待超时（已超过 ${timeoutSec} 秒），请检查模型响应速度或反代超时设置` }
-        );
+        let content;
+        try {
+            content = await runWithAbortAndTimeout(
+                () => runMaybeBypass(() => ctx.generateRaw(rawOpts)),
+                { signal, timeoutMs, timeoutMessage: `酒馆主接口等待超时（已超过 ${timeoutSec} 秒），请检查模型响应速度或反代超时设置` }
+            );
+        } catch (err) {
+            throw normalizeEmptyGenerationError(err, '酒馆主接口');
+        }
         if (typeof content !== 'string' || !content.trim()) {
             throw Object.assign(new Error('酒馆主接口返回为空（可能上游超时或思考链占满输出）'), { code: 'EMPTY_OUTPUT' });
         }
@@ -672,16 +694,21 @@ export async function generateSummary(config, { systemPrompt = '', prompt = '', 
         const service = ctx.ConnectionManagerRequestService;
         if (!service?.sendRequest || !normalized.profileId) throw new Error('当前酒馆未提供所选连接档请求服务');
         const maxTokens = hasExplicitLength ? responseLength : undefined;
-        const result = await runWithAbortAndTimeout(
-            effectiveSignal => withTransAmFetchBypass(() => service.sendRequest(
-                normalized.profileId,
-                [{ role: 'system', content: systemPrompt }, { role: 'user', content: prompt }],
-                maxTokens,
-                { includePreset: false, includeInstruct: false, stream: false },
-                effectiveSignal
-            )),
-            { signal, timeoutMs, timeoutMessage: `连接档请求等待超时（已超过 ${timeoutSec} 秒），请检查模型响应速度` }
-        );
+        let result;
+        try {
+            result = await runWithAbortAndTimeout(
+                effectiveSignal => runMaybeBypass(() => service.sendRequest(
+                    normalized.profileId,
+                    [{ role: 'system', content: systemPrompt }, { role: 'user', content: prompt }],
+                    maxTokens,
+                    { includePreset: false, includeInstruct: false, stream: false },
+                    effectiveSignal
+                )),
+                { signal, timeoutMs, timeoutMessage: `连接档请求等待超时（已超过 ${timeoutSec} 秒），请检查模型响应速度` }
+            );
+        } catch (err) {
+            throw normalizeEmptyGenerationError(err, '连接档');
+        }
         const content = typeof result === 'string' ? result : result?.content;
         if (typeof content !== 'string' || !content.trim()) throw Object.assign(new Error('连接档未返回文本'), { code: 'EMPTY_OUTPUT' });
         return content;

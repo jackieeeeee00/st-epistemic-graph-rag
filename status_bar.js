@@ -39,11 +39,19 @@ function normalizeUiState(uiState = {}) {
     const editingNpcId = typeof uiState?.editingNpcId === 'string' && uiState.editingNpcId.trim()
         ? uiState.editingNpcId.trim()
         : null;
+    const rawExpandedCores = uiState?.expandedCoreIds;
+    const expandedCoreIds = new Set();
+    if (rawExpandedCores instanceof Set || Array.isArray(rawExpandedCores)) {
+        for (const key of rawExpandedCores) {
+            if (typeof key === 'string' && key.trim()) expandedCoreIds.add(key.trim());
+        }
+    }
     return {
         expanded: Boolean(uiState?.expanded),
         activeTab,
         showAllNpcs,
-        editingNpcId
+        editingNpcId,
+        expandedCoreIds
     };
 }
 
@@ -264,8 +272,12 @@ export function renderStatusBarHtml(viewModel = {}, uiState = {}) {
               ${statusBadges.length > 0 ? `<div class="eg-sbar-badges">${statusBadges.join('')}</div>` : ''}
               ${detailLines.length > 0 ? `<div class="eg-sbar-fields">${detailLines.join('')}</div>` : ''}
               ${abilities.length > 0 ? `<div class="eg-sbar-abilities"><span class="eg-sbar-field-label">专长</span>${abilities.map(a => `<span class="eg-sbar-ability-tag">${escapeHtml(a)}</span>`).join('')}</div>` : ''}
-              ${npcCores.length > 0 ? `<div class="eg-sbar-npc-cores">${npcCores.map(cf => `<div class="eg-sbar-core-item"><span class="eg-sbar-core-star">⭐</span>${cf.storyTime ? `<span class="eg-sbar-core-time">${escapeHtml(cf.storyTime)}</span>` : ''}<span class="eg-sbar-core-text">${escapeHtml(cf.content)}</span></div>`).join('')}</div>` : ''}
-              ${(!statusBadges.length && !detailLines.length && !abilities.length && !npcCores.length) ? '<div class="eg-sbar-card-muted">暂无状态与核心记忆记录，可点击右上角「✏️ 改状态」手动标注</div>' : ''}
+              ${npcCores.length > 0 ? `<div class="eg-sbar-npc-cores">${npcCores.map((cf, idx) => {
+                  const coreKey = `npc:${npcId}:${cf.factId || cf.shortId || idx}`;
+                  const isCoreExpanded = ui.expandedCoreIds.has(coreKey);
+                  return `<div class="eg-sbar-core-item ${isCoreExpanded ? 'is-expanded' : ''}" data-sbar-action="toggle-core-expand" data-core-key="${escapeHtml(coreKey)}" data-fact-id="${escapeHtml(cf.factId || cf.shortId || '')}" role="button" tabindex="0" aria-expanded="${isCoreExpanded ? 'true' : 'false'}" title="点击展开/收起完整核心记忆"><div class="eg-sbar-core-meta"><span class="eg-sbar-core-star" aria-hidden="true">⭐</span>${cf.storyTime ? `<span class="eg-sbar-core-time">${escapeHtml(cf.storyTime)}</span>` : ''}</div><div class="eg-sbar-core-text">${escapeHtml(cf.content || '')}</div></div>`;
+              }).join('')}</div>` : ''}
+              ${(!statusBadges.length && !detailLines.length && !abilities.length && !npcCores.length) ? '<div class="eg-sbar-card-muted">暂无状态记录（对话推进后自动更新，或点右上角「改状态」手填）</div>' : ''}
               <div class="eg-sbar-edit-form" data-npc-edit-form="${escapeHtml(npcId)}" ${isEditing ? '' : 'hidden'}>
                 ${editFormRows}
               </div>
@@ -293,12 +305,18 @@ export function renderStatusBarHtml(viewModel = {}, uiState = {}) {
 
     // Tab 3: 剧情与运行
     const coreFactsHtml = vm.coreFacts.length > 0
-        ? `<ul class="eg-sbar-core-list">${vm.coreFacts.map(cf => `
-            <li class="eg-sbar-core-row" data-fact-id="${escapeHtml(cf.factId || cf.shortId || '')}">
-              <span class="eg-sbar-core-star">⭐</span>
-              ${cf.storyTime ? `<span class="eg-sbar-core-time">${escapeHtml(cf.storyTime)}</span>` : ''}
-              <span class="eg-sbar-core-content">${escapeHtml(cf.content || '')}</span>
-            </li>`).join('')}</ul>`
+        ? `<ul class="eg-sbar-core-list">${vm.coreFacts.map((cf, idx) => {
+            const coreKey = `runtime:${cf.factId || cf.shortId || idx}`;
+            const isCoreExpanded = ui.expandedCoreIds.has(coreKey);
+            return `
+            <li class="eg-sbar-core-row eg-sbar-core-item ${isCoreExpanded ? 'is-expanded' : ''}" data-sbar-action="toggle-core-expand" data-core-key="${escapeHtml(coreKey)}" data-fact-id="${escapeHtml(cf.factId || cf.shortId || '')}" role="button" tabindex="0" aria-expanded="${isCoreExpanded ? 'true' : 'false'}" title="点击展开/收起完整核心记忆">
+              <div class="eg-sbar-core-meta">
+                <span class="eg-sbar-core-star" aria-hidden="true">⭐</span>
+                ${cf.storyTime ? `<span class="eg-sbar-core-time">${escapeHtml(cf.storyTime)}</span>` : ''}
+              </div>
+              <div class="eg-sbar-core-text eg-sbar-core-content">${escapeHtml(cf.content || '')}</div>
+            </li>`;
+        }).join('')}</ul>`
         : '<div class="eg-sbar-empty-sub">暂未记录关键剧情转折与核心记忆</div>';
 
     const runtimeHtml = `
@@ -469,7 +487,8 @@ export function createStatusBarController(options = {}) {
         expanded: false,
         activeTab: 'npcs',
         showAllNpcs: false,
-        editingNpcId: null
+        editingNpcId: null,
+        expandedCoreIds: new Set()
     };
 
     function syncVisibilityAndRender() {
@@ -579,6 +598,19 @@ export function createStatusBarController(options = {}) {
             return;
         }
 
+        if (action === 'toggle-core-expand') {
+            ev?.stopPropagation?.();
+            const coreKey = readAttr(actionEl, 'coreKey', 'data-core-key') || readAttr(actionEl, 'factId', 'data-fact-id');
+            if (!coreKey) return;
+            if (uiState.expandedCoreIds.has(coreKey)) {
+                uiState.expandedCoreIds.delete(coreKey);
+            } else {
+                uiState.expandedCoreIds.add(coreKey);
+            }
+            syncVisibilityAndRender();
+            return;
+        }
+
         if (action === 'disable-status-bar') {
             uiState.expanded = false;
             uiState.editingNpcId = null;
@@ -598,6 +630,20 @@ export function createStatusBarController(options = {}) {
                 ev.preventDefault?.();
                 const val = typeof ev.target.value === 'string' ? ev.target.value : '';
                 void onSaveOverride(npcId, inputField, val);
+                return;
+            }
+        }
+        if ((ev.key === 'Enter' || ev.key === ' ') && ev.target && rootEl) {
+            const actionEl = findActionNode(ev.target, rootEl);
+            if (actionEl && readAttr(actionEl, 'sbarAction', 'data-sbar-action') === 'toggle-core-expand') {
+                ev.preventDefault?.();
+                ev.stopPropagation?.();
+                const coreKey = readAttr(actionEl, 'coreKey', 'data-core-key') || readAttr(actionEl, 'factId', 'data-fact-id');
+                if (coreKey) {
+                    if (uiState.expandedCoreIds.has(coreKey)) uiState.expandedCoreIds.delete(coreKey);
+                    else uiState.expandedCoreIds.add(coreKey);
+                    syncVisibilityAndRender();
+                }
             }
         }
     }
@@ -685,6 +731,7 @@ export function createStatusBarController(options = {}) {
             if (lastChatId !== '') {
                 uiState.expanded = false;
                 uiState.editingNpcId = null;
+                uiState.expandedCoreIds.clear();
             }
             lastChatId = nextChatId;
         }
@@ -726,6 +773,7 @@ export function createStatusBarController(options = {}) {
         rootEl = null;
         uiState.expanded = false;
         uiState.editingNpcId = null;
+        uiState.expandedCoreIds.clear();
     }
 
     return {
@@ -734,7 +782,7 @@ export function createStatusBarController(options = {}) {
         update,
         collapse,
         expand,
-        getUiState: () => ({ ...uiState }),
+        getUiState: () => ({ ...uiState, expandedCoreIds: [...uiState.expandedCoreIds] }),
         getRootElement: () => rootEl
     };
 }

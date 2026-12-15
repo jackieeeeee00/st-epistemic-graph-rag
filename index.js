@@ -1167,6 +1167,7 @@ async function startBackfill(mode = 'gap') {
             `${err?.message || ''} ${err?.rawMessage || ''}`
         );
     let forceToolFreeBypass = true;
+    let toolDiscardBlockedNonBypass = false;
 
     const waitWithAbort = (ms, signal) => new Promise((resolve, reject) => {
         if (signal?.aborted) {
@@ -1189,8 +1190,7 @@ async function startBackfill(mode = 'gap') {
         const apiCfg = getSettings().summaryApi || { mode: 'tavern' };
         const isKernelManagedMode = apiCfg.mode === 'tavern' || apiCfg.mode === 'profile';
         const bypassKernelTool = forceToolFreeBypass && isKernelManagedMode;
-        const transAmActive = !bypassKernelTool && detectTransAmKernel() && isKernelManagedMode;
-        const useInternalEscape = escaped && !transAmActive;
+        const useInternalEscape = Boolean(escaped);
         const baseSys = buildBackfillSystemPrompt(extractionRules, {
             mode: apiCfg.mode,
             customSystemPrefix: apiCfg.customSystemPrefix
@@ -1212,6 +1212,7 @@ async function startBackfill(mode = 'gap') {
                 systemPrompt: attemptSysPrompt,
                 prompt,
                 ...(responseLength !== undefined ? { responseLength } : {}),
+                bypassTransAmFetch: bypassKernelTool,
                 signal: controller?.signal,
                 timeoutMs: 300000
             }, ctx);
@@ -1240,16 +1241,40 @@ async function startBackfill(mode = 'gap') {
     };
 
     const runAttemptWithBackoff = async (targetBatch, opts = {}) => {
+        let triedNonBypass = false;
+        let emptyRetryCount = 0;
         for (let retry = 0; ; retry++) {
             try {
                 return await runSingleAttempt(targetBatch, opts);
             } catch (err) {
                 if (!active() || err?.name === 'AbortError') throw err;
                 const curMode = getSettings().summaryApi?.mode || 'tavern';
-                if (!forceToolFreeBypass && detectTransAmKernel() && (curMode === 'tavern' || curMode === 'profile') && isToolCallDiscardError(err)) {
+                const isKernelMode = curMode === 'tavern' || curMode === 'profile';
+                if (!forceToolFreeBypass && detectTransAmKernel() && isKernelMode && isToolCallDiscardError(err)) {
                     forceToolFreeBypass = true;
+                    toolDiscardBlockedNonBypass = true;
                     setProgress('检测到上游因工具调用异常丢弃响应 (502)，已自动切换无工具直连模式重试…');
                     continue;
+                }
+                if (err?.code === 'EMPTY_OUTPUT') {
+                    if (forceToolFreeBypass && !triedNonBypass && !toolDiscardBlockedNonBypass && detectTransAmKernel() && isKernelMode) {
+                        triedNonBypass = true;
+                        forceToolFreeBypass = false;
+                        setProgress('检测到主接口空返回，已尝试关闭旁路交由 TRANS-AM 内核接管重试…');
+                        continue;
+                    }
+                    if (triedNonBypass && !forceToolFreeBypass) {
+                        forceToolFreeBypass = true;
+                    }
+                    if (emptyRetryCount < 1 && retry < 1) {
+                        emptyRetryCount++;
+                        const delayMs = 1200;
+                        setProgress(`检测到接口空返回，等待 ${Math.max(1, Math.ceil(delayMs / 1000))} 秒后自动重试（第 1/1 次）…`);
+                        await waitWithAbort(delayMs, controller?.signal);
+                        if (!active()) return { aborted: true, decoded: [] };
+                        continue;
+                    }
+                    throw err;
                 }
                 if (isRateLimitError(err) && retry < 3) {
                     const delayMs = Number.isFinite(err?.retryAfterMs) ? err.retryAfterMs : (2000 * (2 ** retry));
@@ -1320,12 +1345,16 @@ async function startBackfill(mode = 'gap') {
                         if (activeBatch.length > 1 && (isSplitableBatchError(err) || err?.code === 'MODEL_REFUSAL')) {
                             if (isSplitableBatchError(err)) didCapacitySplit = true;
                             activeBatch = activeBatch.slice(0, Math.ceil(activeBatch.length / 2));
-                            const reasonLabel = err?.code === 'MODEL_REFUSAL' ? '内容拒答' : '截断/超限或格式异常';
+                            const reasonLabel = err?.code === 'MODEL_REFUSAL'
+                                ? '内容拒答'
+                                : (err?.code === 'EMPTY_OUTPUT' ? '空返回/无文本生成' : '截断/超限或格式异常');
                             setProgress(`检测到${reasonLabel}，本批二分拆分为 ${activeBatch.length} 条继续…`);
                             continue;
                         }
                         if (activeBatch.length === 1 && isRecoverableDecodeError(err)) {
-                            setProgress('检测到模型拒答/格式异常，正在切换编码防拒答模式重试…');
+                            setProgress(err?.code === 'EMPTY_OUTPUT'
+                                ? '检测到接口空返回，正在切换编码防拦截模式重试…'
+                                : '检测到模型拒答/格式异常，正在切换编码防拒答模式重试…');
                             try {
                                 attemptRes = await runAttemptWithBackoff(activeBatch, { escaped: true });
                                 lastErr = null;
