@@ -96,14 +96,66 @@ export function normalizeProviderConfig(kind, config = {}, options = {}) {
 function getTransAmKernel(env = globalThis) {
     try {
         if (env?.__taCoreKernel__) return env.__taCoreKernel__;
+        if (env?.__twintailPlugin__) return env.__twintailPlugin__;
     } catch { /* ignore */ }
     try {
         if (env?.window?.__taCoreKernel__) return env.window.__taCoreKernel__;
+        if (env?.window?.__twintailPlugin__) return env.window.__twintailPlugin__;
     } catch { /* ignore */ }
     try {
         if (env?.window?.top?.__taCoreKernel__) return env.window.top.__taCoreKernel__;
+        if (env?.window?.top?.__twintailPlugin__) return env.window.top.__twintailPlugin__;
     } catch { /* ignore cross-origin */ }
     return null;
+}
+
+let activeFetchBypassCount = 0;
+const savedBypassStates = new Map();
+
+function collectTwinTailFetchEntries(env) {
+    const entries = new Set();
+    const scopes = [];
+    try { if (env) scopes.push(env); } catch { /* ignore */ }
+    try { if (env?.window) scopes.push(env.window); } catch { /* ignore */ }
+    try { if (env?.window?.parent) scopes.push(env.window.parent); } catch { /* ignore */ }
+    try { if (env?.window?.top) scopes.push(env.window.top); } catch { /* ignore */ }
+
+    for (const scope of scopes) {
+        try {
+            let f = scope.fetch;
+            let hops = 0;
+            while (f && typeof f === 'function' && f.__twintailPlugin_fetch_v1__ && hops < 8) {
+                const marker = f.__twintailPlugin_fetch_v1__;
+                entries.add(marker);
+                hops++;
+                f = marker.original || marker.base;
+            }
+        } catch { /* ignore cross-origin */ }
+    }
+    return Array.from(entries);
+}
+
+export async function withTransAmFetchBypass(fn, env = globalThis) {
+    const entries = collectTwinTailFetchEntries(env);
+    activeFetchBypassCount++;
+    try {
+        for (const entry of entries) {
+            if (!savedBypassStates.has(entry)) {
+                savedBypassStates.set(entry, Boolean(entry.bypass));
+            }
+            entry.bypass = true;
+        }
+        return await fn();
+    } finally {
+        activeFetchBypassCount--;
+        if (activeFetchBypassCount <= 0) {
+            activeFetchBypassCount = 0;
+            for (const [entry, orig] of savedBypassStates.entries()) {
+                entry.bypass = orig;
+            }
+            savedBypassStates.clear();
+        }
+    }
 }
 
 export function detectTransAmKernel(env = globalThis) {
@@ -264,7 +316,7 @@ async function runWithAbortAndTimeout(fn, { signal, timeoutMs, timeoutMessage })
     let onAbort;
     const abortPromise = new Promise((_, reject) => {
         onAbort = () => {
-            if (guard.isTimedOut()) reject(new Error(timeoutMessage));
+            if (guard.isTimedOut()) reject(Object.assign(new Error(timeoutMessage), { code: 'TIMEOUT' }));
             else reject(createAbortError('已停止生成'));
         };
         if (activeSignal.aborted) onAbort();
@@ -274,7 +326,7 @@ async function runWithAbortAndTimeout(fn, { signal, timeoutMs, timeoutMessage })
     try {
         return await Promise.race([rawPromise, abortPromise]);
     } catch (error) {
-        if (guard.isTimedOut()) throw new Error(timeoutMessage);
+        if (guard.isTimedOut()) throw Object.assign(new Error(timeoutMessage), { code: 'TIMEOUT' });
         if (guard.isAborted()) throw createAbortError('已停止生成');
         throw error;
     } finally {
@@ -328,14 +380,40 @@ async function readErrorMeta(response) {
     return { tag, rawMessage };
 }
 
+function redactApiKeys(text) {
+    if (!text) return '';
+    return String(text)
+        .replace(/sk-[A-Za-z0-9_-]{8,}/g, '***')
+        .replace(/AIza[A-Za-z0-9_-]{10,}/g, '***');
+}
+
 async function buildHttpError(prefix, response) {
     const { tag, rawMessage } = await readErrorMeta(response);
-    const err = new Error(`${prefix} (HTTP ${response.status}${tag ? ' ' + tag : ''})`);
+    const safeRaw = redactApiKeys(rawMessage);
+    const summary = safeRaw ? safeRaw.replace(/\s+/g, ' ').trim().slice(0, 180) : '';
+    const err = new Error(`${prefix} (HTTP ${response.status}${tag ? ' ' + tag : ''})${summary ? `: ${summary}` : ''}`);
     err.status = response.status;
     const retryAfterMs = parseRetryAfterMs(response);
     if (retryAfterMs !== undefined) err.retryAfterMs = retryAfterMs;
-    if (rawMessage) err.rawMessage = rawMessage;
+    if (safeRaw) err.rawMessage = safeRaw;
     return err;
+}
+
+async function parseJsonResponse(response) {
+    if (typeof response?.text !== 'function') {
+        try {
+            return await response.json();
+        } catch {
+            throw new Error('API 返回了无效 JSON，请核对基础地址');
+        }
+    }
+    const rawText = await response.text();
+    try {
+        return JSON.parse(rawText);
+    } catch {
+        const preview = String(rawText || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+        throw new Error(`API 返回了无效 JSON，请核对基础地址${preview ? `: ${preview}` : ''}`);
+    }
 }
 
 function extractTextFromParts(content) {
@@ -431,7 +509,7 @@ function extractGoogleText(data) {
         throw err;
     }
 
-    throw new Error('API 未返回文本');
+    throw Object.assign(new Error('API 未返回文本'), { code: 'EMPTY_OUTPUT' });
 }
 
 function resolveDirectFetch(fetchFn = globalThis.fetch) {
@@ -456,8 +534,7 @@ async function compatibleRequest(kind, config, payload, keyOverride, signal) {
         body: JSON.stringify(payload)
     });
     if (!response.ok) throw await buildHttpError('API 请求失败', response);
-    try { return await response.json(); }
-    catch { throw new Error('API 返回了无效 JSON，请核对基础地址'); }
+    return await parseJsonResponse(response);
 }
 
 async function googleRequest(kind, config, endpointPath, payload, keyOverride, signal) {
@@ -472,8 +549,7 @@ async function googleRequest(kind, config, endpointPath, payload, keyOverride, s
         body: JSON.stringify(payload)
     });
     if (!response.ok) throw await buildHttpError('API 请求失败', response);
-    try { return await response.json(); }
-    catch { throw new Error('API 返回了无效 JSON，请核对基础地址'); }
+    return await parseJsonResponse(response);
 }
 
 export async function fetchProviderModels(kind, config, keyOverride, signal) {
@@ -573,21 +649,43 @@ export async function fetchProviderModels(kind, config, keyOverride, signal) {
     });
 }
 
-export async function generateSummary(config, { systemPrompt = '', prompt = '', responseLength = undefined, signal = undefined, timeoutMs = 300000 } = {}, ctx = {}, keyOverride) {
+const EMPTY_GENERATION_ERR_RE = /no message generated|empty response|empty message|empty completion|no content generated/i;
+
+function normalizeEmptyGenerationError(err, label = '酒馆主接口') {
+    if (!err || err.name === 'AbortError' || err.code === 'TIMEOUT') return err;
+    const origMsg = String(err?.message || err || '').trim();
+    if (!origMsg || !EMPTY_GENERATION_ERR_RE.test(origMsg)) return err;
+    const detail = /^no message generated$/i.test(origMsg) ? 'No message generated' : origMsg;
+    const upgradedMsg = `${label}未生成文本（${detail}：可能触发安全拦截、思考链占满输出或上游空返回）`;
+    const wrapped = new Error(upgradedMsg);
+    wrapped.code = 'EMPTY_OUTPUT';
+    wrapped.rawMessage = err.rawMessage || origMsg;
+    if (err.status !== undefined) wrapped.status = err.status;
+    wrapped.cause = err;
+    return wrapped;
+}
+
+export async function generateSummary(config, { systemPrompt = '', prompt = '', responseLength = undefined, signal = undefined, timeoutMs = 300000, bypassTransAmFetch = true } = {}, ctx = {}, keyOverride) {
     const normalized = normalizeProviderConfig('summary', config);
     const hasExplicitLength = hasExplicitResponseLength(responseLength);
     const timeoutSec = Math.max(1, Math.round((Number(timeoutMs) || 300000) / 1000));
+    const runMaybeBypass = fn => (bypassTransAmFetch === false ? fn() : withTransAmFetchBypass(fn));
 
     if (normalized.mode === 'tavern') {
         if (typeof ctx.generateRaw !== 'function') throw new Error('当前上下文不支持酒馆原生生成');
         const rawOpts = { systemPrompt, prompt, trimNames: false };
         if (hasExplicitLength) rawOpts.responseLength = responseLength;
-        const content = await runWithAbortAndTimeout(
-            () => ctx.generateRaw(rawOpts),
-            { signal, timeoutMs, timeoutMessage: `酒馆主接口等待超时（已超过 ${timeoutSec} 秒），请检查模型响应速度或反代超时设置` }
-        );
+        let content;
+        try {
+            content = await runWithAbortAndTimeout(
+                () => runMaybeBypass(() => ctx.generateRaw(rawOpts)),
+                { signal, timeoutMs, timeoutMessage: `酒馆主接口等待超时（已超过 ${timeoutSec} 秒），请检查模型响应速度或反代超时设置` }
+            );
+        } catch (err) {
+            throw normalizeEmptyGenerationError(err, '酒馆主接口');
+        }
         if (typeof content !== 'string' || !content.trim()) {
-            throw new Error('酒馆主接口返回为空（可能上游超时或思考链占满输出）');
+            throw Object.assign(new Error('酒馆主接口返回为空（可能上游超时或思考链占满输出）'), { code: 'EMPTY_OUTPUT' });
         }
         return content;
     }
@@ -596,18 +694,23 @@ export async function generateSummary(config, { systemPrompt = '', prompt = '', 
         const service = ctx.ConnectionManagerRequestService;
         if (!service?.sendRequest || !normalized.profileId) throw new Error('当前酒馆未提供所选连接档请求服务');
         const maxTokens = hasExplicitLength ? responseLength : undefined;
-        const result = await runWithAbortAndTimeout(
-            effectiveSignal => service.sendRequest(
-                normalized.profileId,
-                [{ role: 'system', content: systemPrompt }, { role: 'user', content: prompt }],
-                maxTokens,
-                { includePreset: false, includeInstruct: false, stream: false },
-                effectiveSignal
-            ),
-            { signal, timeoutMs, timeoutMessage: `连接档请求等待超时（已超过 ${timeoutSec} 秒），请检查模型响应速度` }
-        );
+        let result;
+        try {
+            result = await runWithAbortAndTimeout(
+                effectiveSignal => runMaybeBypass(() => service.sendRequest(
+                    normalized.profileId,
+                    [{ role: 'system', content: systemPrompt }, { role: 'user', content: prompt }],
+                    maxTokens,
+                    { includePreset: false, includeInstruct: false, stream: false },
+                    effectiveSignal
+                )),
+                { signal, timeoutMs, timeoutMessage: `连接档请求等待超时（已超过 ${timeoutSec} 秒），请检查模型响应速度` }
+            );
+        } catch (err) {
+            throw normalizeEmptyGenerationError(err, '连接档');
+        }
         const content = typeof result === 'string' ? result : result?.content;
-        if (typeof content !== 'string' || !content.trim()) throw new Error('连接档未返回文本');
+        if (typeof content !== 'string' || !content.trim()) throw Object.assign(new Error('连接档未返回文本'), { code: 'EMPTY_OUTPUT' });
         return content;
     }
 
@@ -642,7 +745,7 @@ export async function generateSummary(config, { systemPrompt = '', prompt = '', 
         { signal, timeoutMs, timeoutMessage: `自定义接口等待超时（已超过 ${timeoutSec} 秒），请检查模型响应速度或接口地址` }
     );
     const text = extractChoiceText(data);
-    if (typeof text !== 'string' || !text.trim()) throw new Error('API 未返回文本');
+    if (typeof text !== 'string' || !text.trim()) throw Object.assign(new Error('API 未返回文本'), { code: 'EMPTY_OUTPUT' });
     return text;
 }
 

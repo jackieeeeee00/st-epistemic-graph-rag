@@ -206,7 +206,13 @@ const lastAssistant = context.chat[1];
 const noMemories = [lastAssistant];
 await interceptor(noMemories, 8192, () => {}, 'continue');
 assert.equal(prompts.get('epistemic_graph_rag'), '');
-assert.doesNotMatch(noMemories[0].mes, /violet whistle/, 'known absence must mask the latest assistant floor even without memories');
+assert.match(noMemories[0].mes, /violet whistle/, 'default cache_friendly preserves recent assistant floor without masking');
+
+settings['st-epistemic-graph-rag'].isolationMode = 'strict';
+const noMemoriesStrict = [lastAssistant];
+await interceptor(noMemoriesStrict, 8192, () => {}, 'continue');
+assert.doesNotMatch(noMemoriesStrict[0].mes, /violet whistle/, 'known absence must mask the latest assistant floor in strict mode');
+settings['st-epistemic-graph-rag'].isolationMode = 'cache_friendly';
 assert.match(lastAssistant.mes, /violet whistle/, 'stored text remains intact');
 const lastPlayer = [{ ...lastAssistant, is_user: true }];
 await interceptor(lastPlayer, 8192, () => {}, 'normal');

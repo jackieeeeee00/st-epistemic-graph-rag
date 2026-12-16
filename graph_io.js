@@ -82,7 +82,11 @@ export async function importGraphJson(text, targetGraph) {
                 summary: ev.summary || '',
                 ...(ev.floorStamp !== undefined && { floorStamp: ev.floorStamp }),
                 ...(Array.isArray(ev.userMsgPresent) && { userMsgPresent: [...ev.userMsgPresent] }),
-                ...(ev.backfill && { backfill: ev.backfill })
+                ...(ev.backfill && { backfill: ev.backfill }),
+                ...(ev.statusDelta && typeof ev.statusDelta === 'object' && { statusDelta: ev.statusDelta }),
+                ...(ev.status && typeof ev.status === 'object' && !ev.statusDelta && { status: ev.status }),
+                ...(Array.isArray(ev.relationDelta) && { relationDelta: ev.relationDelta }),
+                ...(Array.isArray(ev.relations) && !Array.isArray(ev.relationDelta) && { relations: ev.relations })
             },
             facts: cleanFacts
         }, { allowConsolidationFields: true });
@@ -92,6 +96,20 @@ export async function importGraphJson(text, targetGraph) {
     }
 
     const refused = targetGraph.applyGrants(grantsToApply);
+    if (payload.statusOverrides && typeof targetGraph.setManualStatusOverride === 'function') {
+        const rawOverrides = Array.isArray(payload.statusOverrides)
+            ? payload.statusOverrides
+            : (typeof payload.statusOverrides === 'object' ? Object.entries(payload.statusOverrides) : []);
+        for (const entry of rawOverrides) {
+            if (!Array.isArray(entry) || entry.length < 2) continue;
+            const [rawNpc, fieldMap] = entry;
+            if (typeof rawNpc !== 'string' || !rawNpc.trim() || !fieldMap || typeof fieldMap !== 'object') continue;
+            for (const [field, ov] of Object.entries(fieldMap)) {
+                if (!ov || typeof ov !== 'object' || typeof ov.value !== 'string') continue;
+                targetGraph.setManualStatusOverride(rawNpc, field, ov.value, ov.floor);
+            }
+        }
+    }
     targetGraph.rebuildDerivedIndexes?.();
     if (Array.isArray(payload.archivedNpcs)) {
         for (const id of payload.archivedNpcs) {
@@ -149,6 +167,8 @@ export function exportGraphJson(targetGraph, { includeEmbeddings = false } = {})
             ...(ev.floorStamp != null && { floorStamp: ev.floorStamp }),
             ...(Array.isArray(ev.userMsgPresent) && { userMsgPresent: ev.userMsgPresent }),
             ...(ev.backfill && { backfill: ev.backfill }),
+            ...(ev.statusDelta && typeof ev.statusDelta === 'object' && Object.keys(ev.statusDelta).length > 0 && { statusDelta: ev.statusDelta }),
+            ...(Array.isArray(ev.relationDelta) && ev.relationDelta.length > 0 && { relationDelta: ev.relationDelta }),
             facts: (factsByEvent.get(ev.id) || []).map(([, f]) => ({
                 id: f.id,
                 ...(f.shortId && { shortId: f.shortId }),
@@ -190,7 +210,8 @@ export function exportGraphJson(targetGraph, { includeEmbeddings = false } = {})
                     }))
             )
         })),
-        ...(data.coveredFloors?.length && { coveredFloors: data.coveredFloors })
+        ...(data.coveredFloors?.length && { coveredFloors: data.coveredFloors }),
+        ...(data.statusOverrides?.length && { statusOverrides: data.statusOverrides })
     }, null, 2);
 }
 

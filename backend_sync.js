@@ -21,6 +21,54 @@ function stripEdgeEmbeddings(edge) {
     return rest;
 }
 
+function cloneEventForBackup(ev) {
+    if (!ev || typeof ev !== 'object') return ev;
+    return {
+        ...ev,
+        ...(Array.isArray(ev.participants) ? { participants: [...ev.participants] } : {}),
+        ...(Array.isArray(ev.userMsgPresent) ? { userMsgPresent: [...ev.userMsgPresent] } : {}),
+        ...(ev.statusDelta && typeof ev.statusDelta === 'object'
+            ? {
+                statusDelta: Object.fromEntries(
+                    Object.entries(ev.statusDelta).map(([npcId, fields]) => [
+                        npcId,
+                        fields && typeof fields === 'object' ? { ...fields } : fields
+                    ])
+                )
+            }
+            : {}),
+        ...(Array.isArray(ev.relationDelta)
+            ? { relationDelta: ev.relationDelta.map(r => (r && typeof r === 'object' ? { ...r } : r)) }
+            : {})
+    };
+}
+
+function cloneStatusOverridesForBackup(rawOverrides) {
+    if (Array.isArray(rawOverrides)) {
+        return rawOverrides.map(([npcId, fieldMap]) => [
+            npcId,
+            fieldMap && typeof fieldMap === 'object'
+                ? Object.fromEntries(
+                    Object.entries(fieldMap).map(([f, ov]) => [f, ov && typeof ov === 'object' ? { ...ov } : ov])
+                )
+                : fieldMap
+        ]);
+    }
+    if (rawOverrides && typeof rawOverrides === 'object') {
+        return Object.fromEntries(
+            Object.entries(rawOverrides).map(([npcId, fieldMap]) => [
+                npcId,
+                fieldMap && typeof fieldMap === 'object'
+                    ? Object.fromEntries(
+                        Object.entries(fieldMap).map(([f, ov]) => [f, ov && typeof ov === 'object' ? { ...ov } : ov])
+                    )
+                    : fieldMap
+            ])
+        );
+    }
+    return null;
+}
+
 /**
  * 深拷贝序列化图谱并剥离全部向量字段，生成轻量纯 JSON 安全对象。
  * @param {object} serialized
@@ -28,12 +76,16 @@ function stripEdgeEmbeddings(edge) {
  */
 export function stripEmbeddingsFromSerialized(serialized) {
     if (!serialized || typeof serialized !== 'object') return {};
+    const clonedOverrides = cloneStatusOverridesForBackup(serialized.statusOverrides);
+    const hasOverrides = Array.isArray(clonedOverrides)
+        ? clonedOverrides.length > 0
+        : Boolean(clonedOverrides && Object.keys(clonedOverrides).length > 0);
     const out = {
         factSeq: Number.isFinite(serialized.factSeq) ? serialized.factSeq : 0,
         ...(Array.isArray(serialized.archivedNpcs) ? { archivedNpcs: [...serialized.archivedNpcs] } : {}),
         npcs: Array.isArray(serialized.npcs) ? serialized.npcs.map(([k, v]) => [k, v ? { ...v } : v]) : [],
         entities: Array.isArray(serialized.entities) ? serialized.entities.map(([k, arr]) => [k, Array.isArray(arr) ? [...arr] : []]) : [],
-        events: Array.isArray(serialized.events) ? serialized.events.map(([k, v]) => [k, v ? { ...v } : v]) : [],
+        events: Array.isArray(serialized.events) ? serialized.events.map(([k, v]) => [k, cloneEventForBackup(v)]) : [],
         facts: Array.isArray(serialized.facts) ? serialized.facts.map(([k, v]) => [k, stripFactEmbeddings(v)]) : [],
         knowledgeEdges: Array.isArray(serialized.knowledgeEdges)
             ? serialized.knowledgeEdges.map(([npcId, edgeList]) => [
@@ -46,6 +98,7 @@ export function stripEmbeddingsFromSerialized(serialized) {
             : [],
         coveredFloors: Array.isArray(serialized.coveredFloors) ? serialized.coveredFloors.map(([k, v]) => [k, v]) : [],
         ...(serialized.timeAnchor && typeof serialized.timeAnchor === 'object' ? { timeAnchor: { ...serialized.timeAnchor } } : {}),
+        ...(hasOverrides ? { statusOverrides: clonedOverrides } : {}),
         swipeBranches: Array.isArray(serialized.swipeBranches)
             ? serialized.swipeBranches.map(([floor, branches]) => [
                 floor,
@@ -55,7 +108,7 @@ export function stripEmbeddingsFromSerialized(serialized) {
                         snap && typeof snap === 'object'
                             ? {
                                 ...snap,
-                                events: Array.isArray(snap.events) ? snap.events.map(([k, v]) => [k, v ? { ...v } : v]) : [],
+                                events: Array.isArray(snap.events) ? snap.events.map(([k, v]) => [k, cloneEventForBackup(v)]) : [],
                                 facts: Array.isArray(snap.facts) ? snap.facts.map(([fid, f]) => [fid, stripFactEmbeddings(f)]) : [],
                                 edges: Array.isArray(snap.edges) ? snap.edges.map(([nid, fid, e]) => [nid, fid, stripEdgeEmbeddings(e)]) : [],
                                 presence: Array.isArray(snap.presence) ? [...snap.presence] : (snap.presence ?? null),

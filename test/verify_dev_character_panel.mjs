@@ -17,7 +17,7 @@ const api = vm.runInNewContext(source('index.js') + `
     activeGraphChatId = 'first';
     persistCurrentGraph = async id => recordSave(id);
     updateStatus = () => {};
-    ({ actions: wandActions, graph });
+    ({ actions: wandActions, graph, getSceneParticipation });
 `, {
     ...backfill, console, jQuery() {}, getContext: () => context, extension_settings: {},
     LongTermEpistemicGraph, GraphStorage: class {}, EmbeddingService: class {},
@@ -27,6 +27,21 @@ const api = vm.runInNewContext(source('index.js') + `
     importWorldbookSeed: async () => ({ imported: true }),
 });
 const a = api.actions;
+const spoken = { is_user: false, name: '神崎莲', mes: '凛冬和黑崎通话。' };
+const nextDraft = { is_user: true, name: '凛冬', mes: '我接着写作业。' };
+api.graph.events.set('phone-scene', {
+    messageId: 0, participants: ['凛冬'], userMsgPresent: ['黑崎琉生'], floorStamp: backfill.floorStamp(spoken),
+});
+const participation = chat => JSON.parse(JSON.stringify(api.getSceneParticipation(chat)));
+assert.deepEqual(participation([spoken, nextDraft]), {
+    floor: 0, present: ['凛冬'], heardPlayer: ['黑崎琉生'],
+}, 'Read only the committed scene, not the card name or next input');
+assert.deepEqual(participation([{ ...spoken, mes: '另一个分支' }]), { floor: 0, present: [], heardPlayer: [] },
+    'Never show participants from another swipe branch');
+assert.deepEqual(participation([spoken, { ...spoken, mes: '一轮还未入图的新回复。' }]), {
+    floor: 1, present: [], heardPlayer: [],
+}, 'An unrecorded latest floor must not borrow an old scene');
+api.graph.events.delete('phone-scene');
 const created = await a.createNpc({ name: '柳青' });
 assert.equal(created.npcId, '柳青');
 await assert.rejects(a.createNpc({ name: '柳青' }), /已存在/);

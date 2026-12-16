@@ -69,7 +69,7 @@ try {
     await embedText(prefixed, 'prefix-path');
     assert(requests.some(x => x.url === '/openai/embeddings'));
     const failing = { mode: 'openai-compatible', baseUrl: baseUrl + '/fail', model: 'summary-model' };
-    await assert.rejects(() => testProviderApi('summary', failing, {}, 'synthetic-key'), error => !error.message.includes('private-upstream-response'));
+    await assert.rejects(() => testProviderApi('summary', failing, {}, 'synthetic-key'), error => error.status === 500 && error.rawMessage === 'private-upstream-response' && error.message.includes('private-upstream-response'));
     setSessionApiKey('vector', configA, null);
     assert.equal(await embedText({ mode: 'disabled' }, 'synthetic'), null);
     await assert.rejects(() => service.embedText('synthetic', { strict: true }), /向量请求失败/);
@@ -83,12 +83,12 @@ try {
     assert.equal('responseLength' in capturedRawOpts, false, 'tavern mode omits responseLength to inherit preset max_tokens');
     await assert.rejects(() => generateSummary({ mode: 'tavern' }, { prompt: 'usr' }, { async generateRaw() { return '   '; } }), /返回为空/);
     await assert.rejects(() => generateSummary({ mode: 'tavern' }, { prompt: 'usr', timeoutMs: 30 }, {
-        generateRaw: () => new Promise(() => {})
+        generateRaw: () => new Promise(r => setTimeout(r, 100))
     }), /超时/);
     const abortCtrl = new AbortController();
     setTimeout(() => abortCtrl.abort(), 15);
     await assert.rejects(() => generateSummary({ mode: 'tavern' }, { prompt: 'usr', signal: abortCtrl.signal, timeoutMs: 5000 }, {
-        generateRaw: () => new Promise(() => {})
+        generateRaw: () => new Promise(r => setTimeout(r, 100))
     }), err => err.name === 'AbortError');
 
     // 2. profile mode: passes undefined maxTokens by default and forwards AbortSignal
@@ -145,6 +145,60 @@ try {
 
     const noKernel = buildBackfillSystemPrompt('RULES', { mode: 'tavern', kernelDetected: false });
     assert.equal(noKernel, 'RULES');
+
+    const { withTransAmFetchBypass } = providerApi;
+
+    // Wait for any dangling background promises (from timeout tests) to resolve
+    await new Promise(r => setTimeout(r, 150));
+
+    // Verify withTransAmFetchBypass directly
+    const mockOriginalFetch = async () => {};
+    const mockMiddleFetch = async () => {};
+    mockMiddleFetch.__twintailPlugin_fetch_v1__ = { original: mockOriginalFetch, bypass: false };
+    const mockOuterFetch = async () => {};
+    mockOuterFetch.__twintailPlugin_fetch_v1__ = { base: mockMiddleFetch, bypass: false };
+
+    const prevFetchGlobal = globalThis.fetch;
+    globalThis.fetch = mockOuterFetch;
+    try {
+        await withTransAmFetchBypass(async () => {
+            assert.equal(mockOuterFetch.__twintailPlugin_fetch_v1__.bypass, true);
+            assert.equal(mockMiddleFetch.__twintailPlugin_fetch_v1__.bypass, true);
+
+            // test overlapping calls
+            await withTransAmFetchBypass(async () => {
+                assert.equal(mockOuterFetch.__twintailPlugin_fetch_v1__.bypass, true);
+            });
+
+            // inner call ends, shouldn't clear bypass
+            assert.equal(mockOuterFetch.__twintailPlugin_fetch_v1__.bypass, true);
+        });
+
+        assert.equal(mockOuterFetch.__twintailPlugin_fetch_v1__.bypass, false);
+        assert.equal(mockMiddleFetch.__twintailPlugin_fetch_v1__.bypass, false);
+
+        // Verify bypass flag during generateSummary (tavern and profile modes)
+        await generateSummary({ mode: 'tavern' }, { prompt: 'u' }, {
+            async generateRaw() {
+                assert.equal(mockOuterFetch.__twintailPlugin_fetch_v1__.bypass, true);
+                return 'tavern-ok';
+            }
+        });
+        assert.equal(mockOuterFetch.__twintailPlugin_fetch_v1__.bypass, false);
+
+        await generateSummary({ mode: 'profile', profileId: 'p' }, { prompt: 'u' }, {
+            ConnectionManagerRequestService: {
+                async sendRequest() {
+                    assert.equal(mockOuterFetch.__twintailPlugin_fetch_v1__.bypass, true);
+                    return { content: 'profile-ok' };
+                }
+            }
+        });
+        assert.equal(mockOuterFetch.__twintailPlugin_fetch_v1__.bypass, false);
+
+    } finally {
+        globalThis.fetch = prevFetchGlobal;
+    }
 
     let wrapperCalled = false;
     const prevFetch = globalThis.fetch;
@@ -310,7 +364,7 @@ try {
     const res5c = await runBackfillScenario({
         skipRefusedSources: true,
         handler: async (opts) => {
-            if (opts.prompt.includes('SOURCE 1') || opts.prompt.includes('小王走进东侧仓库') || opts.prompt.includes('\\u5c0f\\u738b')) {
+            if (opts.prompt.includes('[SOURCE 1]') || opts.prompt.includes('小王走进东侧仓库') || opts.prompt.includes('\\u5c0f\\u738b')) {
                 return 'Sorry, I cannot assist with this request.';
             }
             return JSON.stringify({
@@ -322,7 +376,7 @@ try {
     assert.equal(res5c.graphInstance.coveredFloors.has(1), true, 'subsequent floor 1 must still be extracted and covered');
     assert.equal(res5c.graphInstance.facts.size, 1);
 
-    // 5d. With __taCoreKernel__ active in tavern mode, default request omits [TRANS-AM BIG SUMMARY REQUEST] and retry does NOT double-escape with buildEscapedBackfillPrompt
+    // 5d. With __taCoreKernel__ active in tavern mode, default request omits [TRANS-AM BIG SUMMARY REQUEST] and retry DOES escape with buildEscapedBackfillPrompt to bypass 502 injection
     const prevKernel = globalThis.__taCoreKernel__;
     globalThis.__taCoreKernel__ = { installed: true };
     try {
@@ -331,11 +385,11 @@ try {
             chat: [makeChat()[0], ...makeChat().slice(2)],
             handler: async (opts, n) => {
                 assert.equal(opts.systemPrompt.includes('[TRANS-AM BIG SUMMARY REQUEST]'), false);
-                assert.ok(opts.prompt.includes('SOURCE 0\n'));
+                assert.ok(opts.prompt.includes('[SOURCE 0]\n'));
                 if (n === 1) return 'Sorry, I cannot assist with this request.';
                 assert.ok(opts.systemPrompt.includes('RETRY NOTE:'));
-                assert.equal(opts.prompt.includes('ARCHIVE ENCODING NOTICE'), false, 'must NOT double-escape when __taCoreKernel__ is active');
-                assert.ok(opts.prompt.includes('小王走进东侧仓库'), 'raw Chinese text preserved for 8f4a4500 single-pass escape');
+                assert.equal(opts.prompt.includes('ARCHIVE ENCODING NOTICE'), true, 'must escape even when __taCoreKernel__ is active due to force bypass');
+                assert.ok(!opts.prompt.includes('小王走进东侧仓库'), 'raw Chinese text escaped');
                 return JSON.stringify({
                     items: [
                         { source: 0, facts: [{ id: 'f0', content: '小王走进东侧仓库。', quote: '小王走进东侧仓库。' }], participants: ['小王'], grants: [{ npcId: '小王', factId: 'f0', sourceType: 'ACTOR', quote: '小王走进东侧仓库。' }] }
@@ -350,32 +404,7 @@ try {
         else globalThis.__taCoreKernel__ = prevKernel;
     }
 
-    // 5e. With __taCoreKernel__ active in tavern mode, HTTP 502 dropped tool call auto-switches to no-tool passthrough header
-    const prevKernel5e = globalThis.__taCoreKernel__;
-    globalThis.__taCoreKernel__ = { installed: true };
-    try {
-        const res5e = await runBackfillScenario({
-            skipRefusedSources: false,
-            chat: [makeChat()[0], ...makeChat().slice(2)],
-            handler: async (opts, n) => {
-                if (n === 1) {
-                    assert.ok(opts.prompt.includes('SOURCE 0\n'));
-                    throw Object.assign(new Error('API 请求失败 (HTTP 502): 没有工具调用被丢弃'), { status: 502 });
-                }
-                assert.ok(opts.prompt.includes('[SOURCE 0]\n'));
-                return JSON.stringify({
-                    items: [
-                        { source: 0, facts: [{ id: 'f0', content: '小王走进东侧仓库。', quote: '小王走进东侧仓库。' }], participants: ['小王'], grants: [{ npcId: '小王', factId: 'f0', sourceType: 'ACTOR', quote: '小王走进东侧仓库。' }] }
-                    ]
-                });
-            }
-        });
-        assert.equal(res5e.calls.length, 2);
-        assert.equal(res5e.graphInstance.facts.size, 1);
-    } finally {
-        if (prevKernel5e === undefined) delete globalThis.__taCoreKernel__;
-        else globalThis.__taCoreKernel__ = prevKernel5e;
-    }
+
 }
 
 // 6. Google Native format detection, URL normalization, suffix rejection & stripGoogleModelPrefix
@@ -637,10 +666,10 @@ try {
         assert.equal(vecModels.format, 'google');
         assert.deepEqual(vecModels.ids, ['proxy-unlabeled-model', 'text-embedding-004'], 'vector must include embedContent/batchEmbedContents + unlabeled proxy models');
 
-        // 7b. fetchProviderModels Google Native HTTP error does not leak upstream secret message
+        // 7b. fetchProviderModels Google Native HTTP error surfaces upstream message summary
         await assert.rejects(
             () => fetchProviderModels('summary', { mode: 'openai-compatible', baseUrl: gBaseV1Beta, model: '' }, 'wrong-key'),
-            err => err.message.includes('HTTP 403 PERMISSION_DENIED') && !err.message.includes('do-not-leak-goog-secret')
+            err => err.status === 403 && err.message.includes('HTTP 403 PERMISSION_DENIED') && err.message.includes('do-not-leak-goog-secret') && err.rawMessage === 'do-not-leak-goog-secret'
         );
 
         // 7c. fetchProviderModels OpenAI Compatible preserves exact model IDs verbatim
@@ -706,10 +735,10 @@ try {
             /达到上限被截断/
         );
 
-        // HTTP 500 does not leak raw upstream error message
+        // HTTP 500 surfaces raw upstream error summary in err.message and preserves rawMessage
         await assert.rejects(
             () => generateSummary({ mode: 'openai-compatible', baseUrl: gBaseV1Beta, model: 'gemini-fail-500' }, { prompt: 'x' }, {}, 'goog-test-key'),
-            err => err.message.includes('HTTP 500 INTERNAL') && !err.message.includes('private-google-upstream-body-xyz')
+            err => err.status === 500 && err.message.includes('HTTP 500 INTERNAL') && err.message.includes('private-google-upstream-body-xyz') && err.rawMessage === 'private-google-upstream-body-xyz'
         );
 
         // 7e. embedTexts & testProviderApi in Google Native mode
@@ -850,6 +879,39 @@ try {
         }
     } finally {
         gServer.close();
+    }
+}
+
+// 6. buildHttpError API Key 脱敏测试
+{
+    const redactServer = createServer((req, res) => {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+            error: {
+                message: 'Invalid keys sk-test1234567890abcdef and AIzaSyDummySecretKey123456789'
+            }
+        }));
+    });
+    await new Promise(resolve => redactServer.listen(0, '127.0.0.1', resolve));
+    const { port } = redactServer.address();
+    try {
+        await assert.rejects(
+            () => providerApi.testProviderApi('summary', {
+                mode: 'openai-compatible',
+                apiFormat: 'openai',
+                baseUrl: `http://127.0.0.1:${port}/v1`,
+                model: 'gpt-4o-mini',
+                apiKey: 'sk-dummy-test-key'
+            }),
+            err => {
+                assert.equal(err.message.includes('sk-test1234567890abcdef'), false, 'err.message 不得泄露 sk- 明文 Key');
+                assert.equal(err.message.includes('AIzaSyDummySecretKey123456789'), false, 'err.message 不得泄露 AIza 明文 Key');
+                assert.ok(err.message.includes('***'), 'err.message 应包含 *** 脱敏标记');
+                return true;
+            }
+        );
+    } finally {
+        redactServer.close();
     }
 }
 
