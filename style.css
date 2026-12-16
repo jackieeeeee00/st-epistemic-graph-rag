@@ -2509,6 +2509,7 @@ button.eg-knower-tag:hover,
   justify-content: space-between;
   gap: 6px;
   flex-wrap: wrap;
+  min-width: 0;
 }
 
 .eg-sbar-card-title-wrap {
@@ -2516,17 +2517,23 @@ button.eg-knower-tag:hover,
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
+  flex: 1 1 auto;
   min-width: 0;
 }
 
 .eg-sbar-npc-name {
   font-size: 13px;
   font-weight: 600;
+  min-width: 0;
+  word-break: break-word;
+  overflow-wrap: anywhere;
 }
 
 .eg-sbar-presence-badge {
   display: inline-flex;
   align-items: center;
+  flex: 0 0 auto;
+  white-space: nowrap;
   padding: 1px 6px;
   border-radius: 999px;
   font-size: 10.5px;
@@ -2551,15 +2558,22 @@ button.eg-knower-tag:hover,
 .eg-sbar-npc-loc {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 3px;
+  min-width: 0;
+  max-width: 100%;
   font-size: 11.5px;
   opacity: 0.85;
+  word-break: break-word;
+  overflow-wrap: anywhere;
 }
 
 .eg-sbar-card-actions {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  flex: 0 0 auto;
+  flex-shrink: 0;
 }
 
 .eg-sbar-card-btn {
@@ -2569,6 +2583,8 @@ button.eg-knower-tag:hover,
   background: color-mix(in srgb, var(--eg-fg) 6%, transparent);
   color: var(--eg-fg);
   font-size: 11px;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
   transition: background-color 0.15s ease, border-color 0.15s ease;
 }
@@ -2583,21 +2599,29 @@ button.eg-knower-tag:hover,
   display: flex;
   flex-wrap: wrap;
   gap: 5px;
+  min-width: 0;
 }
 
 .eg-sbar-badge {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 4px;
+  max-width: 100%;
+  box-sizing: border-box;
   padding: 2px 8px;
   border-radius: 6px;
   font-size: 11.5px;
+  word-break: break-word;
+  overflow-wrap: anywhere;
   background: color-mix(in srgb, var(--eg-fg) 7%, transparent);
   border: 1px solid var(--eg-border);
 }
 
 .eg-sbar-override-tag {
   display: inline-block;
+  flex: 0 0 auto;
+  white-space: nowrap;
   margin-left: 4px;
   padding: 0 4px;
   border-radius: 4px;
@@ -2611,27 +2635,40 @@ button.eg-knower-tag:hover,
 .eg-sbar-npc-cores {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 5px;
+  min-width: 0;
 }
 
-.eg-sbar-field-row,
+.eg-sbar-field-row {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  flex-wrap: nowrap;
+  min-width: 0;
+  font-size: 12px;
+}
+
 .eg-sbar-abilities {
   display: flex;
   align-items: baseline;
   gap: 6px;
   flex-wrap: wrap;
+  min-width: 0;
   font-size: 12px;
 }
 
 .eg-sbar-field-label {
   flex: 0 0 auto;
+  white-space: nowrap;
   font-size: 11px;
   font-weight: 600;
   opacity: 0.68;
 }
 
 .eg-sbar-field-value {
+  flex: 1 1 auto;
   min-width: 0;
+  word-break: break-word;
   overflow-wrap: anywhere;
 }
 
@@ -2639,6 +2676,9 @@ button.eg-knower-tag:hover,
   padding: 1px 6px;
   border-radius: 999px;
   font-size: 11px;
+  max-width: 100%;
+  word-break: break-word;
+  overflow-wrap: anywhere;
   border: 1px solid var(--eg-border);
   background: color-mix(in srgb, var(--eg-acc) 10%, transparent);
 }
@@ -2646,31 +2686,84 @@ button.eg-knower-tag:hover,
 .eg-sbar-core-item,
 .eg-sbar-core-row {
   display: flex;
-  align-items: baseline;
-  gap: 5px;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--eg-border) 70%, transparent);
+  background: color-mix(in srgb, var(--eg-fg) 4%, transparent);
   font-size: 11.5px;
-  line-height: 1.4;
+  line-height: 1.48;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.eg-sbar-core-item:hover,
+.eg-sbar-core-row:hover {
+  background: var(--eg-hover);
+  border-color: color-mix(in srgb, var(--eg-acc) 40%, var(--eg-border));
+}
+
+.eg-sbar-core-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.eg-sbar-core-star {
+  flex: 0 0 auto;
+  line-height: 1;
 }
 
 .eg-sbar-core-time {
-  flex: 0 0 auto;
-  padding: 0 5px;
-  border-radius: 4px;
+  display: inline-block;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  padding: 1px 7px;
+  border-radius: 999px;
   font-size: 10.5px;
+  line-height: 1.35;
+  white-space: normal;
+  word-break: break-word;
+  overflow-wrap: anywhere;
   background: color-mix(in srgb, var(--eg-fg) 8%, transparent);
   opacity: 0.82;
 }
 
 .eg-sbar-core-text,
 .eg-sbar-core-content {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  width: 100%;
   min-width: 0;
+  word-break: break-word;
   overflow-wrap: anywhere;
+  line-height: 1.48;
+}
+
+.eg-sbar-core-item.is-expanded .eg-sbar-core-text,
+.eg-sbar-core-item.is-expanded .eg-sbar-core-content,
+.eg-sbar-core-row.is-expanded .eg-sbar-core-text,
+.eg-sbar-core-row.is-expanded .eg-sbar-core-content {
+  display: block;
+  -webkit-line-clamp: unset;
+  overflow: visible;
 }
 
 .eg-sbar-card-muted,
 .eg-sbar-empty-panel,
 .eg-sbar-empty-sub {
-  padding: 8px 10px;
+  padding: 6px 8px;
   font-size: 12px;
   opacity: 0.68;
 }
@@ -2756,9 +2849,10 @@ button.eg-knower-tag:hover,
 
 .eg-sbar-relation-item {
   display: flex;
-  align-items: center;
+  align-items: baseline;
   flex-wrap: wrap;
   gap: 4px;
+  min-width: 0;
   padding: 6px 10px;
   border-radius: 7px;
   border: 1px solid var(--eg-border);
@@ -2769,11 +2863,21 @@ button.eg-knower-tag:hover,
 .eg-sbar-rel-from,
 .eg-sbar-rel-to {
   font-weight: 600;
+  min-width: 0;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.eg-sbar-rel-label {
+  min-width: 0;
+  word-break: break-word;
+  overflow-wrap: anywhere;
 }
 
 .eg-sbar-rel-arrow {
   color: var(--eg-acc);
   padding: 0 2px;
+  flex: 0 0 auto;
 }
 
 .eg-sbar-runtime-grid {
@@ -2871,5 +2975,25 @@ button.eg-knower-tag:hover,
   .eg-sbar-edit-actions {
     grid-column: 2;
     justify-content: flex-end;
+  }
+}
+
+@media (max-width: 420px) {
+  .eg-sbar-card-head {
+    align-items: flex-start;
+  }
+
+  .eg-sbar-card-title-wrap {
+    min-width: 0;
+    flex-wrap: wrap;
+  }
+
+  .eg-sbar-card-actions {
+    margin-left: auto;
+  }
+
+  .eg-sbar-card-btn {
+    white-space: nowrap;
+    flex-shrink: 0;
   }
 }
