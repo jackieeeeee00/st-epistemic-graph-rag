@@ -214,7 +214,7 @@
   --eg-fg: var(--SmartThemeBodyColor, var(--hr-text-main));
   --eg-border: var(--SmartThemeBorderColor, var(--hr-border));
   --eg-acc: var(--SmartThemeQuoteColor, var(--hr-accent));
-  --eg-acc-fg: var(--SmartThemeEmColor, #fff);
+  --eg-acc-fg: var(--eg-fg, #fff);
   --eg-hover: var(--hr-hover);
   --eg-radius: 14px;
   --eg-ok: color-mix(in srgb, var(--hr-green, #48a68b) 80%, var(--eg-fg));
@@ -908,18 +908,25 @@
 .eg-btn:hover:not(:disabled) { background: var(--eg-hover); }
 .eg-btn:disabled { opacity: 0.5; cursor: not-allowed; }
 .eg-btn-accent {
-  background: var(--eg-acc);
-  color: var(--eg-acc-fg);
+  background: rgba(224, 124, 156, 0.24);
+  background: color-mix(in srgb, var(--eg-acc) 24%, var(--eg-surface, var(--eg-bg)));
+  color: var(--eg-fg);
   border-color: var(--eg-acc);
+  border-color: color-mix(in srgb, var(--eg-acc) 82%, var(--eg-border));
+  font-weight: 600;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--eg-acc) 20%, transparent);
 }
 .eg-btn-accent:hover:not(:disabled) {
-  background: rgba(224,124,156,0.8);
-  background: color-mix(in srgb, var(--eg-acc) 80%, black);
+  background: rgba(224, 124, 156, 0.36);
+  background: color-mix(in srgb, var(--eg-acc) 36%, var(--eg-surface, var(--eg-bg)));
+  border-color: var(--eg-acc);
+  color: var(--eg-fg);
 }
 .eg-btn-accent-soft {
   background: rgba(224,124,156,0.15);
   background: color-mix(in srgb, var(--eg-acc) 15%, transparent);
-  color: var(--eg-acc);
+  color: var(--eg-fg);
+  color: color-mix(in srgb, var(--eg-acc) 45%, var(--eg-fg));
   border-color: var(--eg-acc);
 }
 .eg-btn-ghost { border-color: transparent; }
@@ -1464,7 +1471,8 @@ button.eg-knower-tag:hover,
 :where(#eg-memory-panel, .eg-panel-modal) .egm-btn-primary {
   border-color: var(--eg-acc) !important;
   background: color-mix(in srgb, var(--eg-acc) 18%, transparent) !important;
-  color: var(--eg-acc) !important;
+  color: var(--eg-fg) !important;
+  color: color-mix(in srgb, var(--eg-acc) 45%, var(--eg-fg)) !important;
 }
 :where(#eg-memory-panel, .eg-panel-modal) .egm-btn-primary:hover:not(:disabled) {
   background: color-mix(in srgb, var(--eg-acc) 28%, transparent) !important;
@@ -2226,7 +2234,7 @@ button.eg-knower-tag:hover,
   --eg-fg: var(--SmartThemeBodyColor, var(--hr-text-main, #eceff4));
   --eg-border: var(--SmartThemeBorderColor, var(--hr-border, rgba(255, 255, 255, 0.14)));
   --eg-acc: var(--SmartThemeQuoteColor, var(--hr-accent, #ec4899));
-  --eg-acc-fg: var(--SmartThemeEmColor, #fff);
+  --eg-acc-fg: var(--eg-fg, #fff);
   --eg-hover: var(--hr-hover, rgba(255, 255, 255, 0.08));
   --eg-ok: color-mix(in srgb, var(--hr-green, #48a68b) 80%, var(--eg-fg));
   --eg-warn: color-mix(in srgb, var(--hr-gold, #cfa856) 82%, var(--eg-fg));
