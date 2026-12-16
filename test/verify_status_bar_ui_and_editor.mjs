@@ -1289,4 +1289,26 @@ function parseHtmlFragment(html) {
     console.log('[PASS] 5. 手机端核心记忆垂直堆叠、超长 storyTime 换行、toggle-core-expand 展开收起与空卡片提示');
 }
 
+// 6. 强调/主操作按钮全主题高对比度回归断言（禁配 --SmartThemeEmColor）
+{
+    assert.doesNotMatch(
+        styleCss,
+        /--eg-acc-fg:\s*var\(--SmartThemeEmColor/,
+        'style.css 中禁止再将 --eg-acc-fg 绑定到酒馆斜体色 --SmartThemeEmColor'
+    );
+    const accentBtnCss = styleCss.match(/\.eg-btn-accent\s*\{[\s\S]*?\}/)?.[0] || '';
+    assert.match(accentBtnCss, /color:\s*var\(--eg-fg\)/, '.eg-btn-accent 必须使用 var(--eg-fg) 高对比度前景色');
+    assert.match(accentBtnCss, /background:\s*color-mix\(in srgb,\s*var\(--eg-acc\)/, '.eg-btn-accent 必须使用 color-mix 强调底色');
+
+    const accentSoftCss = styleCss.match(/\.eg-btn-accent-soft\s*\{[\s\S]*?\}/)?.[0] || '';
+    assert.match(accentSoftCss, /color:\s*var\(--eg-fg\)/, '.eg-btn-accent-soft 必须提供 var(--eg-fg) 高对比度回退前景色');
+    assert.match(accentSoftCss, /color:\s*color-mix\(in srgb,\s*var\(--eg-acc\)\s*45%,\s*var\(--eg-fg\)\)/, '.eg-btn-accent-soft 必须使用 45% 混合前景色保证对比度');
+
+    const primaryBtnCss = styleCss.match(/\.egm-btn-primary\s*\{[\s\S]*?\}/)?.[0] || '';
+    assert.match(primaryBtnCss, /color:\s*var\(--eg-fg\)\s*!important/, '.egm-btn-primary 必须提供 var(--eg-fg) !important 高对比度回退前景色');
+    assert.match(primaryBtnCss, /color:\s*color-mix\(in srgb,\s*var\(--eg-acc\)\s*45%,\s*var\(--eg-fg\)\)\s*!important/, '.egm-btn-primary 必须使用 45% 混合前景色并保留 !important');
+
+    console.log('[PASS] 6. 强调/主操作按钮高对比度样式回归断言（--eg-acc-fg / .eg-btn-accent / .eg-btn-accent-soft / .egm-btn-primary）');
+}
+
 console.log('=== Stage 3B 全部 UI / 解析 / 编辑回归断言通过 🚀 ===');
