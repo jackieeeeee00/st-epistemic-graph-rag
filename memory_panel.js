@@ -266,7 +266,7 @@ function panelHtml(state = {}) {
     const pluginHiddenCount = Number(inspector.pluginHiddenCount) || 0;
     const timelineLabel = inspector.timeAnchor?.currentLabel ? ` · 时间轴：${escapeHtml(inspector.timeAnchor.currentLabel)}` : '';
     const chatLabel = inspector.chatId || state.chatName || (state.hasChat ? '当前聊天' : '未打开聊天');
-    const version = "v0.8.10";
+    const version = "v0.8.11-dev.1";
     
     return `
   <div id="${ROOT_ID}" class="eg-panel-modal">
@@ -299,10 +299,10 @@ function panelHtml(state = {}) {
           <button class="eg-main-tab" role="tab" data-tab="backfill" aria-selected="false">提取与整理 <span class="eg-badge eg-badge-ep" data-state="pendingBadge" style="display:none;margin-left:4px;">0</span></button>
           <button class="eg-main-tab" role="tab" data-tab="settings" aria-selected="false">接口与备份</button>
         </nav>
-        <span class="egm-notice" data-state="notice" aria-live="polite" style="font-size:12px;opacity:0.8;"></span>
         <button type="button" class="eg-close-x" aria-label="关闭">×</button>
       </div>
     </header>
+    <div class="egm-notice" data-state="notice" aria-live="polite"></div>
 
     <!-- TAB 1: Memories -->
     ${memoriesTabHtml(state)}

@@ -1311,4 +1311,56 @@ function parseHtmlFragment(html) {
     console.log('[PASS] 6. 强调/主操作按钮高对比度样式回归断言（--eg-acc-fg / .eg-btn-accent / .eg-btn-accent-soft / .egm-btn-primary）');
 }
 
+// 7. 顶栏通知条移出 header 独立成行 & 横向 Flex 防竖排挤压回归断言
+{
+    const headerStart = memoryPanelJs.indexOf('<header class="eg-modal-header">');
+    const headerEnd = memoryPanelJs.indexOf('</header>', headerStart);
+    assert.ok(headerStart >= 0 && headerEnd > headerStart, 'memory_panel.js 必须包含 <header class="eg-modal-header">...</header>');
+    const headerChunk = memoryPanelJs.slice(headerStart, headerEnd + '</header>'.length);
+    assert.equal(headerChunk.includes('data-state="notice"'), false, '顶栏 <header> 与 .eg-header-right 内不得包含 [data-state="notice"] 通知条');
+
+    const afterHeaderChunk = memoryPanelJs.slice(headerEnd + '</header>'.length, headerEnd + '</header>'.length + 200);
+    assert.match(
+        afterHeaderChunk,
+        /^\s*<div class="egm-notice" data-state="notice" aria-live="polite"><\/div>/,
+        '[data-state="notice"] 必须紧跟 </header> 之后作为 #eg-memory-panel 的直接子元素'
+    );
+
+    const parsedModal = new MiniElement('div');
+    parsedModal.innerHTML = `<div id="eg-memory-panel" class="eg-panel-modal">${memoryPanelJs.slice(headerStart, headerEnd + '</header>'.length)}<div class="egm-notice" data-state="notice" aria-live="polite"></div></div>`;
+    const panelRoot = parsedModal.querySelector('#eg-memory-panel');
+    const noticeNode = panelRoot.querySelector('[data-state="notice"]');
+    assert.ok(noticeNode, '解析后的面板 DOM 必须包含 [data-state="notice"]');
+    assert.equal(noticeNode.parentElement, panelRoot, '[data-state="notice"] 必须是 #eg-memory-panel 的直接子元素');
+    assert.equal(noticeNode.closest('.eg-header-right'), null, '[data-state="notice"] 绝不能位于 .eg-header-right 内');
+    assert.equal(noticeNode.closest('.eg-modal-header'), null, '[data-state="notice"] 绝不能位于 .eg-modal-header 内');
+
+    const mainTabCss = styleCss.match(/\.eg-main-tab\s*\{[\s\S]*?\}/)?.[0] || '';
+    assert.match(mainTabCss, /white-space:\s*nowrap/, '.eg-main-tab 必须包含 white-space: nowrap');
+    assert.match(mainTabCss, /flex-shrink:\s*0/, '.eg-main-tab 必须包含 flex-shrink: 0');
+
+    const mainTabsCss = styleCss.match(/\.eg-main-tabs\s*\{[\s\S]*?\}/)?.[0] || '';
+    assert.match(mainTabsCss, /min-width:\s*0/, '.eg-main-tabs 必须包含 min-width: 0');
+    assert.match(mainTabsCss, /overflow-x:\s*auto/, '.eg-main-tabs 必须包含 overflow-x: auto');
+
+    const actionBannerCss = styleCss.match(/\.eg-action-banner\s*\{[\s\S]*?\}/)?.[0] || '';
+    assert.match(actionBannerCss, /flex-wrap:\s*wrap/, '.eg-action-banner 必须包含 flex-wrap: wrap');
+
+    const actionBannerTextCss = styleCss.match(/\.eg-action-banner-text\s*\{[\s\S]*?\}/)?.[0] || '';
+    assert.match(actionBannerTextCss, /min-width:\s*180px/, '.eg-action-banner-text 必须包含 min-width: 180px');
+
+    const directNoticeCss = styleCss.match(/:where\(#eg-memory-panel,\s*\.eg-panel-modal\)\s*>\s*\.egm-notice\s*\{[\s\S]*?\}/)?.[0] || '';
+    assert.match(directNoticeCss, /white-space:\s*normal/, '直接子元素 .egm-notice 必须允许自动换行 white-space: normal');
+    assert.match(directNoticeCss, /max-width:\s*none/, '直接子元素 .egm-notice 必须取消最大宽度限制 max-width: none');
+
+    const cardH3SpanCss = styleCss.match(/\.eg-panel-card\s+h3\s*>\s*span:first-child\s*\{[\s\S]*?\}/)?.[0] || '';
+    assert.match(cardH3SpanCss, /white-space:\s*nowrap/, '.eg-panel-card h3 > span:first-child 必须包含 white-space: nowrap');
+
+    const wbTitleH2Css = styleCss.match(/\.eg-wb-title-left\s+h2\s*\{[\s\S]*?\}/)?.[0] || '';
+    assert.match(wbTitleH2Css, /white-space:\s*nowrap/, '.eg-wb-title-left h2 必须包含 white-space: nowrap');
+    assert.match(wbTitleH2Css, /text-overflow:\s*ellipsis/, '.eg-wb-title-left h2 必须包含 text-overflow: ellipsis');
+
+    console.log('[PASS] 7. 顶栏通知条移出 header 独立成行与横向 Flex 防竖排挤压回归断言');
+}
+
 console.log('=== Stage 3B 全部 UI / 解析 / 编辑回归断言通过 🚀 ===');

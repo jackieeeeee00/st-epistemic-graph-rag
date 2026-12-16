@@ -477,6 +477,12 @@
 .eg-main-tabs {
   display: flex;
   gap: 4px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.eg-main-tabs::-webkit-scrollbar {
+  display: none;
 }
 .eg-main-tab {
   background: transparent;
@@ -491,6 +497,8 @@
   display: flex;
   align-items: center;
   gap: 6px;
+  white-space: nowrap;
+  flex-shrink: 0;
   transition: all 0.2s;
   touch-action: manipulation;
 }
@@ -499,6 +507,12 @@
   opacity: 1;
   color: var(--eg-acc);
   border-bottom-color: var(--eg-acc);
+}
+@media (max-width: 780px) {
+  .eg-main-tab {
+    padding: 8px 10px 10px;
+    font-size: 13px;
+  }
 }
 
 .eg-close-x {
@@ -883,11 +897,12 @@
   display: flex;
   justify-content: space-between;
   align-items: center;
+  flex-wrap: wrap;
   gap: 12px;
   flex-shrink: 0;
 }
 .eg-action-banner.hidden { display: none; }
-.eg-action-banner-text { font-size: 13px; line-height: 1.4; flex: 1; }
+.eg-action-banner-text { font-size: 13px; line-height: 1.4; flex: 1; min-width: 180px; }
 
 .eg-btn {
   background: transparent;
@@ -973,10 +988,22 @@
   gap: 12px;
   flex-wrap: wrap;
 }
+.eg-wb-title-left {
+  min-width: 0;
+}
 .eg-wb-title-left h2 {
   margin: 0 0 4px 0;
   font-size: 16px;
   font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+@media (max-width: 780px) {
+  .eg-wb-title-row {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
 }
 .eg-wb-sub-meta { font-size: 12px; opacity: 0.6; }
 .eg-wb-actions { display: flex; gap: 8px; flex-wrap: wrap; }
@@ -1313,6 +1340,9 @@ button.eg-knower-tag:hover,
   flex-wrap: wrap;
   gap: 8px;
 }
+.eg-panel-card h3 > span:first-child {
+  white-space: nowrap;
+}
 .eg-panel-card p {
   margin: 0;
   font-size: 13px;
@@ -1500,8 +1530,12 @@ button.eg-knower-tag:hover,
   overflow-wrap: anywhere;
 }
 :where(#eg-memory-panel, .eg-panel-modal) > .egm-notice {
-  margin: 8px 20px 0;
+  margin: 8px 16px 0;
   flex-shrink: 0;
+  white-space: normal;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  max-width: none;
 }
 :where(#eg-memory-panel, .eg-panel-modal) .eg-modal-header .egm-notice {
   padding: 4px 10px;
