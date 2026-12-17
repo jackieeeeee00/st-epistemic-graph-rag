@@ -50,6 +50,24 @@ const indexSrc = readFileSync(join(__dirname, '../index.js'), 'utf-8');
             err.message.includes('连接档未生成文本') &&
             err.message.includes('No message generated')
     );
+    await assert.rejects(
+        () => providerApi.generateSummary({ mode: 'tavern' }, { prompt: 'u' }, {
+            generateRaw: async () => { throw new Error('Google AI Studio Candidate text empty'); }
+        }),
+        err => err.code === 'EMPTY_OUTPUT' &&
+            err.message.includes('酒馆主接口未生成文本') &&
+            err.rawMessage === 'Google AI Studio Candidate text empty'
+    );
+    await assert.rejects(
+        () => providerApi.generateSummary({ mode: 'profile', profileId: 'p1' }, { prompt: 'u' }, {
+            ConnectionManagerRequestService: {
+                sendRequest: async () => { throw new Error('Google AI Studio Candidate text empty'); }
+            }
+        }),
+        err => err.code === 'EMPTY_OUTPUT' &&
+            err.message.includes('连接档未生成文本') &&
+            err.rawMessage === 'Google AI Studio Candidate text empty'
+    );
 
     // 1b. TIMEOUT code for tavern
     await assert.rejects(

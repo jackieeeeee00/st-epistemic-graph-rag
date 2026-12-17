@@ -586,6 +586,139 @@ async function runTests() {
         console.log('[PASS] 6. Inline cooldown + mode:tavern ctx.generateRaw/signal + switchSwipeBranch cross-floor episode restore');
     }
 
+    // 7. Candidate text empty 自动切非旁路兜底 + 瞬态 502 重试恢复 + 非旁路 502 防死循环 + AbortError 立即中断不重试
+    {
+        const makeGraphForConsolidation = async (prefix) => {
+            const g = new LongTermEpistemicGraph(dummyEmbedder);
+            await g.ingestEvent({
+                event: { id: `ev_${prefix}`, messageId: 1, timestamp: '第1天', location: '档案馆', participants: ['甲'] },
+                facts: [
+                    { id: `${prefix}1`, content: '甲在档案馆查阅旧卷宗。', entities: ['甲'] },
+                    { id: `${prefix}2`, content: '甲记下卷宗里的日期。', entities: ['甲'] },
+                    { id: `${prefix}3`, content: '甲将卷宗放回铁柜。', entities: ['甲'] },
+                    { id: `${prefix}4`, content: '甲锁上档案馆大门。', entities: ['甲'] }
+                ],
+                epistemicGrants: ['1', '2', '3', '4'].map(n => ({ npcId: '甲', factId: `${prefix}${n}`, sourceType: 'ACTOR' }))
+            });
+            return g;
+        };
+
+        // 7a. tavern 模式下首次 Candidate text empty -> 自动切换 bypassTransAmFetch: false 非旁路兜底成功
+        const origFetch = globalThis.fetch;
+        const marker = { bypass: false, original: origFetch };
+        const wrappedFetch = async (...args) => origFetch(...args);
+        wrappedFetch.__twintailPlugin_fetch_v1__ = marker;
+        globalThis.fetch = wrappedFetch;
+        try {
+            const gCand = await makeGraphForConsolidation('cand');
+            const bypassTrace = [];
+            const candRes = await runBatchEpisodeConsolidation({
+                graph: gCand,
+                currentMsgId: 20,
+                providerSettings: { mode: 'tavern' },
+                retryOptions: { baseDelayMs: 5, emptyDelayMs: 5, gatewayDelayMs: 5 },
+                ctx: {
+                    generateRaw: async () => {
+                        bypassTrace.push(Boolean(marker.bypass));
+                        if (bypassTrace.length === 1) {
+                            throw new Error('Google AI Studio Candidate text empty');
+                        }
+                        return JSON.stringify({
+                            summary: '第1天甲在档案馆查阅旧卷宗、记录日期并锁门离开。',
+                            timeRange: '第1天',
+                            location: '档案馆',
+                            keywords: ['档案馆', '卷宗']
+                        });
+                    }
+                }
+            });
+            assert.equal(candRes.consolidatedCount, 1);
+            assert.equal(candRes.errors.length, 0);
+            assert.deepEqual(bypassTrace, [true, false], '首次应走旁路(true)，遇 Candidate text empty 后应切换非旁路(false)');
+
+            // 7b. 非旁路兜底后遇 502 -> 立即切回旁路再试 1 次即恢复，不陷入 502 死循环
+            const gFb502 = await makeGraphForConsolidation('fb502');
+            const trace502 = [];
+            const fb502Res = await runBatchEpisodeConsolidation({
+                graph: gFb502,
+                currentMsgId: 20,
+                providerSettings: { mode: 'tavern' },
+                retryOptions: { baseDelayMs: 5, emptyDelayMs: 5, gatewayDelayMs: 5 },
+                ctx: {
+                    generateRaw: async () => {
+                        trace502.push(Boolean(marker.bypass));
+                        if (trace502.length === 1) throw new Error('Google AI Studio Candidate text empty');
+                        if (trace502.length === 2) throw Object.assign(new Error('HTTP 502 Bad Gateway'), { status: 502 });
+                        return JSON.stringify({
+                            summary: '第1天甲在档案馆查阅旧卷宗并锁门离开。',
+                            timeRange: '第1天',
+                            location: '档案馆',
+                            keywords: ['档案馆']
+                        });
+                    }
+                }
+            });
+            assert.equal(fb502Res.consolidatedCount, 1);
+            assert.equal(fb502Res.errors.length, 0);
+            assert.deepEqual(trace502, [true, false, true], '非旁路遇 502 必须切回旁路(true)恢复');
+        } finally {
+            globalThis.fetch = origFetch;
+        }
+
+        // 7c. 瞬态 502 重试恢复
+        {
+            const g502 = await makeGraphForConsolidation('gw');
+            let gwCalls = 0;
+            const gwRes = await runBatchEpisodeConsolidation({
+                graph: g502,
+                currentMsgId: 20,
+                providerSettings: { mode: 'tavern' },
+                retryOptions: { baseDelayMs: 5, emptyDelayMs: 5, gatewayDelayMs: 5 },
+                ctx: {
+                    generateRaw: async () => {
+                        gwCalls++;
+                        if (gwCalls <= 2) {
+                            throw Object.assign(new Error('502 Bad Gateway'), { status: 502 });
+                        }
+                        return JSON.stringify({
+                            summary: '第1天甲在档案馆查阅旧卷宗并锁门离开。',
+                            timeRange: '第1天',
+                            location: '档案馆',
+                            keywords: ['档案馆']
+                        });
+                    }
+                }
+            });
+            assert.equal(gwCalls, 3);
+            assert.equal(gwRes.consolidatedCount, 1);
+            assert.equal(gwRes.errors.length, 0);
+        }
+
+        // 7d. AbortError 与 401/MODEL_REFUSAL 立即中断不重试
+        {
+            const gAbortErr = await makeGraphForConsolidation('aberr');
+            let abortCalls = 0;
+            await assert.rejects(
+                () => runBatchEpisodeConsolidation({
+                    graph: gAbortErr,
+                    currentMsgId: 20,
+                    providerSettings: { mode: 'tavern' },
+                    retryOptions: { baseDelayMs: 5, emptyDelayMs: 5, gatewayDelayMs: 5 },
+                    ctx: {
+                        generateRaw: async () => {
+                            abortCalls++;
+                            throw new DOMException('Aborted', 'AbortError');
+                        }
+                    }
+                }),
+                err => err?.name === 'AbortError'
+            );
+            assert.equal(abortCalls, 1, 'AbortError 必须立即中断且不重试');
+        }
+
+        console.log('[PASS] 7. Candidate text empty kernel fallback + 502 retry + AbortError no-retry');
+    }
+
     console.log('=== verify_episode_consolidation: ALL PASSED ===');
 }
 
