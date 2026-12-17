@@ -649,7 +649,7 @@ export async function fetchProviderModels(kind, config, keyOverride, signal) {
     });
 }
 
-const EMPTY_GENERATION_ERR_RE = /no message generated|empty response|empty message|empty completion|no content generated/i;
+const EMPTY_GENERATION_ERR_RE = /no message generated|candidate\s+text\s+empty|empty\s+candidate|no\s+candidates?|empty response|empty message|empty completion|no content generated/i;
 
 function normalizeEmptyGenerationError(err, label = '酒馆主接口') {
     if (!err || err.name === 'AbortError' || err.code === 'TIMEOUT') return err;
