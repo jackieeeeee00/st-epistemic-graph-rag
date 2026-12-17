@@ -1209,6 +1209,7 @@ Never invent abilities, observations or attribution. The narrator or message aut
 Grant only explicit ACTOR, WITNESS, HEARSAY, INFERRED or RUMOR_FALSE knowledge. Absent or ambiguous evidence means no grant.
 For HEARSAY and RUMOR_FALSE, quote the passage naming both the teller and recipient. Set sourceNpc to the teller and copy only the words conveyed from that quote verbatim into distortedContent.
 For ACTOR and WITNESS, list actual participants. For a subtle or ability-dependent observation, copy the words describing how this participant noticed the detail from the grant quote verbatim into noticedCue.
+Solo protagonist: grants:[]; list all scene NPCs.
 INFERRED needs basisFactIds for facts the character already knew. It remains a hypothesis. Preserve uncertainty and distinguish old from current states.
 Optional "core":true on a fact ONLY for lasting turning points in character relationships/attitudes (emotional setback, confession/rejection, breakup/reconciliation, major vow, decisive leverage; 0-1 per source, never routine dialogue or ordinary actions).
 Set "isSecret":true ONLY for deliberate secrets/conspiracies/hidden items; ordinary dialogue and public actions are false.

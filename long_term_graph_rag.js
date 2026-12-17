@@ -220,6 +220,7 @@ function normalizeTagInputList(input) {
 function eventHasNpcRef(ev, isRefFn) {
     if (!ev || typeof ev !== 'object') return false;
     if (Array.isArray(ev.participants) && ev.participants.some(isRefFn)) return true;
+    if (Array.isArray(ev.earlierParticipants) && ev.earlierParticipants.some(isRefFn)) return true;
     if (Array.isArray(ev.userMsgPresent) && ev.userMsgPresent.some(isRefFn)) return true;
     if (isRefFn(ev.worldbookSeed?.subject)) return true;
     if (Array.isArray(ev.worldbookSeed?.knowers) && ev.worldbookSeed.knowers.some(isRefFn)) return true;
@@ -233,6 +234,7 @@ function remapEventRecord(ev, remapFn) {
     const next = {
         ...ev,
         ...(Array.isArray(ev.participants) ? { participants: remapRefArray(ev.participants, remapFn) } : {}),
+        ...(Array.isArray(ev.earlierParticipants) ? { earlierParticipants: remapRefArray(ev.earlierParticipants, remapFn) } : {}),
         ...(Array.isArray(ev.userMsgPresent) ? { userMsgPresent: remapRefArray(ev.userMsgPresent, remapFn) } : {}),
         ...(Array.isArray(ev.coveredPairFloors) ? { coveredPairFloors: [...ev.coveredPairFloors] } : {})
     };
@@ -652,19 +654,22 @@ export class LongTermEpistemicGraph {
         return null;
     }
 
-    expandParticipants(participants, sceneFallback = null) {
+    expandParticipants(participants, sceneFallback = null, options = {}) {
         if (!Array.isArray(participants)) return [];
         const result = new Set();
+        const userNames = options?.userNames instanceof Set
+            ? options.userNames
+            : new Set(Array.isArray(options?.userNames) ? options.userNames : []);
         const fallbackList = Array.isArray(sceneFallback) || sceneFallback instanceof Set
             ? [...sceneFallback]
-            : [...this.npcs.keys()];
+            : [...this.npcs.keys()].filter(id => !this.archivedNpcs.has(id) && !userNames.has(id) && !userNames.has(this.resolveNpcId(id)));
         for (const raw of participants) {
             if (typeof raw !== 'string' || !raw.trim()) continue;
             const trimmed = raw.trim();
             if (GROUP_TERMS.has(trimmed.toLowerCase())) {
                 for (const id of fallbackList) {
                     const resolved = this.resolveNpcId(id);
-                    if (resolved) result.add(resolved);
+                    if (resolved && !this.archivedNpcs.has(resolved) && !userNames.has(resolved)) result.add(resolved);
                 }
             } else {
                 result.add(this.resolveNpcId(trimmed));
@@ -1400,12 +1405,18 @@ export class LongTermEpistemicGraph {
             ? this.expandParticipants(restEvent.participants)
             : restEvent.participants;
 
+        const rawEarlier = restEvent.earlierPresent || restEvent.earlierParticipants;
+        const expandedEarlier = Array.isArray(rawEarlier)
+            ? this.expandParticipants(rawEarlier).filter(p => !isBlockedNpcName(p))
+            : [];
+
         const coveredPairFloors = Array.isArray(restEvent.coveredPairFloors)
             ? [...new Set(restEvent.coveredPairFloors.filter(idx => Number.isInteger(idx) && idx >= 0))].sort((a, b) => a - b)
             : null;
         const eventRecord = {
             ...restEvent,
             participants: expandedParticipants,
+            earlierParticipants: expandedEarlier,
             floorStamp: restEvent.floorStamp ?? null,
             userMsgPresent: Array.isArray(restEvent.userMsgPresent)
                 ? this.expandParticipants(restEvent.userMsgPresent, expandedParticipants)
@@ -1820,10 +1831,35 @@ export class LongTermEpistemicGraph {
 
         const presentNpcIds = [];
         const presentSet = new Set();
+        const pNameInput = typeof options?.protagonistName === 'string' ? options.protagonistName.trim() : '';
+        const userNamesRaw = [];
+        if (pNameInput) {
+            userNamesRaw.push(pNameInput);
+        }
+        const optionsUserNames = Array.isArray(options?.userNames)
+            ? options.userNames
+            : (options?.userNames instanceof Set
+                ? [...options.userNames]
+                : (typeof options?.userNames === 'string' && options.userNames.trim() ? [options.userNames.trim()] : []));
+        for (const u of optionsUserNames) {
+            if (typeof u === 'string' && u.trim() && !userNamesRaw.includes(u.trim())) {
+                userNamesRaw.push(u.trim());
+            }
+        }
+        const userIdSet = new Set();
+        for (const u of userNamesRaw) {
+            if (typeof u === 'string' && u.trim()) {
+                const trimmed = u.trim();
+                userIdSet.add(trimmed);
+                const resolved = this.resolveNpcId(trimmed);
+                if (resolved) userIdSet.add(resolved);
+            }
+        }
+
         for (const rawName of rawPresentList) {
             if (typeof rawName !== 'string' || !rawName.trim()) continue;
             const resolved = this.resolveNpcId(rawName.trim());
-            if (!resolved || this.isNpcArchived(resolved) || presentSet.has(resolved)) continue;
+            if (!resolved || this.isNpcArchived(resolved) || presentSet.has(resolved) || userIdSet.has(resolved)) continue;
             presentSet.add(resolved);
             presentNpcIds.push(resolved);
         }
@@ -1846,6 +1882,15 @@ export class LongTermEpistemicGraph {
             const floor = ev.messageId;
             if (Array.isArray(ev.participants)) {
                 for (const p of ev.participants) {
+                    if (typeof p !== 'string' || !p.trim()) continue;
+                    const pid = this.resolveNpcId(p.trim());
+                    if (pid) {
+                        lastSeenByNpc.set(pid, Math.max(lastSeenByNpc.get(pid) ?? -1, floor));
+                    }
+                }
+            }
+            if (Array.isArray(ev.earlierParticipants)) {
+                for (const p of ev.earlierParticipants) {
                     if (typeof p !== 'string' || !p.trim()) continue;
                     const pid = this.resolveNpcId(p.trim());
                     if (pid) {
@@ -1959,8 +2004,9 @@ export class LongTermEpistemicGraph {
 
         const npcs = [];
         for (const npcId of allNpcIds) {
-            if (!npcId || this.isNpcArchived(npcId)) continue;
+            if (!npcId || this.isNpcArchived(npcId) || userIdSet.has(npcId)) continue;
             const npcObj = this.npcs.get(npcId);
+            if (npcObj?.name && userIdSet.has(npcObj.name)) continue;
             const st = statusByNpc.get(npcId) || { location: '', state: '', mood: '', outfit: '', goal: '' };
             const ovSet = overriddenByNpc.get(npcId);
             const overriddenFields = ovSet ? STATUS_FIELDS.filter(f => ovSet.has(f)) : [];
@@ -2016,6 +2062,167 @@ export class LongTermEpistemicGraph {
             relations.push(rel);
         }
 
+        let protagonist = null;
+        let hasRealUserRecord = false;
+        for (const uid of userIdSet) {
+            if (statusByNpc.has(uid) || overriddenByNpc.has(uid) || this.npcs.has(uid)) {
+                hasRealUserRecord = true;
+                break;
+            }
+        }
+
+        if (pNameInput || hasRealUserRecord) {
+            let matchedProtagonistId = '';
+            if (pNameInput) {
+                matchedProtagonistId = this.resolveNpcId(pNameInput) || pNameInput;
+            } else {
+                for (const uid of userIdSet) {
+                    if (statusByNpc.has(uid) || overriddenByNpc.has(uid) || this.npcs.has(uid)) {
+                        matchedProtagonistId = uid;
+                        break;
+                    }
+                }
+            }
+            if (!matchedProtagonistId) {
+                matchedProtagonistId = [...userIdSet][0] || '__USER__';
+            }
+            const pName = pNameInput || (matchedProtagonistId !== '__USER__' ? matchedProtagonistId : '主角');
+
+            const st = { location: '', state: '', mood: '', outfit: '', goal: '' };
+            const overriddenFieldsSet = new Set();
+
+            for (const field of STATUS_FIELDS) {
+                let maxFloor = -2;
+                let bestValue = '';
+                let bestIsOverride = false;
+                let bestIsMatched = false;
+
+                for (const uid of userIdSet) {
+                    const isMatched = (uid === matchedProtagonistId || uid === this.resolveNpcId(matchedProtagonistId));
+                    let candFloor = -1;
+                    let candValue = '';
+                    let candIsOverride = false;
+                    let hasCand = false;
+
+                    const s = statusByNpc.get(uid);
+                    const ff = fieldFloorByNpc.get(uid);
+                    const deltaFloor = (ff && ff[field] !== undefined) ? ff[field] : -1;
+
+                    let ovFloor = -1;
+                    let ovValue = '';
+                    let hasOv = false;
+                    const ovMap = this.statusOverrides.get(uid);
+                    if (ovMap && ovMap[field] && typeof ovMap[field] === 'object' && typeof ovMap[field].value === 'string') {
+                        const f = Number.isFinite(Number(ovMap[field].floor)) ? Number(ovMap[field].floor) : 0;
+                        if (f <= upToFloor) {
+                            hasOv = true;
+                            ovFloor = f;
+                            ovValue = ovMap[field].value;
+                        }
+                    }
+
+                    if (hasOv && ovFloor >= deltaFloor) {
+                        hasCand = true;
+                        candFloor = ovFloor;
+                        candValue = ovValue;
+                        candIsOverride = true;
+                    } else if (deltaFloor >= 0 && s && s[field] !== undefined) {
+                        hasCand = true;
+                        candFloor = deltaFloor;
+                        candValue = s[field];
+                        candIsOverride = false;
+                    }
+
+                    if (hasCand) {
+                        if (candFloor > maxFloor) {
+                            maxFloor = candFloor;
+                            bestValue = candValue;
+                            bestIsOverride = candIsOverride;
+                            bestIsMatched = isMatched;
+                        } else if (candFloor === maxFloor) {
+                            if (isMatched && !bestIsMatched) {
+                                maxFloor = candFloor;
+                                bestValue = candValue;
+                                bestIsOverride = candIsOverride;
+                                bestIsMatched = true;
+                            }
+                        }
+                    }
+                }
+
+                if (maxFloor >= 0) {
+                    st[field] = bestValue;
+                    if (bestIsOverride) {
+                        overriddenFieldsSet.add(field);
+                    }
+                }
+            }
+
+            const overriddenFields = STATUS_FIELDS.filter(f => overriddenFieldsSet.has(f));
+
+            let locationInherited = false;
+            let finalLocation = st.location || '';
+            if (!finalLocation) {
+                finalLocation = location;
+                locationInherited = true;
+            }
+
+            const hasStatusData = Boolean(
+                (st.location && !locationInherited) || st.state || st.mood || st.outfit || st.goal || overriddenFields.length > 0
+            );
+
+            let relationCount = 0;
+            for (const rel of relationsMap.values()) {
+                if (userIdSet.has(rel.from) || userIdSet.has(rel.to)) {
+                    relationCount++;
+                }
+            }
+
+            const protagonistCoreFacts = [];
+            for (const f of allActiveCoreFacts) {
+                const entityMatch = Array.isArray(f.entities) && f.entities.some(ent => {
+                    if (typeof ent !== 'string' || !ent.trim()) return false;
+                    const trimmed = ent.trim();
+                    return userIdSet.has(trimmed) || userIdSet.has(this.resolveNpcId(trimmed));
+                });
+                let nonUserKnowerCount = 0;
+                for (const [nid, edges] of this.knowledgeEdges) {
+                    if (userIdSet.has(nid)) continue;
+                    const e = edges.get(f.id);
+                    if (e && (e.learnedAtMsg ?? f.messageId ?? 0) <= upToFloor && e.sourceType !== 'RUMOR_FALSE') {
+                        nonUserKnowerCount++;
+                    }
+                }
+                const contentMatch = pName ? (typeof f.content === 'string' && f.content.includes(pName)) : false;
+
+                if (entityMatch || contentMatch || nonUserKnowerCount === 0) {
+                    protagonistCoreFacts.push({
+                        factId: f.id,
+                        shortId: f.shortId || f.id,
+                        content: f.content,
+                        storyTime: normalizeStoryTime(f.timestamp) || (typeof f.timestamp === 'string' ? f.timestamp.trim() : '')
+                    });
+                    if (protagonistCoreFacts.length >= 3) break;
+                }
+            }
+
+            protagonist = {
+                id: matchedProtagonistId,
+                name: pName,
+                isProtagonist: true,
+                location: finalLocation,
+                locationInherited: locationInherited && !overriddenFields.includes('location'),
+                state: st.state || '',
+                mood: st.mood || '',
+                outfit: st.outfit || '',
+                goal: st.goal || '',
+                overriddenFields,
+                coreFacts: protagonistCoreFacts,
+                hasStatusData,
+                relationCount
+            };
+        }
+
         return {
             storyTime,
             location,
@@ -2023,7 +2230,8 @@ export class LongTermEpistemicGraph {
             presentNpcIds,
             npcs,
             relations,
-            coreFacts
+            coreFacts,
+            protagonist
         };
     }
 
@@ -2078,6 +2286,8 @@ export class LongTermEpistemicGraph {
             if (!isBackfill) {
                 if (learnedAtMsg !== fact.messageId) return false;
                 if (!ev?.participants?.includes(resolvedNpc)) {
+                    const inEarlierParticipants = Array.isArray(ev?.earlierParticipants) && ev.earlierParticipants.includes(resolvedNpc);
+
                     const npcEntry = this.npcs.get(resolvedNpc);
                     const surfaceForms = [
                         resolvedNpc,
@@ -2093,7 +2303,39 @@ export class LongTermEpistemicGraph {
                     const contentHit = surfaceForms.some(form => contentLower.includes(form));
                     const REMOTE_COMM_RE = /电话|致电|通话|来电|接听|拨打|拨通|挂断|听筒|那头|语音|短讯|短信|私信|微信|消息|发信|发函|邮件|传音|连线|视频通话/;
                     const isRemoteComm = remote === true || REMOTE_COMM_RE.test(fact.content || '') || REMOTE_COMM_RE.test(ev?.summary || '');
-                    if (!(entityHit || contentHit) || !isRemoteComm) return false;
+
+                    let isMultiSceneActor = false;
+                    if (!fact.isSecret &&
+                        !fact.inferenceTarget &&
+                        (!Array.isArray(fact.requiresAbilities) || fact.requiresAbilities.length === 0) &&
+                        (entityHit && contentHit)) {
+
+                        const inUserMsgPresent = Array.isArray(ev?.userMsgPresent) && ev.userMsgPresent.includes(resolvedNpc);
+                        const inStatusDelta = Boolean(ev?.statusDelta && typeof ev.statusDelta === 'object' && Object.keys(ev.statusDelta).some(k => this.resolveNpcId(k) === resolvedNpc));
+                        const inRelationDelta = Array.isArray(ev?.relationDelta) && ev.relationDelta.some(r => r && this.resolveNpcId(r.from) === resolvedNpc);
+
+                        const evFacts = Array.from(this.facts.values()).filter(f => f.eventId === ev?.id);
+                        const hasMultiFacts = evFacts.length >= 2;
+                        const DEFAULT_USER_IDS = new Set(['user', 'User', '玩家', '你', '__USER__', '__user__']);
+                        const hasCoPresentOther = Array.isArray(fact.entities) && fact.entities.some(e => {
+                            if (typeof e !== 'string' || !e.trim()) return false;
+                            const otherId = this.resolveNpcId(e.trim());
+                            if (!otherId || otherId === resolvedNpc) return false;
+                            if (DEFAULT_USER_IDS.has(otherId) || DEFAULT_USER_IDS.has(e.trim())) return false;
+                            if (Array.isArray(ev?.participants) && (ev.participants.includes(otherId) || ev.participants.includes(e.trim()))) return false;
+                            return (Array.isArray(ev?.userMsgPresent) && ev.userMsgPresent.includes(otherId)) ||
+                                (ev?.statusDelta && typeof ev.statusDelta === 'object' && Object.keys(ev.statusDelta).some(k => this.resolveNpcId(k) === otherId)) ||
+                                (Array.isArray(ev?.relationDelta) && ev.relationDelta.some(r => r && this.resolveNpcId(r.from) === otherId)) ||
+                                (Array.isArray(ev?.earlierParticipants) && ev.earlierParticipants.includes(otherId));
+                        });
+                        const multiFactEvidence = hasMultiFacts && hasCoPresentOther;
+
+                        if (inUserMsgPresent || inStatusDelta || inRelationDelta || multiFactEvidence) {
+                            isMultiSceneActor = true;
+                        }
+                    }
+
+                    if (!inEarlierParticipants && !((entityHit || contentHit) && isRemoteComm) && !isMultiSceneActor) return false;
                 }
             }
             if (fact.inferenceTarget && !required.every(a => this.npcs.get(resolvedNpc).abilities?.includes(a))) {
@@ -2103,7 +2345,8 @@ export class LongTermEpistemicGraph {
             if (!required.every(a => this.npcs.get(resolvedNpc).abilities?.includes(a))) return false;
             if (needsPresenceOrSource && !isBackfill) {
                 if (learnedAtMsg === fact.messageId) {
-                    if (!ev?.participants?.includes(resolvedNpc)) return false;
+                    const isPresentInTurn = ev?.participants?.includes(resolvedNpc) || (Array.isArray(ev?.earlierParticipants) && ev.earlierParticipants.includes(resolvedNpc));
+                    if (!isPresentInTurn) return false;
                 } else {
                     const floorEv = Array.from(this.events.values()).find(
                         e => e.messageId === learnedAtMsg && e.participants?.includes(resolvedNpc)

@@ -466,4 +466,140 @@ const indexSrc = readFileSync(join(__dirname, '../index.js'), 'utf-8');
     assert.equal(res3f.graphInstance.facts.size, 4, '拆批与单楼转义兜底后全部 4 楼应完整入库');
 }
 
+// ============================================================================
+// 4. summaryTimeoutSec (default 600s, 0 = unlimited) across provider_api, index, memory_panel
+// ============================================================================
+{
+    // 4a. provider_api.generateSummary defaults to 600000ms, and timeoutMs: 0 schedules no timeout timer and does not trigger TIMEOUT
+    const origSetTimeout = globalThis.setTimeout;
+    const scheduledDelays = [];
+    globalThis.setTimeout = (fn, ms, ...rest) => {
+        scheduledDelays.push(ms);
+        return origSetTimeout(fn, ms, ...rest);
+    };
+    try {
+        const outDefault = await providerApi.generateSummary(
+            { mode: 'tavern' },
+            { prompt: 'u' },
+            { generateRaw: async () => 'OK_DEFAULT_TIMEOUT' }
+        );
+        assert.equal(outDefault, 'OK_DEFAULT_TIMEOUT');
+        assert.ok(scheduledDelays.includes(600000), `default generateSummary should arm 600000ms timer, got ${JSON.stringify(scheduledDelays)}`);
+
+        scheduledDelays.length = 0;
+        const outZero = await providerApi.generateSummary(
+            { mode: 'tavern' },
+            { prompt: 'u', timeoutMs: 0 },
+            {
+                generateRaw: () => new Promise(resolve => origSetTimeout(() => resolve('OK_NO_TIMEOUT'), 35))
+            }
+        );
+        assert.equal(outZero, 'OK_NO_TIMEOUT', 'timeoutMs: 0 must resolve without TIMEOUT');
+        assert.equal(scheduledDelays.filter(ms => Number(ms) >= 100).length, 0, `timeoutMs: 0 must not fall back to default timeout timer, got ${JSON.stringify(scheduledDelays)}`);
+    } finally {
+        globalThis.setTimeout = origSetTimeout;
+    }
+
+    // 4b. index.js defaultSettings.summaryTimeoutSec === 600 & saveConfig({ summaryTimeoutSec: 0 }) preserves 0
+    const vmSource4 = indexSrc
+        .replace(/^import[\s\S]*?;\r?\n/gm, '')
+        .replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)/g, '');
+    const extSettings = {};
+    let capturedWandActions = null;
+    let ready4;
+    const sb4 = {
+        ...backfill, ...ghostHide, ...backendSync, ...providerApi, ...worldbookSeed,
+        mountMemoryWand: (acts) => { capturedWandActions = acts; return true; },
+        refreshMemoryPanel: () => {},
+        openMemoryCenter: () => true,
+        toggleMemoryCenter: () => true,
+        isMemoryCenterOpen: () => false,
+        createHaroFab: () => ({ mount: () => true, unmount: () => {}, setVisible: () => {}, sync: () => {} }),
+        ensureDisplayHideRegex: () => false,
+        importGraphJson: async () => ({}),
+        exportGraphJson: () => '{}',
+        console, URL, Map, Set, JSON, Math, Number, Array, String, Boolean, Promise, RegExp, Object, Error, AbortController,
+        setTimeout: (fn) => setTimeout(fn, 1),
+        clearTimeout,
+        toastr: { info() {}, warning() {}, error() {}, success() {} },
+        document: { getElementById: () => null, querySelector: () => null },
+        jQuery: arg => {
+            if (typeof arg === 'function') { ready4 = Promise.resolve().then(arg); return; }
+            return { length: 0, on() { return this; }, val() { return this; }, text() { return this; }, prop() { return false; }, attr() { return this; }, insertAdjacentHTML() {} };
+        },
+        extension_settings: extSettings,
+        eventSource: { on: () => {} },
+        event_types: { CHAT_CHANGED: 'chat_changed' },
+        extension_prompt_types: { IN_CHAT: 1 },
+        setExtensionPrompt: () => {},
+        saveSettings: async () => {},
+        saveSettingsDebounced: () => {},
+        getContext: () => ({ chatId: 'chat-timeout', chat: [], chatMetadata: {}, loadWorldInfo: async () => null, saveMetadata: async () => {}, saveChat: async () => {} }),
+        GraphStorage: class {
+            async loadGraph() { return null; }
+            async saveGraph() {}
+            async saveGraphWithUid() {}
+            async loadGraphByMeta() { return null; }
+            async deleteGraph() {}
+        },
+        EmbeddingService,
+        LongTermEpistemicGraph,
+    };
+    vm.createContext(sb4);
+    vm.runInContext(vmSource4, sb4);
+    await ready4;
+    const defaultTimeoutSec = vm.runInContext('defaultSettings.summaryTimeoutSec', sb4);
+    assert.equal(defaultTimeoutSec, 600, 'index.js defaultSettings.summaryTimeoutSec must be 600');
+    assert.equal(vm.runInContext('resolveSummaryTimeoutMs(getSettings())', sb4), 600000);
+    assert.ok(capturedWandActions && typeof capturedWandActions.saveConfig === 'function');
+    await capturedWandActions.saveConfig({ summaryTimeoutSec: 0 });
+    assert.equal(vm.runInContext('getSettings().summaryTimeoutSec', sb4), 0, 'saveConfig({ summaryTimeoutSec: 0 }) must preserve 0');
+    assert.equal(vm.runInContext('resolveSummaryTimeoutMs(getSettings())', sb4), 0, 'resolveSummaryTimeoutMs must return 0 when summaryTimeoutSec is 0');
+
+    // 4c. memory_panel.js has data-config-field="summaryTimeoutSec" and renders/syncs 0 and 600 accurately
+    const panelSrc = readFileSync(join(__dirname, '../memory_panel.js'), 'utf-8');
+    assert.match(panelSrc, /data-config-field="summaryTimeoutSec"/, 'memory_panel.js must include data-config-field="summaryTimeoutSec"');
+    const vmPanelSrc = panelSrc
+        .replace(/^import[\s\S]*?;\r?\n/gm, '')
+        .replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)/g, '');
+    const timeoutInput = { value: '0', checked: false };
+    const panelMap = new Map([['[data-config-field="summaryTimeoutSec"]', timeoutInput]]);
+    const fakePanel = {
+        querySelector: sel => panelMap.get(sel) || null,
+        querySelectorAll: () => [],
+    };
+    const panelSb = {
+        console, Map, Set, JSON, Math, Number, Array, String, Boolean, Promise, RegExp, Object, Error,
+        document: { getElementById: () => fakePanel, querySelector: () => null, activeElement: null },
+        setTimeout: () => 0,
+        clearTimeout: () => {},
+    };
+    vm.createContext(panelSb);
+    vm.runInContext(vmPanelSrc, panelSb);
+    const htmlDefault = panelSb.backfillTabHtml({ settings: {} });
+    assert.match(htmlDefault, /data-config-field="summaryTimeoutSec"[^>]*value="600"/, 'backfillTabHtml must default summaryTimeoutSec to 600');
+    const htmlZero = panelSb.backfillTabHtml({ settings: { summaryTimeoutSec: 0 } });
+    assert.match(htmlZero, /data-config-field="summaryTimeoutSec"[^>]*value="0"/, 'backfillTabHtml must preserve summaryTimeoutSec 0');
+
+    const savedTimeoutPatches = [];
+    panelSb.__fakePanel = fakePanel;
+    panelSb.__saveConfig = async patch => { savedTimeoutPatches.push(patch); };
+    vm.runInContext('popup = { dlg: { querySelector: () => __fakePanel } }; actions = { saveConfig: __saveConfig };', panelSb);
+    timeoutInput.value = '0';
+    await panelSb.saveSettingsFromPanel();
+    assert.equal(savedTimeoutPatches[0].summaryTimeoutSec, 0, 'saveSettingsFromPanel must preserve 0');
+    assert.equal(timeoutInput.value, '0');
+
+    timeoutInput.value = '';
+    await panelSb.saveSettingsFromPanel();
+    assert.equal(savedTimeoutPatches[1].summaryTimeoutSec, 600, 'saveSettingsFromPanel must fall back empty input to 600');
+    assert.equal(timeoutInput.value, '600');
+
+    // Sync echo for 0 and 600
+    panelSb.syncPanelFromSettings(fakePanel, { summaryTimeoutSec: 0 });
+    assert.equal(timeoutInput.value, '0', 'syncField must echo 0 as "0"');
+    panelSb.syncPanelFromSettings(fakePanel, { summaryTimeoutSec: 600 });
+    assert.equal(timeoutInput.value, '600', 'syncField must echo 600 as "600"');
+}
+
 console.log('[PASS] verify_backfill_resilience: provider_api error codes/summaries, backfill JSON tolerance/budget/rules, and index retry/split/lock all passed');

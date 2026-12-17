@@ -665,10 +665,11 @@ function normalizeEmptyGenerationError(err, label = '酒馆主接口') {
     return wrapped;
 }
 
-export async function generateSummary(config, { systemPrompt = '', prompt = '', responseLength = undefined, signal = undefined, timeoutMs = 300000, bypassTransAmFetch = true } = {}, ctx = {}, keyOverride) {
+export async function generateSummary(config, { systemPrompt = '', prompt = '', responseLength = undefined, signal = undefined, timeoutMs = 600000, bypassTransAmFetch = true } = {}, ctx = {}, keyOverride) {
     const normalized = normalizeProviderConfig('summary', config);
     const hasExplicitLength = hasExplicitResponseLength(responseLength);
-    const timeoutSec = Math.max(1, Math.round((Number(timeoutMs) || 300000) / 1000));
+    const effectiveTimeoutMs = timeoutMs === 0 ? 0 : (Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0 ? Number(timeoutMs) : 600000);
+    const timeoutSec = effectiveTimeoutMs > 0 ? Math.max(1, Math.round(effectiveTimeoutMs / 1000)) : 0;
     const runMaybeBypass = fn => (bypassTransAmFetch === false ? fn() : withTransAmFetchBypass(fn));
 
     if (normalized.mode === 'tavern') {
@@ -679,7 +680,7 @@ export async function generateSummary(config, { systemPrompt = '', prompt = '', 
         try {
             content = await runWithAbortAndTimeout(
                 () => runMaybeBypass(() => ctx.generateRaw(rawOpts)),
-                { signal, timeoutMs, timeoutMessage: `酒馆主接口等待超时（已超过 ${timeoutSec} 秒），请检查模型响应速度或反代超时设置` }
+                { signal, timeoutMs: effectiveTimeoutMs, timeoutMessage: `酒馆主接口等待超时（已超过 ${timeoutSec} 秒），请检查模型响应速度或反代超时设置` }
             );
         } catch (err) {
             throw normalizeEmptyGenerationError(err, '酒馆主接口');
@@ -704,7 +705,7 @@ export async function generateSummary(config, { systemPrompt = '', prompt = '', 
                     { includePreset: false, includeInstruct: false, stream: false },
                     effectiveSignal
                 )),
-                { signal, timeoutMs, timeoutMessage: `连接档请求等待超时（已超过 ${timeoutSec} 秒），请检查模型响应速度` }
+                { signal, timeoutMs: effectiveTimeoutMs, timeoutMessage: `连接档请求等待超时（已超过 ${timeoutSec} 秒），请检查模型响应速度` }
             );
         } catch (err) {
             throw normalizeEmptyGenerationError(err, '连接档');
@@ -729,7 +730,7 @@ export async function generateSummary(config, { systemPrompt = '', prompt = '', 
         const endpointPath = `/models/${encodeURIComponent(cleanModel)}:generateContent`;
         const data = await runWithAbortAndTimeout(
             effectiveSignal => googleRequest('summary', normalized, endpointPath, payload, keyOverride, effectiveSignal),
-            { signal, timeoutMs, timeoutMessage: `自定义接口等待超时（已超过 ${timeoutSec} 秒），请检查模型响应速度或接口地址` }
+            { signal, timeoutMs: effectiveTimeoutMs, timeoutMessage: `自定义接口等待超时（已超过 ${timeoutSec} 秒），请检查模型响应速度或接口地址` }
         );
         return extractGoogleText(data);
     }
@@ -742,7 +743,7 @@ export async function generateSummary(config, { systemPrompt = '', prompt = '', 
     if (hasExplicitLength) payload.max_tokens = responseLength;
     const data = await runWithAbortAndTimeout(
         effectiveSignal => compatibleRequest('summary', normalized, payload, keyOverride, effectiveSignal),
-        { signal, timeoutMs, timeoutMessage: `自定义接口等待超时（已超过 ${timeoutSec} 秒），请检查模型响应速度或接口地址` }
+        { signal, timeoutMs: effectiveTimeoutMs, timeoutMessage: `自定义接口等待超时（已超过 ${timeoutSec} 秒），请检查模型响应速度或接口地址` }
     );
     const text = extractChoiceText(data);
     if (typeof text !== 'string' || !text.trim()) throw Object.assign(new Error('API 未返回文本'), { code: 'EMPTY_OUTPUT' });
@@ -862,7 +863,7 @@ export function detectProviderModelInfo(config = {}, ctx = {}) {
 
 export async function testProviderApi(kind, config, ctx = {}, keyOverride) {
     const normalized = normalizeProviderConfig(kind, config);
-    if (kind === 'summary') await generateSummary(normalized, { systemPrompt: 'Return only the supplied token.', prompt: 'SYNTHETIC_LOCAL_TEST', responseLength: 32, timeoutMs: 30000 }, ctx, keyOverride);
+    if (kind === 'summary') await generateSummary(normalized, { systemPrompt: 'Return only the supplied token.', prompt: 'SYNTHETIC_LOCAL_TEST', responseLength: 32, timeoutMs: 120000 }, ctx, keyOverride);
     else {
         const vector = await embedText(normalized, 'SYNTHETIC_LOCAL_TEST', keyOverride);
         if (!vector) throw new Error('向量 API 未启用');
