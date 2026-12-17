@@ -266,7 +266,7 @@ function panelHtml(state = {}) {
     const pluginHiddenCount = Number(inspector.pluginHiddenCount) || 0;
     const timelineLabel = inspector.timeAnchor?.currentLabel ? ` · 时间轴：${escapeHtml(inspector.timeAnchor.currentLabel)}` : '';
     const chatLabel = inspector.chatId || state.chatName || (state.hasChat ? '当前聊天' : '未打开聊天');
-    const version = "v0.8.11";
+    const version = "v0.8.12-dev.1";
     
     return `
   <div id="${ROOT_ID}" class="eg-panel-modal">
@@ -452,6 +452,10 @@ function backfillTabHtml(state = {}) {
     const backfillBatchTokens = Number.isFinite(rawBatchTokens) && rawBatchTokens > 0
         ? Math.min(200000, Math.max(1500, Math.round(rawBatchTokens)))
         : 0;
+    const rawTimeoutSec = s.summaryTimeoutSec === '' || s.summaryTimeoutSec === null || s.summaryTimeoutSec === undefined ? 600 : Number(s.summaryTimeoutSec);
+    const summaryTimeoutSec = Number.isFinite(rawTimeoutSec) && rawTimeoutSec >= 0
+        ? (rawTimeoutSec === 0 ? 0 : Math.max(10, Math.min(3600, Math.round(rawTimeoutSec))))
+        : 600;
     const vectorEnabled = (state.vectorApi?.mode || 'disabled') !== 'disabled';
     const coveredFloorCount = Number(inspector.coveredFloorCount) || 0;
     const pluginHiddenCount = Number(inspector.pluginHiddenCount) || 0;
@@ -543,6 +547,11 @@ function backfillTabHtml(state = {}) {
             <span>单批输入 Token 预算（0 = 自动）</span>
             <input class="eg-text-pole" type="number" min="0" max="200000" step="1000" data-config-field="backfillBatchTokens" value="${escapeHtml(backfillBatchTokens)}" placeholder="0 = 自动（大模型最高 100000）">
             <div class="eg-toggle-sub">填 0 按模型自动分批（主流大模型默认最高 10 万 tokens），也可手动输入 1500～200000；遇截断或限流会自动二分拆小重试。</div>
+          </div>
+          <div class="eg-field">
+            <span>单次请求超时（秒）</span>
+            <input class="eg-text-pole" type="number" min="0" max="3600" step="30" data-config-field="summaryTimeoutSec" value="${escapeHtml(summaryTimeoutSec)}" placeholder="600（填 0 不限制）">
+            <div class="eg-toggle-sub">默认 600 秒（10 分钟），适配 4C 等慢思考模型；填 0 表示不限制（可随时点停止中断）。同时作用于历史提取与合并整理旧事件。</div>
           </div>
           <div class="eg-ops-grid">
             <div class="eg-field" style="margin-bottom:0;">
@@ -883,11 +892,32 @@ function renderNpcLists(panel, state, npcs, inspector) {
       return block;
     };
 
+    const protagonist = inspector?.protagonist && typeof inspector.protagonist.name === 'string' && inspector.protagonist.name.trim()
+        ? inspector.protagonist
+        : null;
+
     let html = '';
     if (!q) {
-      const allCore = hasInspectedItems
-          ? (uniqueCoreFactIds.size + fallbackCoreSum)
-          : list.reduce((s, a) => s + a.coreCount, 0);
+      const allInspected = typeof actions?.inspectAllFacts === 'function' ? actions.inspectAllFacts() : null;
+      const allInspectedItems = Array.isArray(allInspected?.items) ? allInspected.items : null;
+      let allCore = 0;
+      let allTotal = null;
+      if (allInspectedItems) {
+        allTotal = Number.isFinite(Number(allInspected?.totalCount)) ? Number(allInspected.totalCount) : allInspectedItems.length;
+        const allCoreIds = new Set();
+        let allCoreFallback = 0;
+        for (const m of allInspectedItems) {
+          if (m?.isCore) {
+            if (m.factId) allCoreIds.add(m.factId);
+            else allCoreFallback++;
+          }
+        }
+        allCore = allCoreIds.size + allCoreFallback;
+      } else {
+        allCore = hasInspectedItems
+            ? (uniqueCoreFactIds.size + fallbackCoreSum)
+            : list.reduce((s, a) => s + a.coreCount, 0);
+      }
       html += `
         <button type="button" class="eg-npc-row ${selectedNpcId === '__ALL__' ? 'active' : ''}" data-action="selectNpc" data-npc-id="__ALL__">
           <div class="eg-npc-avatar is-all">🧭</div>
@@ -896,10 +926,34 @@ function renderNpcLists(panel, state, npcs, inspector) {
             <div class="eg-npc-sub-line">全局检索 · 跨视角查核心与事件</div>
           </div>
           <div class="eg-npc-metrics">
+            ${allTotal !== null ? `<span class="eg-count-pill">${allTotal}</span>` : ''}
             ${allCore ? `<span class="eg-core-mini">⭐${allCore}</span>` : ''}
           </div>
         </button>
       `;
+    }
+
+    if (protagonist) {
+      const pName = protagonist.name.trim();
+      const matchesProtagonist = !q || pName.toLowerCase().includes(q) || '主角'.includes(q) || '主角视角'.includes(q);
+      if (matchesProtagonist) {
+        const pFactCount = Number(protagonist.factCount) || 0;
+        const pSoloCount = Number(protagonist.soloCount) || 0;
+        const pCoreCount = Number(protagonist.coreCount) || 0;
+        html += `
+          <button type="button" class="eg-npc-row eg-npc-item eg-npc-protagonist ${selectedNpcId === '__USER__' ? 'active' : ''}" data-action="selectNpc" data-npc-id="__USER__">
+            <div class="eg-npc-avatar is-protagonist">${escapeHtml(pName.slice(0, 1))}</div>
+            <div class="eg-npc-info">
+              <div class="eg-npc-name-line"><span class="eg-npc-name-text">🧑 主角视角 · ${escapeHtml(pName)}</span></div>
+              <div class="eg-npc-sub-line">主角经历与独行记忆${pSoloCount > 0 ? ` · 独行 ${pSoloCount} 条` : ''}</div>
+            </div>
+            <div class="eg-npc-metrics">
+              <span class="eg-count-pill">${pFactCount}</span>
+              ${pCoreCount > 0 ? `<span class="eg-core-mini">⭐${pCoreCount}</span>` : ''}
+            </div>
+          </button>
+        `;
+      }
     }
 
     if (q || npcSortMode !== 'active') {
@@ -919,9 +973,12 @@ function renderNpcLists(panel, state, npcs, inspector) {
     const quickStrip = panel.querySelector('[data-wb="mobileQuickStrip"]');
     if (quickStrip) {
       const activeNpcs = list.filter(n => n.group === 'active').slice(0,5);
+      const protagonistQuickChip = protagonist
+        ? `<button type="button" class="eg-quick-chip eg-quick-chip--protagonist ${selectedNpcId === '__USER__' ? 'active' : ''}" data-action="selectNpc" data-npc-id="__USER__">🧑 ${escapeHtml(protagonist.name.trim())} (${Number(protagonist.factCount) || 0})</button>`
+        : '';
       quickStrip.innerHTML = `
         <button type="button" class="eg-quick-chip ${selectedNpcId === '__ALL__' ? 'active' : ''}" data-action="selectNpc" data-npc-id="__ALL__">🧭 全部</button>
-      ` + activeNpcs.map(n => `<button type="button" class="eg-quick-chip ${selectedNpcId === n.id ? 'active' : ''}" data-action="selectNpc" data-npc-id="${escapeHtml(n.id)}">${escapeHtml(n.name)} (${n.count})</button>`).join('');
+      ` + protagonistQuickChip + activeNpcs.map(n => `<button type="button" class="eg-quick-chip ${selectedNpcId === n.id ? 'active' : ''}" data-action="selectNpc" data-npc-id="${escapeHtml(n.id)}">${escapeHtml(n.name)} (${n.count})</button>`).join('');
     }
     
     // Labels
@@ -930,6 +987,7 @@ function renderNpcLists(panel, state, npcs, inspector) {
     const mLabel = panel.querySelector('[data-wb="mobilePickerLabel"]');
     if (mLabel) {
       if (selectedNpcId === '__ALL__') mLabel.textContent = `🧭 全部角色时间线（${list.length}人）`;
+      else if (selectedNpcId === '__USER__' && protagonist) mLabel.textContent = `🧑 主角视角 · ${protagonist.name.trim()}（${Number(protagonist.factCount) || 0}条记忆）`;
       else {
         const curr = list.find(n=>n.id===selectedNpcId);
         if(curr) mLabel.textContent = `👤 ${curr.name}（${curr.count}条记忆）`;
@@ -955,8 +1013,14 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
     const npcs = Array.isArray(inspector.npcs) ? inspector.npcs : [];
     const allNpcs = collectWorkbenchNpcs(npcs, inspector);
     const activeOnlyNpcs = allNpcs.filter(n => !n.isArchived);
+    const protagonist = inspector?.protagonist && typeof inspector.protagonist.name === 'string' && inspector.protagonist.name.trim()
+        ? inspector.protagonist
+        : null;
     
-    if (!selectedNpcId || (!allNpcs.some(n => n.id === selectedNpcId) && selectedNpcId !== '__ALL__')) {
+    if (
+        !selectedNpcId ||
+        (!allNpcs.some(n => n.id === selectedNpcId) && selectedNpcId !== '__ALL__' && !(selectedNpcId === '__USER__' && protagonist))
+    ) {
         selectedNpcId = '__ALL__';
     }
 
@@ -991,7 +1055,9 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
     const wbTitle = panel.querySelector('[data-wb="wbTitle"]');
     const wbMeta = panel.querySelector('[data-wb="wbMeta"]');
     const wbActions = panel.querySelector('[data-wb="wbActions"]');
-    if (selectedNpcId === '__ALL__') {
+    const isAllView = selectedNpcId === '__ALL__';
+    const isProtagonistView = selectedNpcId === '__USER__' && Boolean(protagonist);
+    if (isAllView) {
        if (wbTitle) wbTitle.textContent = '🧭 全部角色时间线';
        if (wbMeta) wbMeta.textContent = '跨全员检索 · 核心记忆自动置顶';
        if(metaEditorHolder) metaEditorHolder.innerHTML = '';
@@ -999,6 +1065,15 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
            if (wbActions.style) wbActions.style.display = 'none';
            wbActions.innerHTML = `<button class="eg-btn eg-btn-ghost" type="button" data-action="openMergeNpc" disabled>合并到…</button>
              <button class="eg-btn eg-btn-ghost" type="button" data-action="archiveNpc" disabled>移入背景</button>`;
+       }
+    } else if (isProtagonistView) {
+       const pName = protagonist.name.trim();
+       if (wbTitle) wbTitle.textContent = `🧑 主角视角 · ${pName}`;
+       if (wbMeta) wbMeta.textContent = '主角天然知晓正文经历，不参与 NPC 防读心隔离；此处汇总涉及主角的全部记忆与独行事件。';
+       if (metaEditorHolder) metaEditorHolder.innerHTML = '';
+       if (wbActions) {
+           if (wbActions.style) wbActions.style.display = 'none';
+           wbActions.innerHTML = '';
        }
     } else {
        const curNpc = allNpcs.find(n=>n.id===selectedNpcId);
@@ -1034,31 +1109,38 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
         btn.classList.toggle('active', btn.dataset.filter === memoryFilter);
     });
 
-    const isAllView = selectedNpcId === '__ALL__';
     let rawItems = [];
     if (isAllView) {
-       const byFactId = new Map();
-       const knowersByFact = new Map();
-       allNpcs.forEach(n => {
-          const ins = actions?.inspectNpc?.(n.id);
-          if (!Array.isArray(ins?.items)) return;
-          const knowerInfo = { id: n.id, name: n.name || n.id };
-          ins.items.forEach(it => {
-             if (!it?.factId) return;
-             if (!knowersByFact.has(it.factId)) knowersByFact.set(it.factId, []);
-             const kList = knowersByFact.get(it.factId);
-             if (!kList.some(k => k.id === n.id)) kList.push(knowerInfo);
-             if (!byFactId.has(it.factId)) {
-                 byFactId.set(it.factId, it);
-             } else if (it.isCore && !byFactId.get(it.factId).isCore) {
-                 byFactId.set(it.factId, { ...byFactId.get(it.factId), isCore: true });
-             }
+       if (typeof actions?.inspectAllFacts === 'function') {
+          const allInspected = actions.inspectAllFacts();
+          rawItems = Array.isArray(allInspected?.items) ? allInspected.items : [];
+       } else {
+          const byFactId = new Map();
+          const knowersByFact = new Map();
+          allNpcs.forEach(n => {
+             const ins = actions?.inspectNpc?.(n.id);
+             if (!Array.isArray(ins?.items)) return;
+             const knowerInfo = { id: n.id, name: n.name || n.id };
+             ins.items.forEach(it => {
+                if (!it?.factId) return;
+                if (!knowersByFact.has(it.factId)) knowersByFact.set(it.factId, []);
+                const kList = knowersByFact.get(it.factId);
+                if (!kList.some(k => k.id === n.id)) kList.push(knowerInfo);
+                if (!byFactId.has(it.factId)) {
+                    byFactId.set(it.factId, it);
+                } else if (it.isCore && !byFactId.get(it.factId).isCore) {
+                    byFactId.set(it.factId, { ...byFactId.get(it.factId), isCore: true });
+                }
+             });
           });
-       });
-       rawItems = [...byFactId.values()].map(it => ({
-          ...it,
-          knowers: knowersByFact.get(it.factId) || []
-       }));
+          rawItems = [...byFactId.values()].map(it => ({
+             ...it,
+             knowers: knowersByFact.get(it.factId) || []
+          }));
+       }
+    } else if (isProtagonistView) {
+       const inspected = typeof actions?.inspectProtagonist === 'function' ? actions.inspectProtagonist() : null;
+       rawItems = Array.isArray(inspected?.items) ? inspected.items : [];
     } else {
        const inspected = actions?.inspectNpc?.(selectedNpcId);
        rawItems = Array.isArray(inspected?.items) ? inspected.items : [];
@@ -1069,7 +1151,7 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
         if (memoryFilter === 'core') return Boolean(entry.isCore);
         if (memoryFilter === 'secret') return Boolean(entry.isSecret);
         if (memoryFilter === 'episode') return Boolean(entry.isEpisode);
-        if (memoryFilter === 'rumor') return Boolean(entry.distortedContent || entry.conflictRumor || entry.sourceType === 'HEARSAY' || entry.sourceType === 'RUMOR_FALSE');
+        if (memoryFilter === 'rumor') return Boolean(entry.hasRumor || entry.distortedContent || entry.conflictRumor || entry.sourceType === 'HEARSAY' || entry.sourceType === 'RUMOR_FALSE');
         return true;
     };
     
@@ -1115,11 +1197,11 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
     let html = '';
     if(cores.length) {
       html += `<div class="eg-section-divider gold">⭐ 核心态度记忆（${cores.length}）</div>`;
-      html += cores.map(item => renderFactCard(item, { isAllView })).join('');
+      html += cores.map(item => renderFactCard(item, { isAllView, isProtagonistView })).join('');
     }
     if(others.length) {
       html += `<div class="eg-section-divider">🕒 大事件与记忆明细（${others.length}）</div>`;
-      html += others.map(item => renderFactCard(item, { isAllView })).join('');
+      html += others.map(item => renderFactCard(item, { isAllView, isProtagonistView })).join('');
     }
     listNode.innerHTML = html;
 }
@@ -1186,18 +1268,27 @@ function renderFactEditorHtml(item, { isAllView = false, isChild = false } = {})
     </div>`;
 }
 
-function renderFactCard(item, { isAllView = selectedNpcId === '__ALL__' } = {}) {
+function renderFactCard(item, { isAllView = selectedNpcId === '__ALL__', isProtagonistView = selectedNpcId === '__USER__' } = {}) {
+    const isSharedPerspective = Boolean(isAllView || isProtagonistView);
     const shortId = item.shortId || item.factId;
     const floorNum = Number(item.messageId ?? 0);
     const srcLabel = sourceTypeLabel(item.sourceType, item.sourceNpc);
-    const isDistorted = Boolean(!isAllView && item.distortedContent);
-    const displayText = (!isAllView && item.distortedContent) || item.content || '';
+    const isDistorted = Boolean(!isSharedPerspective && item.distortedContent);
+    const displayText = (!isSharedPerspective && item.distortedContent) || item.content || '';
     const conflict = item.conflictRumor;
     const isEditingSelf = Boolean(editingFactId && editingFactId === item.factId);
     const tagsHtml = renderFactTagsHtml(item);
-    const knowersHtml = (isAllView && Array.isArray(item.knowers) && item.knowers.length)
-        ? `<div class="eg-fact-knowers"><span>知情：</span>${item.knowers.map(k => `<button type="button" class="eg-knower-tag" data-action="selectNpc" data-npc-id="${escapeHtml(k.id)}">${escapeHtml(k.name || k.id)}</button>`).join('')}</div>`
-        : '';
+    let knowersHtml = '';
+    if (isSharedPerspective) {
+        if (Array.isArray(item.knowers) && item.knowers.length > 0) {
+            knowersHtml = `<div class="eg-fact-knowers"><span>知情：</span>${item.knowers.map(k => `<button type="button" class="eg-knower-tag" data-action="selectNpc" data-npc-id="${escapeHtml(k.id)}">${escapeHtml(k.name || k.id)}</button>`).join('')}</div>`;
+        } else {
+            const emptyKnowerChip = item.soloProtagonist
+                ? '<span class="eg-knower-chip eg-knower-chip--solo">🧑 仅主角知情</span>'
+                : '<span class="eg-knower-chip eg-knower-chip--orphan">⚪ 无 NPC 知情</span>';
+            knowersHtml = `<div class="eg-fact-knowers"><span>知情：</span>${emptyKnowerChip}</div>`;
+        }
+    }
     
     const cls = ['eg-memory-card'];
     if(item.isCore) cls.push('is-core');
@@ -1223,7 +1314,7 @@ function renderFactCard(item, { isAllView = selectedNpcId === '__ALL__' } = {}) 
                <div class="eg-child-row">
                  <div class="eg-child-main">
                    <div class="eg-child-meta">${cFloor===-1?'开局':`F${cFloor}`} · ${escapeHtml(c.shortId||c.factId)}</div>
-                   <div class="eg-child-text">${escapeHtml((!isAllView && c.distortedContent) || c.content)}</div>
+                   <div class="eg-child-text">${escapeHtml((!isSharedPerspective && c.distortedContent) || c.content)}</div>
                    ${renderFactTagsHtml(c)}
                  </div>
                  <div class="eg-child-actions">
@@ -1231,7 +1322,7 @@ function renderFactCard(item, { isAllView = selectedNpcId === '__ALL__' } = {}) 
                    <button type="button" class="eg-btn-star ${c.isCore ? 'is-core' : ''}" data-action="toggleFactCore" data-fact-id="${escapeHtml(c.factId)}" data-is-core="${c.isCore ? '1' : '0'}" aria-pressed="${c.isCore ? 'true' : 'false'}" title="升格独立核心记忆">${c.isCore?'⭐':'☆'}</button>
                  </div>
                </div>
-               ${cEditing ? renderFactEditorHtml(c, { isAllView, isChild: true }) : ''}
+               ${cEditing ? renderFactEditorHtml(c, { isAllView: isSharedPerspective, isChild: true }) : ''}
              </div>`;
           }).join('')}</div>`;
        }
@@ -1250,7 +1341,7 @@ function renderFactCard(item, { isAllView = selectedNpcId === '__ALL__' } = {}) 
           <div class="eg-card-content">${escapeHtml(displayText)}</div>
           ${tagsHtml}
           ${knowersHtml}
-          ${isEditingSelf ? renderFactEditorHtml(item, { isAllView, isChild: false }) : ''}
+          ${isEditingSelf ? renderFactEditorHtml(item, { isAllView: isSharedPerspective, isChild: false }) : ''}
           ${childHtml}
           <div class="eg-card-footer">
             <div class="eg-card-actions">
@@ -1276,11 +1367,11 @@ function renderFactCard(item, { isAllView = selectedNpcId === '__ALL__' } = {}) 
        ${tagsHtml}
        ${conflict ? `<div style="font-size:12px; color:var(--hr-red); margin-top:4px;">冲突存疑: ${escapeHtml(conflict.distortedContent||'')}</div>` : ''}
        ${knowersHtml}
-       ${isEditingSelf ? renderFactEditorHtml(item, { isAllView, isChild: false }) : ''}
+       ${isEditingSelf ? renderFactEditorHtml(item, { isAllView: isSharedPerspective, isChild: false }) : ''}
        <div class="eg-card-footer">
          <div class="eg-card-actions">
            <button type="button" class="eg-btn eg-btn-ghost" data-action="openFactEditor" data-fact-id="${escapeHtml(item.factId)}" data-is-child="0">编辑</button>
-           ${!isAllView ? `<button type="button" class="eg-btn eg-btn-ghost" data-action="revokeFact" data-fact-id="${escapeHtml(item.factId)}">忘却</button>` : ''}
+           ${!isSharedPerspective ? `<button type="button" class="eg-btn eg-btn-ghost" data-action="revokeFact" data-fact-id="${escapeHtml(item.factId)}">忘却</button>` : ''}
            <button type="button" class="eg-btn eg-btn-ghost" data-action="deleteFact" data-fact-id="${escapeHtml(item.factId)}" style="color:var(--hr-red);">删除</button>
          </div>
        </div>
@@ -1299,7 +1390,7 @@ function triggerJsonDownload(filename, jsonText) {
 }
 
 async function saveNpcMetaFromPanel() {
-    if (!selectedNpcId) return false;
+    if (!selectedNpcId || selectedNpcId === '__ALL__' || selectedNpcId === '__USER__') return false;
     if (!actions?.saveNpcMeta) throw new Error('当前版本暂不支持保存角色信息');
     const panel = root();
     const aliases = parseTagList(panel?.querySelector('[data-wb="aliases"]')?.value);
@@ -1394,6 +1485,16 @@ async function saveSettingsFromPanel(options = {}) {
             : 0;
         backfillBatchTokensEl.value = String(backfillBatchTokens);
         patch.backfillBatchTokens = backfillBatchTokens;
+    }
+    const summaryTimeoutSecEl = panel.querySelector('[data-config-field="summaryTimeoutSec"]');
+    if (summaryTimeoutSecEl) {
+        const rawTimeoutStr = String(summaryTimeoutSecEl.value ?? '').trim();
+        const rawTimeout = rawTimeoutStr === '' ? 600 : Number(rawTimeoutStr);
+        const summaryTimeoutSec = Number.isFinite(rawTimeout) && rawTimeout >= 0
+            ? (rawTimeout === 0 ? 0 : Math.max(10, Math.min(3600, Math.round(rawTimeout))))
+            : 600;
+        summaryTimeoutSecEl.value = String(summaryTimeoutSec);
+        patch.summaryTimeoutSec = summaryTimeoutSec;
     }
     const includeRegexEl = panel.querySelector('[data-config-field="includeRegex"]');
     if (includeRegexEl) patch.includeRegex = String(includeRegexEl.value || '');
@@ -1760,7 +1861,7 @@ async function handleClick(event) {
                         panel.querySelectorAll('[data-wb="newNpcName"]').forEach(el => { el.value = ''; });
                     }
                 } else if (action === 'archiveNpc') {
-                    if (npcId && npcId !== '__ALL__') await actions.archiveNpc(npcId);
+                    if (npcId && npcId !== '__ALL__' && npcId !== '__USER__') await actions.archiveNpc(npcId);
                 } else if (action === 'restoreNpc') {
                     const result = await actions.restoreNpc(button.dataset.npcId);
                     if (stillHere()) selectedNpcId = result?.npcId || button.dataset.npcId || selectedNpcId;
@@ -1794,7 +1895,7 @@ async function handleClick(event) {
                         setNotice(`✓ 已将「${result.sourceName || result.sourceId}」合并到「${result.targetName || result.targetId}」（共 ${result.mergedMemoryCount} 条记忆）`, 'ok');
                     }
                 } else if (action === 'loadCharacterSeed') {
-                    if (!npcId || npcId === '__ALL__') throw Error('请先选择当前聊天的活跃角色');
+                    if (!npcId || npcId === '__ALL__' || npcId === '__USER__') throw Error('请先选择当前聊天的活跃角色');
                     seedPreview = null;
                     field('seedEditor').textContent = '';
                     const result = await actions.previewCharacterSeed(npcId);
@@ -1890,7 +1991,7 @@ async function handleClick(event) {
                 entities: parseTagList(rawEntities),
                 keywords: parseTagList(rawKeywords)
             };
-            if (distortedInput && selectedNpcId && selectedNpcId !== '__ALL__') {
+            if (distortedInput && selectedNpcId && selectedNpcId !== '__ALL__' && selectedNpcId !== '__USER__') {
                 patch.npcId = selectedNpcId;
                 patch.distortedContent = rawDistorted.trim();
             }
@@ -2086,7 +2187,7 @@ async function handleClick(event) {
         } else if (action === 'revokeFact') {
             const factId = button.dataset.factId;
             const npcId = selectedNpcId;
-            if (!npcId || npcId === '__ALL__') return;
+            if (!npcId || npcId === '__ALL__' || npcId === '__USER__') return;
             if (!factId || !actions?.revokeNpcFact) return;
             await actions.revokeNpcFact(npcId, factId);
             if (editingFactId === factId) {
@@ -2416,6 +2517,10 @@ function syncPanelFromSettings(panel, s = {}) {
     syncField('backfillBatchTokens', Number.isFinite(rawSyncBatchTokens) && rawSyncBatchTokens > 0
         ? Math.min(200000, Math.max(1500, Math.round(rawSyncBatchTokens)))
         : 0);
+    const rawSyncTimeoutSec = s.summaryTimeoutSec === '' || s.summaryTimeoutSec === null || s.summaryTimeoutSec === undefined ? 600 : Number(s.summaryTimeoutSec);
+    syncField('summaryTimeoutSec', Number.isFinite(rawSyncTimeoutSec) && rawSyncTimeoutSec >= 0
+        ? (rawSyncTimeoutSec === 0 ? 0 : Math.max(10, Math.min(3600, Math.round(rawSyncTimeoutSec))))
+        : 600);
     syncField('maskAbsentHistory', s.maskAbsentHistory !== false, true);
     syncField('hideUnresolvedLedger', Boolean(s.hideUnresolvedLedger), true);
     syncField('autoHideCoveredFloors', s.autoHideCoveredFloors !== false, true);

@@ -483,7 +483,44 @@ async function runTests() {
         assert.equal(tavRes.consolidatedCount, 1);
         assert.ok(capturedRawArgs && typeof capturedRawArgs.prompt === 'string' && capturedRawArgs.prompt.includes('黑麦威士忌'));
         assert.ok(typeof capturedRawArgs.systemPrompt === 'string' && capturedRawArgs.systemPrompt.length > 0);
-        assert.equal(capturedRawArgs.responseLength, 600);
+        assert.equal(capturedRawArgs.responseLength, undefined);
+
+        // Verify runBatchEpisodeConsolidation forwards timeoutMs: 0 (no timeout) and no longer hardcodes 60s/600 tokens
+        const consolidatorSrc = fs.readFileSync(new URL('../episode_consolidator.js', import.meta.url), 'utf8');
+        assert.ok(!/timeoutMs\s*:\s*60000\b/.test(consolidatorSrc), 'episode_consolidator.js must not hardcode timeoutMs: 60000');
+        assert.ok(!/responseLength\s*:\s*600\b/.test(consolidatorSrc), 'episode_consolidator.js must not hardcode responseLength: 600');
+        assert.match(consolidatorSrc, /timeoutMs\s*=\s*600000\b/, 'runBatchEpisodeConsolidation default timeoutMs must be 600000');
+
+        const gNoTimeout = new LongTermEpistemicGraph(dummyEmbedder);
+        await gNoTimeout.ingestEvent({
+            event: { id: 'ev_nt', messageId: 1, timestamp: '第1天', location: '酒馆', participants: ['甲'] },
+            facts: [
+                { id: 'nt1', content: '甲在酒馆点酒。', entities: ['甲'] },
+                { id: 'nt2', content: '甲打听航线。', entities: ['甲'] },
+                { id: 'nt3', content: '酒保递出航图。', entities: ['甲'] },
+                { id: 'nt4', content: '甲收起航图。', entities: ['甲'] }
+            ],
+            epistemicGrants: ['nt1', 'nt2', 'nt3', 'nt4'].map(fid => ({ npcId: '甲', factId: fid, sourceType: 'ACTOR' }))
+        });
+        const slowMockCtx = {
+            generateRaw: async () => {
+                await new Promise(r => setTimeout(r, 40));
+                return JSON.stringify({
+                    summary: '第1天甲在酒馆拿到航图。',
+                    timeRange: '第1天',
+                    location: '酒馆',
+                    keywords: ['航图']
+                });
+            }
+        };
+        const noTimeoutRes = await runBatchEpisodeConsolidation({
+            graph: gNoTimeout,
+            currentMsgId: 20,
+            providerSettings: { mode: 'tavern' },
+            ctx: slowMockCtx,
+            timeoutMs: 0
+        });
+        assert.equal(noTimeoutRes.consolidatedCount, 1, 'timeoutMs: 0 should pass through without triggering short timeout');
 
         // Verify AbortSignal passed into generateSummary cancels pending tavern call cleanly
         const acAbort = new AbortController();

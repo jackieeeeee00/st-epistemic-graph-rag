@@ -55,7 +55,8 @@ export async function runBatchEpisodeConsolidation({
     providerSettings = { mode: 'tavern' },
     ctx = {},
     onProgress = null,
-    signal = null
+    signal = null,
+    timeoutMs = 600000
 } = {}) {
     if (!graph || typeof graph.findPendingConsolidationGroups !== 'function') {
         throw new Error('图谱实例不支持大事件合并');
@@ -109,8 +110,7 @@ export async function runBatchEpisodeConsolidation({
                 () => generateSummary(providerSettings, {
                     systemPrompt,
                     prompt,
-                    responseLength: 600,
-                    timeoutMs: 60000,
+                    timeoutMs,
                     signal
                 }, ctx),
                 signal
