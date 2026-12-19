@@ -86,7 +86,8 @@ export function normalizeProviderConfig(kind, config = {}, options = {}) {
         out.model = String(config.model || '').trim();
         if (!out.model && !options?.allowEmptyModel) throw new Error('请填写模型名称');
     }
-    if (config.rememberSession === true) out.rememberSession = true;
+    if (config.rememberSession !== false) out.rememberSession = true;
+    else out.rememberSession = false;
     if (kind === 'summary' && typeof config.customSystemPrefix === 'string' && config.customSystemPrefix.trim()) {
         out.customSystemPrefix = config.customSystemPrefix.trim();
     }
@@ -196,21 +197,64 @@ function keyId(kind, config) {
     return kind + ':' + (normalized.baseUrl || '');
 }
 function sessionStorageKey(id) { return 'eg_session_key_' + id; }
+function localStorageKey(id) { return 'eg_local_key_' + id; }
 
 function readSessionKey(id, config) {
     const mem = sessionKeys.get(id);
     if (mem) return mem;
+    if (config?.rememberSession !== false) {
+        if (typeof localStorage !== 'undefined') {
+            try {
+                let stored = localStorage.getItem(localStorageKey(id));
+                if (typeof stored === 'string' && stored.trim()) {
+                    const trimmed = stored.trim();
+                    sessionKeys.set(id, trimmed);
+                    return trimmed;
+                }
+            } catch { /* ignore */ }
+        }
+        if (typeof sessionStorage !== 'undefined') {
+            try {
+                const stored = sessionStorage.getItem(sessionStorageKey(id));
+                if (typeof stored === 'string' && stored.trim()) {
+                    const trimmed = stored.trim();
+                    if (typeof localStorage !== 'undefined') {
+                        try { localStorage.setItem(localStorageKey(id), trimmed); } catch {}
+                    }
+                    sessionKeys.set(id, trimmed);
+                    return trimmed;
+                }
+            } catch { /* ignore storage access errors */ }
+        }
+    }
+    return undefined;
+}
+
+export function getSavedApiKeyState(kind, config) {
+    if (config?.mode !== 'openai-compatible' || !config?.baseUrl) {
+        return { hasKey: false, persisted: false, storage: 'none' };
+    }
+    const id = keyId(kind, config);
+    if (config?.rememberSession !== false && typeof localStorage !== 'undefined') {
+        try {
+            const stored = localStorage.getItem(localStorageKey(id));
+            if (typeof stored === 'string' && stored.trim()) {
+                return { hasKey: true, persisted: true, storage: 'local' };
+            }
+        } catch {}
+    }
     if (config?.rememberSession === true && typeof sessionStorage !== 'undefined') {
         try {
             const stored = sessionStorage.getItem(sessionStorageKey(id));
             if (typeof stored === 'string' && stored.trim()) {
-                const trimmed = stored.trim();
-                sessionKeys.set(id, trimmed);
-                return trimmed;
+                return { hasKey: true, persisted: false, storage: 'session' };
             }
-        } catch { /* ignore storage access errors */ }
+        } catch {}
     }
-    return undefined;
+    if (sessionKeys.has(id)) {
+        return { hasKey: true, persisted: false, storage: 'memory' };
+    }
+    return { hasKey: false, persisted: false, storage: 'none' };
 }
 
 function resolveApiKey(kind, config, keyOverride) {
@@ -222,31 +266,51 @@ function resolveApiKey(kind, config, keyOverride) {
 export function setSessionApiKey(kind, config, key) {
     const id = keyId(kind, config);
     if (key === undefined) {
-        if (typeof sessionStorage !== 'undefined') {
-            try {
-                if (config?.rememberSession === true) {
-                    const mem = sessionKeys.get(id);
-                    if (mem) sessionStorage.setItem(sessionStorageKey(id), mem);
-                } else {
-                    sessionStorage.removeItem(sessionStorageKey(id));
+        if (config?.rememberSession === true) {
+            const mem = sessionKeys.get(id);
+            if (mem) {
+                if (typeof localStorage !== 'undefined') {
+                    try { localStorage.setItem(localStorageKey(id), mem); } catch {}
                 }
-            } catch { /* ignore */ }
+                if (typeof sessionStorage !== 'undefined') {
+                    try { sessionStorage.setItem(sessionStorageKey(id), mem); } catch {}
+                }
+            }
+        } else if (config?.rememberSession === false) {
+            if (typeof localStorage !== 'undefined') {
+                try { localStorage.removeItem(localStorageKey(id)); } catch {}
+            }
+            if (typeof sessionStorage !== 'undefined') {
+                try { sessionStorage.removeItem(sessionStorageKey(id)); } catch {}
+            }
         }
         return sessionKeys.has(id);
     }
     const trimmed = typeof key === 'string' ? key.trim() : '';
     if (!trimmed) {
+        if (typeof localStorage !== 'undefined') {
+            try { localStorage.removeItem(localStorageKey(id)); } catch {}
+        }
         if (typeof sessionStorage !== 'undefined') {
             try { sessionStorage.removeItem(sessionStorageKey(id)); } catch { /* ignore */ }
         }
         return sessionKeys.delete(id);
     }
     sessionKeys.set(id, trimmed);
-    if (typeof sessionStorage !== 'undefined') {
-        try {
-            if (config?.rememberSession === true) sessionStorage.setItem(sessionStorageKey(id), trimmed);
-            else sessionStorage.removeItem(sessionStorageKey(id));
-        } catch { /* ignore */ }
+    if (config?.rememberSession === true) {
+        if (typeof localStorage !== 'undefined') {
+            try { localStorage.setItem(localStorageKey(id), trimmed); } catch {}
+        }
+        if (typeof sessionStorage !== 'undefined') {
+            try { sessionStorage.setItem(sessionStorageKey(id), trimmed); } catch {}
+        }
+    } else if (config?.rememberSession === false) {
+        if (typeof localStorage !== 'undefined') {
+            try { localStorage.removeItem(localStorageKey(id)); } catch {}
+        }
+        if (typeof sessionStorage !== 'undefined') {
+            try { sessionStorage.removeItem(sessionStorageKey(id)); } catch {}
+        }
     }
     return true;
 }

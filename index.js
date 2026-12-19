@@ -35,7 +35,7 @@ import {
     resolveBackfillBudget
 } from './backfill.js';
 import { mountMemoryWand, refreshMemoryPanel, openMemoryCenter, toggleMemoryCenter, isOpen as isMemoryCenterOpen } from './memory_panel.js';
-import { generateSummary, normalizeProviderConfig, setSessionApiKey, testProviderApi, fetchProviderModels, detectTransAmKernel, isTransAmPluginToolDisabled, buildBackfillSystemPrompt, detectProviderModelInfo } from './provider_api.js';
+import { generateSummary, normalizeProviderConfig, setSessionApiKey, getSavedApiKeyState, testProviderApi, fetchProviderModels, detectTransAmKernel, isTransAmPluginToolDisabled, buildBackfillSystemPrompt, detectProviderModelInfo } from './provider_api.js';
 import { ensureDisplayHideRegex } from './display_regex.js';
 import { createHaroFab } from './haro_fab.js';
 import { createStatusBarController } from './status_bar.js';
@@ -2123,12 +2123,17 @@ const wandActions = {
             ? manager.getSupportedProfiles().map(({ id, name }) => ({ id, name })) : [];
         const space = embedder.spaceId;
         const skipSummary = formatBackfillSkipSummary(lastBackfillDiagnostics);
+        const apiKeyState = typeof getSavedApiKeyState === 'function' ? {
+            summary: getSavedApiKeyState('summary', s.summaryApi),
+            vector: getSavedApiKeyState('vector', s.vectorApi)
+        } : undefined;
         return {
             chatName: ctx?.chatId || '', hasChat, progress: memoryProgress,
             running: !!backfillJob, mode: s.backfillMode, profiles,
             factCount: hasChat ? graph.facts.size : 0,
             vectorCount: hasChat && space ? [...graph.facts.values()].filter(f => f.embedding?.length && f.embeddingSpace === space).length : 0,
             summaryApi: { ...s.summaryApi }, vectorApi: { ...s.vectorApi },
+            apiKeyState,
             settings: { ...s },
             skipSummary,
             diagnostics: lastBackfillDiagnostics || null,
@@ -2929,7 +2934,26 @@ const wandActions = {
         const onSaved = () => { confirmed = true; };
         eventSource.on(event_types.SETTINGS_UPDATED, onSaved);
         try {
-            await saveSettings();
+            if (typeof saveSettings === 'function') {
+                for (let i = 0; i < 4; i++) {
+                    await saveSettings();
+                    if (confirmed) break;
+                    if (i < 3) {
+                        await new Promise(r => {
+                            const waitMs = i === 0 ? 400 : (i === 1 ? 700 : 1000);
+                            const start = Date.now();
+                            const timer = setInterval(() => {
+                                if (confirmed || Date.now() - start >= waitMs) {
+                                    clearInterval(timer);
+                                    r();
+                                }
+                            }, 50);
+                        });
+                    }
+                }
+            } else {
+                confirmed = true;
+            }
             if (!confirmed) throw Error('酒馆尚未确认保存，请稍后重试');
         } catch (error) {
             Object.assign(settings, previous);
