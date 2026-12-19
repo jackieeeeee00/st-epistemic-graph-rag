@@ -35,6 +35,7 @@ class MiniElement {
         this.title = '';
         this.placeholder = '';
         this.tabIndex = 0;
+        this.style = {};
 
         this.dataset = new Proxy({}, {
             get: (_, prop) => {
@@ -366,8 +367,19 @@ const fetchCalls = [];
 const savedPayloads = [];
 let shouldFailFetch = false;
 
+const savedKeys = { summary: '', vector: '' };
 const actions = {
-    getState: () => ({ ...savedState, summaryApi: { ...savedState.summaryApi }, vectorApi: { ...savedState.vectorApi } }),
+    getState: () => ({
+        ...savedState,
+        summaryApi: { ...savedState.summaryApi },
+        vectorApi: { ...savedState.vectorApi },
+        apiKeyState: savedState.apiKeyState
+            ? {
+                summary: { ...savedState.apiKeyState.summary },
+                vector: { ...savedState.apiKeyState.vector }
+            }
+            : undefined
+    }),
     async fetchModels(kind, draft) {
         fetchCalls.push({ kind, draft });
         if (shouldFailFetch) throw new Error('模型列表拉取失败 (HTTP 403 PERMISSION_DENIED)');
@@ -391,6 +403,26 @@ const actions = {
         savedPayloads.push(payload);
         savedState.summaryApi = { ...payload.summary };
         savedState.vectorApi = { ...payload.vector };
+
+        for (const kind of ['summary', 'vector']) {
+            const cfg = payload[kind] || {};
+            if (cfg.apiKey === null) savedKeys[kind] = '';
+            else if (typeof cfg.apiKey === 'string' && cfg.apiKey.trim()) savedKeys[kind] = cfg.apiKey.trim();
+        }
+
+        // Update mock persisted state so UI gets refreshed badge
+        savedState.apiKeyState = {
+            summary: {
+                hasKey: Boolean(savedKeys.summary),
+                persisted: Boolean(savedKeys.summary) && payload.summary?.rememberSession !== false,
+                storage: savedKeys.summary ? (payload.summary?.rememberSession !== false ? 'local' : 'memory') : 'none'
+            },
+            vector: {
+                hasKey: Boolean(savedKeys.vector),
+                persisted: Boolean(savedKeys.vector) && payload.vector?.rememberSession !== false,
+                storage: savedKeys.vector ? (payload.vector?.rememberSession !== false ? 'local' : 'memory') : 'none'
+            }
+        };
     },
     async testApi() { return '连接成功'; },
     async saveConfig() {},
@@ -403,13 +435,25 @@ assert.equal(sandbox.openMemoryCenter('settings'), true);
 const panel = lastPopup.dlg.querySelector('#eg-memory-panel');
 assert.ok(panel, 'memory panel root must render');
 
-// 1. Custom mode label updated for both summary & vector
+// 1. Custom mode label updated for both summary & vector, plus initial rememberSession & key state badge
 const sumSection = panel.querySelector('[data-api="summary"]');
 const vecSection = panel.querySelector('[data-api="vector"]');
 const sumCustomOpt = sumSection.querySelector('[data-field="mode"] option[value="openai-compatible"]');
 const vecCustomOpt = vecSection.querySelector('[data-field="mode"] option[value="openai-compatible"]');
 assert.equal(sumCustomOpt.textContent.trim(), '自定义副 API（OpenAI / Google 原生）');
 assert.equal(vecCustomOpt.textContent.trim(), '自定义副 API（OpenAI / Google 原生）');
+
+const sumRemember = sumSection.querySelector('[data-field="rememberSession"]');
+const vecRemember = vecSection.querySelector('[data-field="rememberSession"]');
+assert.equal(sumRemember.checked, true, 'rememberSession must default to checked when undefined (summary)');
+assert.equal(vecRemember.checked, true, 'rememberSession must default to checked when undefined (vector)');
+
+const sumKeyStateBadge = sumSection.querySelector('[data-key-state="summary"]');
+const vecKeyStateBadge = vecSection.querySelector('[data-key-state="vector"]');
+assert.equal(sumKeyStateBadge.textContent, '未保存密钥', 'initial summary key state badge must render text');
+assert.equal(vecKeyStateBadge.textContent, '未保存密钥', 'initial vector key state badge must render text');
+assert.equal(sumSection.querySelector('[data-field="apiKey"]').placeholder, '请粘贴 API Key');
+assert.equal(vecSection.querySelector('[data-field="apiKey"]').placeholder, '请粘贴 API Key');
 
 // 2. Switch summary to custom + Google Native format, verify placeholder & dirty state
 const sumMode = sumSection.querySelector('[data-field="mode"]');
@@ -469,8 +513,35 @@ assert.equal(savedPayloads.length, 1);
 assert.equal(savedPayloads[0].summary.apiFormat, 'google');
 assert.equal(savedPayloads[0].summary.model, 'gemini-2.5-flash');
 assert.equal(savedPayloads[0].summary.baseUrl, 'https://generativelanguage.googleapis.com/v1beta');
+assert.equal(savedPayloads[0].summary.rememberSession, true, 'rememberSession should stay true by default on save');
 assert.equal(sumKey.value, '', 'apiKey input must clear after save');
 assert.equal(panel.querySelector('[data-action="start"]').disabled, false, 'dirty flag cleared after save');
+assert.equal(sumKeyStateBadge.textContent, '✓ 已保存在本机浏览器（重开不丢失）', 'saving key must refresh key state badge even when apiFormat unchanged');
+assert.equal(sumKey.placeholder, '留空则继续使用已保存的密钥');
+
+// 5b. Uncheck rememberSession -> save without changing apiFormat -> updates badge to session-only warning
+sumRemember.checked = false;
+await panel.dispatch('change', sumRemember);
+await panel.dispatch('click', saveSumBtn);
+assert.equal(savedPayloads.length, 2);
+assert.equal(savedPayloads[1].summary.rememberSession, false);
+assert.equal(sumKeyStateBadge.textContent, '⚠ 仅当前页面有效（关闭浏览器会清空）');
+assert.equal(sumKey.placeholder, '留空则继续使用已保存的密钥');
+
+// 5c. Check clearKey -> save -> badge resets to 未保存密钥, then restore persisted key
+const sumClearKey = sumSection.querySelector('[data-field="clearKey"]');
+sumClearKey.checked = true;
+await panel.dispatch('change', sumClearKey);
+await panel.dispatch('click', saveSumBtn);
+assert.equal(savedPayloads.length, 3);
+assert.equal(sumKeyStateBadge.textContent, '未保存密钥');
+assert.equal(sumKey.placeholder, '请粘贴 API Key');
+sumRemember.checked = true;
+sumKey.value = 'AIza-ui-test-key';
+await panel.dispatch('input', sumKey);
+await panel.dispatch('click', saveSumBtn);
+assert.equal(savedPayloads.length, 4);
+assert.equal(sumKeyStateBadge.textContent, '✓ 已保存在本机浏览器（重开不丢失）');
 
 // 6. Error path on fetch-models updates status cleanly
 shouldFailFetch = true;
@@ -487,6 +558,9 @@ await panel.dispatch('change', vecMode);
 const vecBaseUrl = vecSection.querySelector('[data-field="baseUrl"]');
 vecBaseUrl.value = 'https://api.example.com/v1';
 await panel.dispatch('input', vecBaseUrl);
+const vecKey = vecSection.querySelector('[data-field="apiKey"]');
+vecKey.value = 'sk-vec-ui-test-key';
+await panel.dispatch('input', vecKey);
 const vecFetchBtn = vecSection.querySelector('[data-action="fetch-models"]');
 await panel.dispatch('click', vecFetchBtn);
 const vecFetchedSelect = vecSection.querySelector('[data-field="fetchedModel"]');
@@ -498,8 +572,39 @@ await panel.dispatch('change', vecFetchedSelect);
 assert.equal(vecSection.querySelector('[data-field="model"]').value, 'text-embedding-3-small');
 const saveVecBtn = vecSection.querySelector('[data-config="custom"] [data-action="save"]');
 await panel.dispatch('click', saveVecBtn);
-assert.equal(savedPayloads.length, 2);
-assert.equal(savedPayloads[1].vector.apiFormat, 'auto');
-assert.equal(savedPayloads[1].vector.model, 'text-embedding-3-small');
+assert.equal(savedPayloads.length, 5);
+assert.equal(savedPayloads[4].vector.apiFormat, 'auto');
+assert.equal(savedPayloads[4].vector.model, 'text-embedding-3-small');
+assert.equal(vecKeyStateBadge.textContent, '✓ 已保存在本机浏览器（重开不丢失）', 'vector key state badge must refresh on save');
+assert.equal(vecKey.placeholder, '留空则继续使用已保存的密钥');
+
+// 8. Test saving from vector panel triggers dual-save if summary is dirty and valid
+const dualVecBtn = vecSection.querySelector('[data-config="custom"] [data-action="save"]');
+sumBaseUrl.value = 'https://dual.example.com';
+await panel.dispatch('input', sumBaseUrl); // dirties summary
+vecBaseUrl.value = 'https://dual-vec.example.com';
+await panel.dispatch('input', vecBaseUrl); // dirties vector
+
+// 8a. Even while apiDirty is true, refreshMemoryPanel must still sync [data-key-state]
+savedState.apiKeyState.summary = { hasKey: true, persisted: false, storage: 'memory' };
+sandbox.refreshMemoryPanel();
+assert.equal(sumKeyStateBadge.textContent, '⚠ 仅当前页面有效（关闭浏览器会清空）', 'refreshMemoryPanel must update key state badge even when apiDirty');
+
+await panel.dispatch('click', dualVecBtn);
+assert.equal(savedPayloads.length, 6);
+assert.equal(savedPayloads[5].summary.baseUrl, 'https://dual.example.com', 'summary must be saved simultaneously');
+assert.equal(savedPayloads[5].vector.baseUrl, 'https://dual-vec.example.com', 'vector must be saved simultaneously');
+
+assert.equal(vecKeyStateBadge.textContent, '✓ 已保存在本机浏览器（重开不丢失）', 'key state badge should show persisted state');
+assert.equal(sumKeyStateBadge.textContent, '✓ 已保存在本机浏览器（重开不丢失）', 'summary key state badge should reflect persisted state after dual save');
+
+// 9. Verify apiFields direct initial HTML renders key state text (not empty) and respects explicit rememberSession: false
+const explicitFalseHtml = sandbox.apiFields('summary', '测试接口', { mode: 'openai-compatible', rememberSession: false }, { hasKey: false, persisted: false });
+assert.ok(!explicitFalseHtml.includes('data-field="rememberSession" checked'), 'explicit rememberSession:false must not be checked');
+assert.ok(explicitFalseHtml.includes('>未保存密钥</span>'), 'initial HTML must render 未保存密钥 rather than empty span');
+const persistedInitHtml = sandbox.apiFields('summary', '测试接口', { mode: 'openai-compatible' }, { hasKey: true, persisted: true });
+assert.ok(persistedInitHtml.includes('data-field="rememberSession" checked'), 'undefined rememberSession must default to checked');
+assert.ok(persistedInitHtml.includes('>✓ 已保存在本机浏览器（重开不丢失）</span>'), 'initial HTML must render persisted state directly');
+assert.ok(persistedInitHtml.includes('placeholder="留空则继续使用已保存的密钥"'), 'initial HTML must render saved key placeholder');
 
 console.log('[PASS] verify_provider_ui: apiFormat selector, fetch-models, model picker, dirty guard & saveApis all passed');

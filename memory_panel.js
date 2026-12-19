@@ -170,12 +170,51 @@ function baseUrlPlaceholder(apiFormat) {
     return 'https://api.example.com/v1 或 https://generativelanguage.googleapis.com/v1beta';
 }
 
-function apiFields(kind, title, config = {}) {
+function describeApiKeyState(keyState) {
+    if (keyState?.persisted) {
+        return {
+            text: '✓ 已保存在本机浏览器（重开不丢失）',
+            color: 'var(--egm-ok, #2e9f52)',
+            placeholder: '留空则继续使用已保存的密钥'
+        };
+    }
+    if (keyState?.hasKey) {
+        return {
+            text: '⚠ 仅当前页面有效（关闭浏览器会清空）',
+            color: 'var(--egm-warn, #d98218)',
+            placeholder: '留空则继续使用已保存的密钥'
+        };
+    }
+    return {
+        text: '未保存密钥',
+        color: 'var(--SmartThemeQuoteColor, #888)',
+        placeholder: '请粘贴 API Key'
+    };
+}
+
+function syncApiKeyStateUi(section, keyState) {
+    if (!section) return;
+    const keyStateBadge = section.querySelector('[data-key-state]');
+    const apiKeyInput = section.querySelector('[data-field="apiKey"]');
+    const info = describeApiKeyState(keyState);
+    if (keyStateBadge) {
+        keyStateBadge.textContent = info.text;
+        if (!keyStateBadge.style) keyStateBadge.style = {};
+        keyStateBadge.style.color = info.color;
+    }
+    if (apiKeyInput) {
+        apiKeyInput.placeholder = info.placeholder;
+    }
+}
+
+function apiFields(kind, title, config = {}, keyState = undefined) {
     const vector = kind === 'vector';
     const mode = config.mode || (vector ? 'disabled' : 'tavern');
     const apiFormat = ['auto', 'openai', 'google'].includes(config.apiFormat) ? config.apiFormat : 'auto';
     const profiles = kind === 'summary' ? (actions?.getState?.().profiles || []) : [];
-    const rememberSession = config.rememberSession === true;
+    const rememberSession = config.rememberSession !== false;
+    const resolvedKeyState = keyState ?? actions?.getState?.()?.apiKeyState?.[kind];
+    const keyInfo = describeApiKeyState(resolvedKeyState);
     return `<section class="egm-api" data-api="${kind}">
       <div class="egm-api-head">
         <h4>${title}</h4>
@@ -215,9 +254,15 @@ function apiFields(kind, title, config = {}) {
           <select class="text_pole egm-fetched-models" data-field="fetchedModel" aria-label="选择已拉取的模型" hidden></select>
           <div class="egm-models-status" data-state="models-status" aria-live="polite"></div>
         </div>
-        <label class="egm-field"><span>API Key</span><input class="text_pole" data-field="apiKey" type="password" value="" autocomplete="new-password" placeholder="留空则保留此地址已保存的密钥"></label>
+        <div class="egm-field">
+          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom: 4px;">
+            <span>API Key</span>
+            <span class="egm-key-state" data-key-state="${kind}" style="font-size:12px;color:${keyInfo.color};">${escapeHtml(keyInfo.text)}</span>
+          </div>
+          <input class="text_pole" data-field="apiKey" type="password" value="" autocomplete="new-password" placeholder="${escapeHtml(keyInfo.placeholder)}">
+        </div>
         <div class="egm-api-checks">
-          <label class="egm-checkbox-inline"><input type="checkbox" data-field="rememberSession" ${rememberSession ? 'checked' : ''}> 仅当前标签页记住 Key（关页即焚）</label>
+          <label class="egm-checkbox-inline"><input type="checkbox" data-field="rememberSession" ${rememberSession ? 'checked' : ''}> 本机浏览器记住 Key（关浏览器不丢失）</label>
           <label class="egm-checkbox-inline"><input type="checkbox" data-field="clearKey"> 清除已保存密钥</label>
         </div>
         <div class="egm-actions egm-api-actions">
@@ -266,7 +311,7 @@ function panelHtml(state = {}) {
     const pluginHiddenCount = Number(inspector.pluginHiddenCount) || 0;
     const timelineLabel = inspector.timeAnchor?.currentLabel ? ` · 时间轴：${escapeHtml(inspector.timeAnchor.currentLabel)}` : '';
     const chatLabel = inspector.chatId || state.chatName || (state.hasChat ? '当前聊天' : '未打开聊天');
-    const version = "v0.8.12-dev.2";
+    const version = "v0.8.12-dev.3";
     
     return `
   <div id="${ROOT_ID}" class="eg-panel-modal">
@@ -627,8 +672,8 @@ function settingsTabHtml(state = {}) {
         <div class="eg-panel-card eg-card" style="margin-bottom:16px;">
           <h3>🔌 摘要与增强接口</h3>
           <div class="egm-apis">
-            ${apiFields('summary', '回填总结接口', state.summaryApi)}
-            ${apiFields('vector', '同义词向量增强', state.vectorApi)}
+            ${apiFields('summary', '回填总结接口', state.summaryApi, state.apiKeyState?.summary)}
+            ${apiFields('vector', '同义词向量增强', state.vectorApi, state.apiKeyState?.vector)}
           </div>
         </div>
 
@@ -743,6 +788,10 @@ function updateApiVisibility(section) {
     const apiFormat = section.querySelector('[data-field="apiFormat"]')?.value || 'auto';
     const baseUrlInput = section.querySelector('[data-field="baseUrl"]');
     if (baseUrlInput) baseUrlInput.placeholder = baseUrlPlaceholder(apiFormat);
+
+    const kind = section.dataset?.api || section.querySelector('[data-key-state]')?.dataset?.keyState;
+    syncApiKeyStateUi(section, kind ? actions?.getState?.()?.apiKeyState?.[kind] : undefined);
+
     const test = section.querySelector('[data-action="test"]');
     if (test) test.disabled = mode === 'disabled';
 }
@@ -1564,23 +1613,66 @@ function updateFloorPreviewDom(panel, res = {}) {
 
 async function saveApisFromPanel(noticeText = '✓ 接口设置已保存', onlyKind = null) {
     const state = actions?.getState?.() || {};
-    const payload = {
-        summary: onlyKind === 'vector' ? (state.summaryApi || { mode: 'tavern' }) : draft('summary'),
-        vector: onlyKind === 'summary' ? (state.vectorApi || { mode: 'disabled' }) : draft('vector')
-    };
-    await actions.saveApis(payload);
+    let finalNotice = noticeText;
+    
+    let summaryDraft = state.summaryApi || { mode: 'tavern' };
+    let vectorDraft = state.vectorApi || { mode: 'disabled' };
+    
+    let handledSummary = false;
+    let handledVector = false;
+
     if (onlyKind === 'summary' || onlyKind === 'vector') {
-        apiDirty[onlyKind] = false;
-        const section = root()?.querySelector(`[data-api="${onlyKind}"]`);
+        const otherKind = onlyKind === 'summary' ? 'vector' : 'summary';
+        const onlyDraft = draft(onlyKind);
+        if (onlyKind === 'summary') summaryDraft = onlyDraft;
+        else vectorDraft = onlyDraft;
+        handledSummary = onlyKind === 'summary';
+        handledVector = onlyKind === 'vector';
+        
+        if (apiDirty[otherKind]) {
+            const otherDraft = draft(otherKind);
+            const mode = otherDraft.mode;
+            const canSave = mode === 'tavern' || mode === 'disabled' || 
+                            (mode === 'profile' && otherDraft.profileId) || 
+                            (mode === 'openai-compatible' && otherDraft.baseUrl && otherDraft.model);
+            if (canSave) {
+                if (otherKind === 'summary') summaryDraft = otherDraft;
+                else vectorDraft = otherDraft;
+                handledSummary = true;
+                handledVector = true;
+                finalNotice = '✓ 已同时保存总结与向量接口设置';
+            } else {
+                finalNotice = '✓ 当前接口已保存（另一侧尚有未填完的草稿，补全后请再点保存）';
+            }
+        }
+    } else {
+        summaryDraft = draft('summary');
+        vectorDraft = draft('vector');
+        handledSummary = true;
+        handledVector = true;
+    }
+
+    const payload = {
+        summary: summaryDraft,
+        vector: vectorDraft
+    };
+    
+    await actions.saveApis(payload);
+    
+    if (handledSummary) {
+        apiDirty.summary = false;
+        const section = root()?.querySelector(`[data-api="summary"]`);
         section?.querySelectorAll('[data-field="apiKey"]').forEach(input => { input.value = ''; });
         section?.querySelectorAll('[data-field="clearKey"]').forEach(input => { input.checked = false; });
-    } else {
-        apiDirty.summary = false;
-        apiDirty.vector = false;
-        root()?.querySelectorAll('[data-field="apiKey"]').forEach(input => { input.value = ''; });
-        root()?.querySelectorAll('[data-field="clearKey"]').forEach(input => { input.checked = false; });
     }
-    setNotice(noticeText, 'ok');
+    if (handledVector) {
+        apiDirty.vector = false;
+        const section = root()?.querySelector(`[data-api="vector"]`);
+        section?.querySelectorAll('[data-field="apiKey"]').forEach(input => { input.value = ''; });
+        section?.querySelectorAll('[data-field="clearKey"]').forEach(input => { input.checked = false; });
+    }
+    
+    setNotice(finalNotice, 'ok');
 }
 
 function clearMergeState(panel = root()) {
@@ -2658,9 +2750,10 @@ export function refreshMemoryPanel() {
         prefixInput.value = String(state.summaryApi?.customSystemPrefix || '');
     }
     for (const kind of ['summary', 'vector']) {
+        const section = panel.querySelector(`[data-api="${kind}"]`);
+        if (section) syncApiKeyStateUi(section, state.apiKeyState?.[kind]);
         if (apiDirty[kind]) continue;
         const apiCfg = kind === 'summary' ? state.summaryApi : state.vectorApi;
-        const section = panel.querySelector(`[data-api="${kind}"]`);
         const fmtSelect = section?.querySelector('[data-field="apiFormat"]');
         if (fmtSelect && document.activeElement !== fmtSelect) {
             const nextFmt = ['auto', 'openai', 'google'].includes(apiCfg?.apiFormat) ? apiCfg.apiFormat : 'auto';
