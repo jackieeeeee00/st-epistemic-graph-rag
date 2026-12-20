@@ -281,23 +281,24 @@ export function describeAssistantStoryBody(filterOrCompiled = null) {
         ].join('\n');
     }
 
-    const includeTags = compiled.includeTags.length ? compiled.includeTags.join(', ') : '(none)';
-    const excludeTags = compiled.excludeTags.length ? compiled.excludeTags.join(', ') : '(none)';
-    const includeRegex = compiled.includeRegexes.length
-        ? compiled.includeRegexes.map(rule => `/${rule.source}/${rule.flags}`).join(' ; ')
-        : '(none)';
-    const excludeRegex = compiled.excludeRegexes.length
-        ? compiled.excludeRegexes.map(rule => `/${rule.source}/${rule.flags}`).join(' ; ')
-        : '(none)';
-    return [
-        'STORY BODY RANGE (configured; rules signature: ' + compiled.signature + '):',
-        '- include tags: ' + includeTags,
-        '- include regex: ' + includeRegex,
-        '- exclude tags: ' + excludeTags,
-        '- exclude regex: ' + excludeRegex,
+    const lines = ['STORY BODY RANGE (configured):'];
+    if (compiled.includeTags.length) {
+        lines.push('- include tags: ' + compiled.includeTags.join(', '));
+    }
+    if (compiled.includeRegexes.length) {
+        lines.push('- include regex: ' + compiled.includeRegexes.map(rule => `/${rule.source}/${rule.flags}`).join(' ; '));
+    }
+    if (compiled.excludeTags.length) {
+        lines.push('- exclude tags: ' + compiled.excludeTags.join(', '));
+    }
+    if (compiled.excludeRegexes.length) {
+        lines.push('- exclude regex: ' + compiled.excludeRegexes.map(rule => `/${rule.source}/${rule.flags}`).join(' ; '));
+    }
+    lines.push(
         'The model-facing prose may contain more text, but only the configured assistant story body is the evidence range for this turn.',
         ...evidenceRules,
-    ].join('\n');
+    );
+    return lines.join('\n');
 }
 
 function findTagMatches(text, tagNames, { includeUnclosed = false } = {}) {
@@ -925,6 +926,93 @@ export function extractLastJsonPayload(raw) {
     const candidates = extractCandidates(raw);
     if (!candidates.length) throw buildJsonExtractionError(raw);
     return candidates[candidates.length - 1];
+}
+
+/**
+ * Salvage truncated JSON object payload from <ta_graph_delta>.
+ * Supports unclosed tags, markdown fences, missing braces, and truncations inside arrays.
+ * Employs safe balanced-bracket salvage to rescue complete items while discarding partially-emitted ones.
+ * Returns a valid plain object, or null on complete corruption / non-object.
+ */
+export function salvageTruncatedDeltaJson(rawText) {
+    if (!rawText || typeof rawText !== 'string') return null;
+    let text = rawText.trim();
+    if (!text) return null;
+
+    const fenceMatch = /```(?:json)?\s*([\s\S]*?)```/i.exec(text);
+    if (fenceMatch) {
+        text = fenceMatch[1].trim();
+    } else {
+        const unclosedFence = /```(?:json)?\s*([\s\S]+)$/i.exec(text);
+        if (unclosedFence) {
+            text = unclosedFence[1].trim();
+        }
+    }
+
+    const direct = tryParseJson(text);
+    if (direct.ok && direct.value && typeof direct.value === 'object' && !Array.isArray(direct.value)) {
+        return direct.value;
+    }
+
+    const firstBrace = text.indexOf('{');
+    if (firstBrace < 0) return null;
+
+    const subText = text.slice(firstBrace);
+    const subDirect = tryParseJson(subText);
+    if (subDirect.ok && subDirect.value && typeof subDirect.value === 'object' && !Array.isArray(subDirect.value)) {
+        return subDirect.value;
+    }
+
+    const candidates = [];
+    let inString = false;
+    let escaped = false;
+    const stack = [];
+
+    for (let i = 0; i < subText.length; i++) {
+        const ch = subText[i];
+        if (inString) {
+            if (escaped) {
+                escaped = false;
+            } else if (ch === '\\') {
+                escaped = true;
+            } else if (ch === '"') {
+                inString = false;
+            }
+            continue;
+        }
+
+        if (ch === '"') {
+            inString = true;
+            continue;
+        }
+
+        if (ch === '{') {
+            stack.push('{');
+        } else if (ch === '[') {
+            stack.push('[');
+        } else if (ch === '}') {
+            if (stack.length && stack[stack.length - 1] === '{') {
+                stack.pop();
+                const closing = stack.slice().reverse().map(c => c === '{' ? '}' : ']').join('');
+                candidates.push(subText.slice(0, i + 1) + closing);
+            }
+        } else if (ch === ']') {
+            if (stack.length && stack[stack.length - 1] === '[') {
+                stack.pop();
+                const closing = stack.slice().reverse().map(c => c === '{' ? '}' : ']').join('');
+                candidates.push(subText.slice(0, i + 1) + closing);
+            }
+        }
+    }
+
+    for (let c = candidates.length - 1; c >= 0; c--) {
+        const parsed = tryParseJson(candidates[c]);
+        if (parsed.ok && parsed.value && typeof parsed.value === 'object' && !Array.isArray(parsed.value)) {
+            return parsed.value;
+        }
+    }
+
+    return null;
 }
 
 function bookSources(bookName, book, chat) {

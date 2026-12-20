@@ -24,6 +24,7 @@ import {
     filterConvertedArchive,
     extractJsonPayload,
     extractLastJsonPayload,
+    salvageTruncatedDeltaJson,
     buildEscapedBackfillPrompt,
     floorStamp,
     NARRATIVE_STRIP_RE,
@@ -132,6 +133,52 @@ let lastProbeStatus = 'idle';
 const probedChatIds = new Set();
 const floorSwipeMap = new Map();
 let lastChatFloorStamps = [];
+const realtimeDeltaMissState = new Map();
+const REALTIME_DELTA_MISS_WARN_THRESHOLDS = new Set([2, 5, 10]);
+
+function pickNonBlankMessageText(...candidates) {
+    for (const candidate of candidates) {
+        if (typeof candidate === 'string' && candidate.trim()) {
+            return candidate;
+        }
+    }
+    return '';
+}
+
+function getRealtimeDeltaMissState(chatId = currentChatId()) {
+    if (!chatId) return { consecutiveMisses: 0, lastReason: '', lastFloor: -1 };
+    const entry = realtimeDeltaMissState.get(chatId);
+    return entry
+        ? { consecutiveMisses: entry.consecutiveMisses, lastReason: entry.lastReason, lastFloor: entry.lastFloor }
+        : { consecutiveMisses: 0, lastReason: '', lastFloor: -1 };
+}
+
+function resetRealtimeDeltaMiss(chatId) {
+    if (!chatId) return;
+    realtimeDeltaMissState.delete(chatId);
+}
+
+function recordRealtimeDeltaMiss(chatId, messageIndex, reason) {
+    if (!chatId || !getSettings().enabled) return null;
+    const prev = realtimeDeltaMissState.get(chatId) || { consecutiveMisses: 0, lastReason: '', lastFloor: -1 };
+    const next = {
+        consecutiveMisses: prev.consecutiveMisses + 1,
+        lastReason: String(reason || 'missing_delta'),
+        lastFloor: Number.isInteger(messageIndex) ? messageIndex : -1
+    };
+    realtimeDeltaMissState.set(chatId, next);
+    log('实时建图漏检', { chatId, messageIndex, count: next.consecutiveMisses, reason: next.lastReason });
+    if (REALTIME_DELTA_MISS_WARN_THRESHOLDS.has(next.consecutiveMisses)) {
+        const reasonHint = next.lastReason === 'sync_failed'
+            ? '（当前会话图谱尚未同步就绪）'
+            : '（回复中未解析到有效的 <ta_graph_delta>）';
+        toast(
+            `已连续 ${next.consecutiveMisses} 楼未完成实时记忆建图${reasonHint}，可点击面板「智能补缺」补建遗漏记忆。`,
+            'warning'
+        );
+    }
+    return next;
+}
 
 function currentChatId() {
     return getContext()?.chatId || '';
@@ -325,25 +372,67 @@ function activeCardTitleForFilter(ctx = getContext()) {
     return looksLikeCardTitleLabel(candidate) ? candidate : '';
 }
 
-export async function parseAndApplyGraphMarkup(messageText, messageId, targetGraph = graph, options = {}) {
-    if (!messageText || typeof messageText !== 'string') return false;
-    let updated = false;
+const SALVAGED_DELTA_KNOWN_KEYS = [
+    'eventId', 'storyTime', 'timestamp', 'time', 'location', 'summary',
+    'present', 'participants', 'userPresent', 'userMsgPresent',
+    'earlierPresent', 'earlierParticipants', 'facts', 'grants',
+    'status', 'statusDelta', 'relations', 'relationDelta', 'consolidations'
+];
 
-    const cleanedText = messageText.replace(/<(thinking|think|thought|ta_plan)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '');
+function extractDeltaPayload(cleanedText) {
     const deltaRegex = /<ta_graph_delta\b[^>]*>([\s\S]*?)<\/ta_graph_delta\s*>/gi;
     let lastDeltaMatch = null;
     let match;
     while ((match = deltaRegex.exec(cleanedText)) !== null) {
         lastDeltaMatch = match;
     }
+    if (lastDeltaMatch) {
+        const payload = extractLastJsonPayload(lastDeltaMatch[1]);
+        if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+            throw new Error('delta payload is not a JSON object');
+        }
+        return { payload, salvaged: false };
+    }
 
+    const openTagRegex = /<ta_graph_delta\b[^>]*>/gi;
+    let lastOpenMatch = null;
+    while ((match = openTagRegex.exec(cleanedText)) !== null) {
+        lastOpenMatch = match;
+    }
+    if (!lastOpenMatch) return null;
+
+    const openTail = cleanedText.slice(lastOpenMatch.index + lastOpenMatch[0].length);
+    const salvageFn = typeof salvageTruncatedDeltaJson === 'function' ? salvageTruncatedDeltaJson : null;
+    const salvaged = salvageFn ? salvageFn(openTail) : null;
+    if (!salvaged || typeof salvaged !== 'object' || Array.isArray(salvaged)) {
+        return null;
+    }
+    const hasKnownKey = SALVAGED_DELTA_KNOWN_KEYS.some(k => Object.prototype.hasOwnProperty.call(salvaged, k));
+    if (!hasKnownKey) {
+        return null;
+    }
+    return { payload: salvaged, salvaged: true };
+}
+
+export async function parseAndApplyGraphMarkup(messageText, messageId, targetGraph = graph, options = {}) {
+    if (!messageText || typeof messageText !== 'string') return false;
+    let updated = false;
+
+    const cleanedText = messageText.replace(/<(thinking|think|thought|ta_plan)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '');
     const idMap = new Map();
 
-    if (lastDeltaMatch) {
+    let deltaResult = null;
+    try {
+        deltaResult = extractDeltaPayload(cleanedText);
+    } catch (err) {
+        console.error(MODULE, '解析 <ta_graph_delta> 失败:', err);
+    }
+
+    if (deltaResult) {
         try {
-            const payload = extractLastJsonPayload(lastDeltaMatch[1]);
-            if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
-                throw new Error('delta payload is not a JSON object');
+            const payload = deltaResult.payload;
+            if (deltaResult.salvaged) {
+                log('检测到未闭合 <ta_graph_delta>，已通过截断抢救恢复部分建图数据', { messageId });
             }
             const eventId = payload.eventId || `evt_msg_${messageId}`;
             const rawChat = Array.isArray(options.rawChat) ? options.rawChat : null;
@@ -494,9 +583,10 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
     }
 
     const opRegex = /<graph_op\b[^>]*>([\s\S]*?)<\/graph_op\s*>/gi;
-    while ((match = opRegex.exec(cleanedText)) !== null) {
+    let opMatch;
+    while ((opMatch = opRegex.exec(cleanedText)) !== null) {
         try {
-            const op = extractJsonPayload(match[1]);
+            const op = extractJsonPayload(opMatch[1]);
             if (op.type === 'TELL') {
                 const resolvedFactId = idMap.get(op.factId) || op.factId;
                 const granted = targetGraph.propagateFact({
@@ -657,7 +747,7 @@ function followAction(text, userNames) {
 function continuingListener(previous, input, floor, userNames) {
     // userMsgPresent describes the *previous* user floor. Never expand physical
     // presence or unmask its assistant reply on the strength of that field.
-    const raw = String(previous?.extra?.transam_history_window?.original || previous?.mes || '');
+    const raw = pickNonBlankMessageText(previous?.extra?.transam_history_window?.original, previous?.mes);
     const story = (raw.match(/<ta_zh\b[^>]*>([\s\S]*?)<\/ta_zh>/i)?.[1] || raw.replace(/<(\w+)\b[^>]*>[\s\S]*?<\/\1>/g, '')).trim();
     const ends = /挂断|挂了电话|忙音|通话(?:记录|结束)|结束通话|放下听筒|切断通话/;
     if (ends.test(story.slice(-300).replace(/(?:还没|没有|并未|未)挂断/g, '通话中'))) return [];
@@ -727,7 +817,7 @@ export function resolveFollowState(context = getContext(), chatOverride = null) 
 
     const tail = scanChat.findLast(m => m && !m.is_system);
     const latest = tail?.is_user ? tail : rawChat.findLast(m => m && !m.is_system);
-    const input = latest?.is_user ? String(latest.extra?.transam_history_window?.original || latest.mes || '').trim() : '';
+    const input = latest?.is_user ? pickNonBlankMessageText(latest.extra?.transam_history_window?.original, latest.mes).trim() : '';
     const action = input ? followAction(input, userNames) : null;
     const select = (targetNpcs, mentionedNpcs = []) => {
         const activeNpc = targetNpcs.length === 1 ? targetNpcs[0] : '';
@@ -3548,20 +3638,43 @@ jQuery(async () => {
                 const initCtx = getContext();
                 const chatId = initCtx?.chatId;
                 if (!chatId) return;
+                const initMsg = initCtx?.chat?.[messageIndex];
+                const isEligibleAssistantFloor = (m) => Boolean(m && !m.is_user && !m.is_system);
                 if (activeGraphChatId !== chatId) {
                     const synced = await ensureChatGraphSynced(chatId);
-                    if (!synced) return;
+                    if (!synced) {
+                        if (isEligibleAssistantFloor(initMsg)) {
+                            recordRealtimeDeltaMiss(chatId, messageIndex, 'sync_failed');
+                        }
+                        return;
+                    }
                 }
                 const ctx = getContext();
                 const msg = ctx?.chat?.[messageIndex];
-                const messageText = msg?.extra?.transam_history_window?.original || msg?.mes;
-                if (!messageText || ctx?.chatId !== chatId || activeGraphChatId !== chatId) return;
+                if (ctx?.chatId !== chatId) return;
+                if (activeGraphChatId !== chatId) {
+                    if (isEligibleAssistantFloor(msg)) {
+                        recordRealtimeDeltaMiss(chatId, messageIndex, 'sync_failed');
+                    }
+                    return;
+                }
+                const messageText = pickNonBlankMessageText(msg?.extra?.transam_history_window?.original, msg?.mes);
+                if (!messageText) {
+                    if (isEligibleAssistantFloor(msg)) {
+                        recordRealtimeDeltaMiss(chatId, messageIndex, 'empty_message');
+                    }
+                    return;
+                }
                 initFloorSwipeMap(ctx.chat);
                 await enqueueGraphWrite(chatId, async () => {
                     const changed = await parseAndApplyGraphMarkup(messageText, messageIndex, graph, { stamp: floorStamp(msg), rawChat: ctx.chat, cardTitle: activeCardTitleForFilter(ctx) });
                     if (changed) {
+                        resetRealtimeDeltaMiss(chatId);
                         await persistCurrentGraph(chatId);
                         await syncGhostHiddenFloors(getContext());
+                    } else if (isEligibleAssistantFloor(msg)) {
+                        const missReason = /<ta_graph_delta\b/i.test(messageText) ? 'invalid_or_truncated_delta' : 'missing_delta';
+                        recordRealtimeDeltaMiss(chatId, messageIndex, missReason);
                     }
                     if (mounted && currentChatId() === chatId) updateStatus();
                 });
@@ -3592,9 +3705,14 @@ jQuery(async () => {
                     }
                     const restored = graph.switchSwipeBranch(messageIndex, prevSwipeId, nextSwipeId);
                     if (!restored) {
-                        const rawText = msg.swipe_info?.[nextSwipeId]?.transam_history_window?.original || msg.extra?.transam_history_window?.original || msg.mes;
+                        const rawText = pickNonBlankMessageText(
+                            msg.swipe_info?.[nextSwipeId]?.transam_history_window?.original,
+                            msg.extra?.transam_history_window?.original,
+                            msg.mes
+                        );
                         if (rawText) {
-                            await parseAndApplyGraphMarkup(rawText, messageIndex, graph, { stamp: floorStamp(msg), rawChat: ctx.chat, cardTitle: activeCardTitleForFilter(ctx) });
+                            const changed = await parseAndApplyGraphMarkup(rawText, messageIndex, graph, { stamp: floorStamp(msg), rawChat: ctx.chat, cardTitle: activeCardTitleForFilter(ctx) });
+                            if (changed) resetRealtimeDeltaMiss(chatId);
                         }
                     }
                     await restoreUncoveredGhostFloors(ctx, [...affectedFloors]);
@@ -3625,9 +3743,10 @@ jQuery(async () => {
                         }
                     }
                     graph.rollbackFloor(messageIndex);
-                    const rawText = msg.extra?.transam_history_window?.original || msg.mes;
+                    const rawText = pickNonBlankMessageText(msg.extra?.transam_history_window?.original, msg.mes);
                     if (rawText) {
-                        await parseAndApplyGraphMarkup(rawText, messageIndex, graph, { stamp: floorStamp(msg), rawChat: ctx.chat, cardTitle: activeCardTitleForFilter(ctx) });
+                        const changed = await parseAndApplyGraphMarkup(rawText, messageIndex, graph, { stamp: floorStamp(msg), rawChat: ctx.chat, cardTitle: activeCardTitleForFilter(ctx) });
+                        if (changed) resetRealtimeDeltaMiss(chatId);
                     }
                     await restoreUncoveredGhostFloors(ctx, [...affectedFloors]);
                     await persistCurrentGraph(chatId);
@@ -3680,7 +3799,10 @@ jQuery(async () => {
         if (event_types.CHAT_DELETED) {
             eventSource.on(event_types.CHAT_DELETED, async (deletedChatId) => {
                 const targetId = deletedChatId || currentChatId();
-                if (targetId) await storage.deleteGraph(targetId);
+                if (targetId) {
+                    resetRealtimeDeltaMiss(targetId);
+                    await storage.deleteGraph(targetId);
+                }
             });
         }
 
