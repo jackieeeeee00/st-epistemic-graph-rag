@@ -209,3 +209,7 @@ v0.3.1 起插件会在每次真实角色回复的生成提示中自动附加建�
 ```bash
 node test/verify_mvp_and_500floors.mjs
 ```
+
+## License
+
+本项目采用 **MIT + NO CLAUDE License (MITNC-1.0)**（`LicenseRef-MITNC-1.0`），完整条款见 [LICENSE](./LICENSE)。
