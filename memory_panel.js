@@ -311,7 +311,7 @@ function panelHtml(state = {}) {
     const pluginHiddenCount = Number(inspector.pluginHiddenCount) || 0;
     const timelineLabel = inspector.timeAnchor?.currentLabel ? ` · 时间轴：${escapeHtml(inspector.timeAnchor.currentLabel)}` : '';
     const chatLabel = inspector.chatId || state.chatName || (state.hasChat ? '当前聊天' : '未打开聊天');
-    const version = "v0.8.12-dev.3";
+    const version = "v0.8.12-dev.5";
     
     return `
   <div id="${ROOT_ID}" class="eg-panel-modal">
@@ -405,7 +405,10 @@ function memoriesTabHtml(state = {}) {
           
           <div class="eg-action-banner hidden" data-wb="consolidateBanner">
              <div class="eg-action-banner-text" data-state="consolidateBannerText">待合并提示</div>
-             <button class="eg-btn eg-btn-accent" type="button" data-action="runEpisodeConsolidation">一键合并整理</button>
+             <div style="display:flex;gap:6px;align-items:center;flex-shrink:0;">
+                <button class="eg-btn eg-btn-ghost eg-btn-sm" type="button" data-action="resetConsolidationCooldown" data-wb="resetCooldownBannerBtn" style="white-space:nowrap;" hidden>解除冷却</button>
+                <button class="eg-btn eg-btn-accent" type="button" data-action="runEpisodeConsolidation" style="white-space:nowrap;">一键合并整理</button>
+             </div>
           </div>
 
           <div class="eg-workbench-head">
@@ -523,13 +526,19 @@ function backfillTabHtml(state = {}) {
               <span class="eg-badge eg-badge-ep" data-state="consolidationPreviewBadge" data-role="consolidationPreviewBadge" ${initGroups > 0 ? '' : 'hidden'}>${initGroups > 0 ? `${initGroups} 组 · ${initFacts} 条` : '无待合并'}</span>
             </h3>
             <p>按「离开近期 ${recentWindow} 楼窗口 + 同场景同知情满 4 条细碎事实」自动归桶蒸馏为大事件；已标 ⭐ 核心记忆自动常驻不参与压缩。</p>
-            <div class="eg-hint-text" data-state="consolidationPreview" data-role="consolidationPreview" style="font-size:12px;opacity:.82;">
+            <div style="font-size:12px;opacity:.88;margin-bottom:8px;line-height:1.5;">
+              <div>• <strong>保留最近 <span data-state="recentWindow">${recentWindow}</span> 楼原文（防隐藏/合并窗口）</strong>：仅保护近期鲜活原文不被隐藏，也不被提前压缩成大事件；</div>
+              <div>• <strong>每轮实时入库</strong>：每回合正常聊天均自动记录新原子记忆，不受保留原文楼数限制；</div>
+              <div>• <strong>大事件自动合并</strong>：超窗且同场景同知情满 4 条细碎事实时自动归桶。<strong>切换场景换人后旧场景桶不会随正文自动触发</strong>，主模型连续 2 轮跳过会暂入冷却，均可在此一键合并。</div>
+            </div>
+            <div class="eg-hint-text" data-state="consolidationPreview" data-role="consolidationPreview" style="font-size:12px;opacity:.82;margin-bottom:8px;">
               ${initGroups > 0
                   ? `检测到 ${initGroups} 个待整理场景桶（共 ${initFacts} 条细碎事实），可压缩为高密度大事件总览`
                   : '暂无待合并的同场景连续旧事件（满 4 条同场景同知情记忆自动可合并）'}
             </div>
             <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:4px;">
               <button class="eg-btn eg-btn-accent" type="button" data-action="runEpisodeConsolidation" ${!state.hasChat || state.running ? 'disabled' : ''}>立即合并整理旧事件</button>
+              <button class="eg-btn eg-btn-ghost" type="button" data-action="resetConsolidationCooldown" data-wb="resetCooldownCardBtn" hidden>解除冷却</button>
             </div>
           </div>
 
@@ -2267,6 +2276,17 @@ async function handleClick(event) {
                     button.textContent = prevLabel;
                 }
             }
+        } else if (action === 'resetConsolidationCooldown') {
+            if (!actions?.resetConsolidationCooldown) return;
+            button.disabled = true;
+            try {
+                const res = actions.resetConsolidationCooldown();
+                refreshMemoryPanel();
+                const clearedCount = res?.cleared || 0;
+                setNotice(clearedCount > 0 ? `✓ 已解除 ${clearedCount} 项合并冷却，恢复随正文自动提醒` : '已恢复随正文自动提醒', 'ok');
+            } finally {
+                if (button.isConnected) button.disabled = false;
+            }
         } else if (action === 'toggleFactCore') {
             const factId = button.dataset.factId;
             const cur = button.dataset.isCore === '1';
@@ -2687,44 +2707,93 @@ export function refreshMemoryPanel() {
     const s = state.settings || {};
     syncPanelFromSettings(panel, s);
 
+    const formatConsolidationStatus = (p) => {
+        if (!p) return { text: '暂无待合并的同场景连续旧事件（满 4 条同场景同知情记忆自动可合并）', hasPending: false, pendingCount: 0, pendingFactsCount: 0, cooledDownCount: 0 };
+        const pendingCount = Number(p.pendingCount ?? p.totalGroups ?? p.groups?.length) || 0;
+        const pendingFactsCount = Number(p.pendingFactsCount ?? p.totalFacts) || 0;
+        const autoEligibleCount = Number(p.autoEligibleCount) || 0;
+        const sceneDeferredCount = Number(p.sceneDeferredCount) || 0;
+        const cooledDownCount = Number(p.cooledDownCount) || 0;
+        const inlineDisabledCount = Number(p.inlineDisabledCount) || 0;
+        const inlineConsolidateEnabled = p.inlineConsolidateEnabled !== false;
+
+        if (pendingCount <= 0) {
+            return {
+                text: '暂无待合并的同场景连续旧事件（满 4 条同场景同知情记忆自动可合并）',
+                hasPending: false,
+                pendingCount: 0,
+                pendingFactsCount: 0,
+                cooledDownCount: 0,
+                inlineConsolidateEnabled
+            };
+        }
+
+        const reasons = [];
+        if (sceneDeferredCount > 0) {
+            reasons.push(`${sceneDeferredCount} 组因切场景暂未随正文自动触发`);
+        }
+        if (cooledDownCount > 0) {
+            reasons.push(`${cooledDownCount} 组因主模型连续 2 轮未响应已冷却暂停`);
+        }
+        if (!inlineConsolidateEnabled && (inlineDisabledCount > 0 || autoEligibleCount > 0 || sceneDeferredCount > 0)) {
+            reasons.push('当前未开启随正文自动合并');
+        }
+
+        const factsPart = pendingFactsCount > 0 ? `共 ${pendingFactsCount} 条细碎事实` : '';
+        const reasonsPart = reasons.length > 0 ? `含 ${reasons.join(' / ')}` : '';
+        const subMeta = [factsPart, reasonsPart].filter(Boolean).join('；');
+
+        const text = subMeta
+            ? `有 ${pendingCount} 组旧事件待合并（${subMeta}），可点此一键合并`
+            : `有 ${pendingCount} 组旧事件待合并，可点此一键合并`;
+
+        return {
+            text,
+            hasPending: true,
+            pendingCount,
+            pendingFactsCount,
+            autoEligibleCount,
+            sceneDeferredCount,
+            cooledDownCount,
+            inlineConsolidateEnabled
+        };
+    };
+
     const applyConsolidationPreview = (p) => {
         if (root() && root() !== panel) return;
-        const groupCount = Number(p?.totalGroups ?? p?.groups?.length ?? p?.pendingCount ?? p?.count) || 0;
-        const factCountP = Number(p?.totalFacts ?? p?.factCount) || 0;
-        const hasPending = groupCount > 0;
+        const status = formatConsolidationStatus(p);
 
         panel.querySelectorAll('[data-role="pendingBadge"], [data-state="pendingBadge"]').forEach(badge => {
-            badge.textContent = String(groupCount);
-            badge.hidden = !hasPending;
-            if (badge.style) badge.style.display = hasPending ? '' : 'none';
+            badge.textContent = String(status.pendingCount);
+            badge.hidden = !status.hasPending;
+            if (badge.style) badge.style.display = status.hasPending ? '' : 'none';
         });
 
         const banner = panel.querySelector('[data-wb="consolidateBanner"]');
         if (banner) {
-            banner.hidden = !hasPending;
-            banner.classList.toggle('hidden', !hasPending);
+            banner.hidden = !status.hasPending;
+            banner.classList.toggle('hidden', !status.hasPending);
             const bannerText = banner.querySelector('[data-state="consolidateBannerText"], [data-role="consolidateBannerText"]');
-            const bannerMsg = hasPending
-                ? (factCountP > 0
-                    ? `检测到 ${groupCount} 个待整理场景桶（共 ${factCountP} 条细碎事实），可合并压缩为大事件总览`
-                    : `检测到 ${groupCount} 组待合并的同场景连续旧事件`)
-                : '';
-            if (bannerText) bannerText.textContent = bannerMsg;
-            else if (!banner.children?.length) banner.textContent = bannerMsg;
+            if (bannerText) bannerText.textContent = status.text;
+            else if (!banner.children?.length) banner.textContent = status.text;
         }
 
+        panel.querySelectorAll('[data-action="resetConsolidationCooldown"]').forEach(btn => {
+            const showBtn = status.cooledDownCount > 0;
+            btn.hidden = !showBtn;
+            if (btn.style) btn.style.display = showBtn ? '' : 'none';
+        });
+
         panel.querySelectorAll('[data-role="consolidationPreviewBadge"], [data-state="consolidationPreviewBadge"]').forEach(badge => {
-            badge.textContent = hasPending
-                ? (factCountP > 0 ? `${groupCount} 组 · ${factCountP} 条` : `${groupCount} 组待合并`)
+            badge.textContent = status.hasPending
+                ? (status.pendingFactsCount > 0 ? `${status.pendingCount} 组 · ${status.pendingFactsCount} 条` : `${status.pendingCount} 组待合并`)
                 : '无待合并';
-            badge.hidden = !hasPending;
+            badge.hidden = !status.hasPending;
         });
 
         const consolidatePreviewNode = panel.querySelector('[data-state="consolidationPreview"], [data-role="consolidationPreview"]');
         if (consolidatePreviewNode) {
-            consolidatePreviewNode.textContent = !hasPending
-                ? '暂无待合并的同场景连续旧事件（满 4 条同场景同知情记忆自动可合并）'
-                : `检测到 ${groupCount} 个待整理场景桶（共 ${factCountP} 条细碎事实），可压缩为高密度大事件总览`;
+            consolidatePreviewNode.textContent = status.text;
         }
     };
     if (actions?.getConsolidationPreview) {

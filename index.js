@@ -573,6 +573,7 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
                     targetGraph.consolidationAttempts?.set(promptedKey, nextAttempt);
                     if (nextAttempt >= 2) {
                         targetGraph.consolidationCooldownKeys?.add(promptedKey);
+                        console.info(MODULE, `待合并大事件桶 [${promptedKey}] 连续 2 轮未被主模型响应，已暂入冷却暂停随正文注入。可在记忆面板一键合并整理或点击解除冷却。`);
                     }
                 }
                 targetGraph._lastPromptedConsolidationKey = null;
@@ -2857,13 +2858,50 @@ const wandActions = {
         const ctx = getContext();
         const chat = Array.isArray(ctx?.chat) ? ctx.chat : [];
         const currentMsgId = chat.length > 0 ? chat.length - 1 : Infinity;
-        const groups = typeof graph.findPendingConsolidationGroups === 'function'
-            ? graph.findPendingConsolidationGroups({ currentMsgId })
+        const s = getSettings();
+        const keepRecentFloors = Math.max(4, Number(s.recentWindowSize) || 16);
+        const inlineConsolidateEnabled = s.inlineConsolidateEnabled !== false;
+        const followState = resolveFollowState(ctx, chat);
+        const targetNpcs = Array.isArray(followState?.targetNpcs) ? followState.targetNpcs : null;
+
+        let visibleFullFloors = null;
+        if (chat.length > 0) {
+            const rawCutoff = Math.max(0, chat.length - keepRecentFloors);
+            const cutoff = s.steppedWindow ? Math.floor(rawCutoff / 6) * 6 : rawCutoff;
+            const sourceFloors = typeof graph.sourceFloors === 'function' ? graph.sourceFloors(chat, chat) : null;
+            visibleFullFloors = computeVisibleFullFloors(chat, sourceFloors, chat, cutoff, followState?.resolvedNpc, followState?.isSceneMode, s, graph);
+        }
+
+        const allGroups = typeof graph.findPendingConsolidationGroups === 'function'
+            ? graph.findPendingConsolidationGroups({ visibleFullFloors, currentMsgId, includeCooldown: true })
             : [];
+
+        const summary = typeof graph.summarizePendingConsolidationGroups === 'function'
+            ? graph.summarizePendingConsolidationGroups(allGroups, { targetNpcs, inlineConsolidateEnabled })
+            : {
+                pendingGroups: allGroups,
+                pendingCount: allGroups.length,
+                pendingFactsCount: allGroups.reduce((sum, g) => sum + (g.facts?.length || 0), 0),
+                autoEligibleCount: allGroups.filter(g => !g.cooledDown).length,
+                sceneDeferredCount: 0,
+                cooledDownCount: allGroups.filter(g => g.cooledDown).length,
+                inlineDisabledCount: inlineConsolidateEnabled ? 0 : allGroups.length,
+                inlineConsolidateEnabled
+            };
+
         return {
-            totalGroups: groups.length,
-            totalFacts: groups.reduce((sum, g) => sum + (g.facts?.length || 0), 0),
-            groups
+            totalGroups: allGroups.length,
+            totalFacts: summary.pendingFactsCount,
+            groups: allGroups,
+            pendingGroups: allGroups,
+            pendingCount: allGroups.length,
+            pendingFactsCount: summary.pendingFactsCount,
+            autoEligibleCount: summary.autoEligibleCount,
+            sceneDeferredCount: summary.sceneDeferredCount,
+            cooledDownCount: summary.cooledDownCount,
+            inlineDisabledCount: summary.inlineDisabledCount,
+            inlineConsolidateEnabled,
+            keepRecentFloors
         };
     },
     async runEpisodeConsolidation(onProgress) {
@@ -2877,12 +2915,31 @@ const wandActions = {
         const chat = Array.isArray(ctx?.chat) ? ctx.chat : [];
         const currentMsgId = chat.length > 0 ? chat.length - 1 : Infinity;
         const s = getSettings();
+        const followState = resolveFollowState(ctx, chat);
+
+        let visibleFullFloors = null;
+        if (chat.length > 0) {
+            const keepRecentFloors = Math.max(4, Number(s.recentWindowSize) || 16);
+            const rawCutoff = Math.max(0, chat.length - keepRecentFloors);
+            const cutoff = s.steppedWindow ? Math.floor(rawCutoff / 6) * 6 : rawCutoff;
+            const sourceFloors = typeof graph.sourceFloors === 'function' ? graph.sourceFloors(chat, chat) : null;
+            visibleFullFloors = computeVisibleFullFloors(chat, sourceFloors, chat, cutoff, followState?.resolvedNpc, followState?.isSceneMode, s, graph);
+        }
+
         const res = await enqueueGraphWrite(chatId, async () => {
+            if (typeof graph.clearConsolidationCooldown === 'function') {
+                graph.clearConsolidationCooldown();
+            }
             const staged = new LongTermEpistemicGraph(embedder);
             staged.deserialize(graph.serialize({ binaryEmbeddings: true }));
+            if (typeof staged.clearConsolidationCooldown === 'function') {
+                staged.clearConsolidationCooldown();
+            }
             const result = await runBatchEpisodeConsolidation({
                 graph: staged,
+                visibleFullFloors,
                 currentMsgId,
+                includeCooldown: true,
                 providerSettings: s.summaryApi,
                 ctx,
                 onProgress,
@@ -2895,10 +2952,21 @@ const wandActions = {
                     graph.deserialize(nextData);
                 }
             }
+            if (typeof graph.clearConsolidationCooldown === 'function') {
+                graph.clearConsolidationCooldown();
+            }
             return result;
         });
         updateStatus();
         return res;
+    },
+    resetConsolidationCooldown(groupKey = null) {
+        const cleared = typeof graph.clearConsolidationCooldown === 'function'
+            ? graph.clearConsolidationCooldown(groupKey)
+            : 0;
+        const preview = wandActions.getConsolidationPreview();
+        updateStatus();
+        return { ok: true, cleared, preview };
     },
     async unconsolidateEpisode(factId) {
         const chatId = currentChatId();

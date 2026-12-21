@@ -117,6 +117,7 @@ export async function runBatchEpisodeConsolidation({
     graph,
     visibleFullFloors = null,
     currentMsgId = Infinity,
+    includeCooldown = false,
     providerSettings = { mode: 'tavern' },
     ctx = {},
     onProgress = null,
@@ -128,7 +129,7 @@ export async function runBatchEpisodeConsolidation({
         throw new Error('图谱实例不支持大事件合并');
     }
 
-    const groups = graph.findPendingConsolidationGroups({ visibleFullFloors, currentMsgId });
+    const groups = graph.findPendingConsolidationGroups({ visibleFullFloors, currentMsgId, includeCooldown });
     if (!groups.length) {
         return { totalGroups: 0, consolidatedCount: 0, foldedFactsCount: 0, skippedCount: 0, errors: [] };
     }
