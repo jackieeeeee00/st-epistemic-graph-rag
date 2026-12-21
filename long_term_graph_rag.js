@@ -3580,7 +3580,7 @@ export class LongTermEpistemicGraph {
         return parts.map(p => p.part).join('|');
     }
 
-    findPendingConsolidationGroups({ visibleFullFloors = null, currentMsgId = Infinity, minFacts = 4, maxFacts = 16, failedKeys = null } = {}) {
+    findPendingConsolidationGroups({ visibleFullFloors = null, currentMsgId = Infinity, minFacts = 4, maxFacts = 16, failedKeys = null, includeCooldown = false } = {}) {
         const hasVisibleFilter = visibleFullFloors instanceof Set && visibleFullFloors.size > 0;
         const eligible = [];
         for (const f of this.facts.values()) {
@@ -3647,7 +3647,9 @@ export class LongTermEpistemicGraph {
                 if (chunk.length < minCount) continue;
                 const floorRange = [chunk[0].messageId, chunk[chunk.length - 1].messageId];
                 const key = `${bucket.sig}::${floorRange[0]}~${floorRange[1]}`;
-                if (this.consolidationCooldownKeys?.has(key) || failedKeys?.has(key)) continue;
+                const cooledDown = Boolean(this.consolidationCooldownKeys?.has(key));
+                const cooldownAttempts = Number(this.consolidationAttempts?.get(key) || 0);
+                if ((!includeCooldown && cooledDown) || failedKeys?.has(key)) continue;
                 const knowers = bucket.sig.split('|').map(p => p.split(':')[0]).filter(Boolean);
                 const firstTime = normalizeStoryTime(chunk[0].timestamp);
                 const lastTime = normalizeStoryTime(chunk[chunk.length - 1].timestamp);
@@ -3664,12 +3666,70 @@ export class LongTermEpistemicGraph {
                 for (const [l, cnt] of locCounts) {
                     if (cnt > bestLocCount) { bestLocCount = cnt; location = l; }
                 }
-                groups.push({ key, knowers, facts: chunk, floorRange, timeRangeLabel, location });
+                groups.push({ key, knowers, facts: chunk, floorRange, timeRangeLabel, location, cooledDown, cooldownAttempts });
             }
         }
 
         groups.sort((a, b) => (b.floorRange[1] - a.floorRange[1]) || (b.floorRange[0] - a.floorRange[0]));
         return groups;
+    }
+
+    clearConsolidationCooldown(groupKey = null) {
+        if (groupKey) {
+            const hadCooldown = Boolean(this.consolidationCooldownKeys?.delete(groupKey));
+            this.consolidationAttempts?.delete(groupKey);
+            return hadCooldown ? 1 : 0;
+        }
+        const cooledCount = this.consolidationCooldownKeys?.size || 0;
+        this.consolidationCooldownKeys?.clear();
+        this.consolidationAttempts?.clear();
+        return cooledCount;
+    }
+
+    summarizePendingConsolidationGroups(allGroups = [], { targetNpcs = null, inlineConsolidateEnabled = true } = {}) {
+        const groups = Array.isArray(allGroups) ? allGroups : [];
+        const inlineOn = inlineConsolidateEnabled !== false;
+
+        let autoEligibleCount = 0;
+        let sceneDeferredCount = 0;
+        let cooledDownCount = 0;
+        let inlineDisabledCount = 0;
+        let totalFacts = 0;
+
+        for (const g of groups) {
+            totalFacts += (g.facts?.length || 0);
+            if (g.cooledDown) {
+                cooledDownCount++;
+                continue;
+            }
+            if (!inlineOn) {
+                inlineDisabledCount++;
+                continue;
+            }
+            if (targetNpcs == null) {
+                autoEligibleCount++;
+            } else if (Array.isArray(targetNpcs)) {
+                const targets = targetNpcs.filter(Boolean);
+                if (targets.length > 0 && targets.every(id => g.knowers?.includes(id))) {
+                    autoEligibleCount++;
+                } else {
+                    sceneDeferredCount++;
+                }
+            } else {
+                autoEligibleCount++;
+            }
+        }
+
+        return {
+            pendingGroups: groups,
+            pendingCount: groups.length,
+            pendingFactsCount: totalFacts,
+            autoEligibleCount,
+            sceneDeferredCount,
+            cooledDownCount,
+            inlineDisabledCount,
+            inlineConsolidateEnabled: inlineOn
+        };
     }
 
     applyEpisodeConsolidation({ childIds = [], summary = '', timestamp = '', timeRange = '', location = '', keywords = [], entities = [], createdAtMsgId = null } = {}) {
