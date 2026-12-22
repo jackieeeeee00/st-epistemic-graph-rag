@@ -49,13 +49,15 @@ function sleepWithSignal(ms, signal) {
     });
 }
 
-async function requestWithBackoff(fn, {
+export async function requestWithBackoff(fn, {
     signal = null,
     maxRetries = 3,
     supportsKernelFallback = false,
     baseDelayMs = 1500,
     emptyDelayMs = 300,
-    gatewayDelayMs = 500
+    gatewayDelayMs = 500,
+    delayFn = null,
+    onRateLimit = null
 } = {}) {
     let rateLimitAttempt = 0;
     let extraRecoveryAttempt = 0;
@@ -63,6 +65,13 @@ async function requestWithBackoff(fn, {
     let bypassTransAmFetch = true;
     let triedKernelFallback = false;
     let justSwitchedToKernel = false;
+    const wait = typeof delayFn === 'function'
+        ? async (ms) => {
+            if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+            await delayFn(ms);
+            if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+        }
+        : (ms) => sleepWithSignal(ms, signal);
 
     while (true) {
         if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
@@ -71,12 +80,18 @@ async function requestWithBackoff(fn, {
         } catch (err) {
             if (isNonRetryableError(err, signal)) throw err;
 
-            if (isRateLimitError(err) && rateLimitAttempt < maxRetries) {
-                const delayMs = baseDelayMs * Math.pow(2, rateLimitAttempt);
-                rateLimitAttempt++;
-                justSwitchedToKernel = false;
-                await sleepWithSignal(delayMs, signal);
-                continue;
+            if (isRateLimitError(err)) {
+                try { onRateLimit?.(err); } catch { /* ignore */ }
+                if (rateLimitAttempt < maxRetries) {
+                    const rawDelay = Number.isFinite(err?.retryAfterMs) && err.retryAfterMs >= 0
+                        ? err.retryAfterMs
+                        : (baseDelayMs * Math.pow(2, rateLimitAttempt));
+                    const delayMs = Math.min(60000, Math.max(0, rawDelay));
+                    rateLimitAttempt++;
+                    justSwitchedToKernel = false;
+                    await wait(delayMs);
+                    continue;
+                }
             }
 
             if (isEmptyOutputError(err)) {
@@ -85,13 +100,13 @@ async function requestWithBackoff(fn, {
                     bypassTransAmFetch = false;
                     justSwitchedToKernel = true;
                     extraRecoveryAttempt++;
-                    await sleepWithSignal(emptyDelayMs, signal);
+                    await wait(emptyDelayMs);
                     continue;
                 }
                 if (extraRecoveryAttempt < maxExtraRecovery) {
                     extraRecoveryAttempt++;
                     justSwitchedToKernel = false;
-                    await sleepWithSignal(emptyDelayMs, signal);
+                    await wait(emptyDelayMs);
                     continue;
                 }
                 throw err;
@@ -104,7 +119,7 @@ async function requestWithBackoff(fn, {
                     justSwitchedToKernel = false;
                     extraRecoveryAttempt = maxExtraRecovery;
                 }
-                await sleepWithSignal(gatewayDelayMs, signal);
+                await wait(gatewayDelayMs);
                 continue;
             }
 
@@ -123,6 +138,8 @@ export async function runBatchEpisodeConsolidation({
     onProgress = null,
     signal = null,
     timeoutMs = 600000,
+    rateLimitPaceMs = 1200,
+    delayFn = null,
     retryOptions = {}
 } = {}) {
     if (!graph || typeof graph.findPendingConsolidationGroups !== 'function') {
@@ -139,9 +156,20 @@ export async function runBatchEpisodeConsolidation({
     let skippedCount = 0;
     const errors = [];
     const createdEpisodes = [];
+    let rateLimitSeen = false;
+    const paceWait = typeof delayFn === 'function'
+        ? async (ms) => {
+            if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+            await delayFn(ms);
+            if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+        }
+        : (ms) => sleepWithSignal(ms, signal);
 
     for (let i = 0; i < groups.length; i++) {
         if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+        if (i > 0 && rateLimitSeen && rateLimitPaceMs > 0) {
+            await paceWait(rateLimitPaceMs);
+        }
         const group = groups[i];
         onProgress?.({
             current: i + 1,
@@ -186,6 +214,8 @@ export async function runBatchEpisodeConsolidation({
                 {
                     signal,
                     supportsKernelFallback,
+                    ...(delayFn ? { delayFn } : {}),
+                    onRateLimit: () => { rateLimitSeen = true; },
                     ...retryOptions
                 }
             );

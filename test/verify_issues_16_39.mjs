@@ -220,10 +220,12 @@ console.log('=== 验证 Issue #16 (多跳扩散最小热修) + Issue #39 (手机
     assert.match(mobileBlock, /\.eg-workbench-head/, 'mobile collapsed rule must hide .eg-workbench-head');
     assert.match(mobileBlock, /\[data-wb="metaEditorHolder"\]/, 'mobile collapsed rule must hide metaEditorHolder');
     assert.match(mobileBlock, /\.eg-wb-tools-row/, 'mobile collapsed rule must hide .eg-wb-tools-row');
+    assert.match(mobileBlock, /\.eg-action-banner/, 'mobile collapsed rule must hide .eg-action-banner');
+    assert.match(mobileBlock, /\.eg-panel-modal\.is-mobile-header-collapsed/, 'mobile collapsed rule must define .eg-panel-modal.is-mobile-header-collapsed rules');
     assert.doesNotMatch(mobileBlock, /\.eg-feed-scroll/, 'mobile collapsed rule must never hide .eg-feed-scroll');
     assert.match(styleCss, /\.eg-feed-scroll\s*\{[^}]*flex:\s*1;[^}]*min-height:\s*0;/s, '.eg-feed-scroll must keep flex: 1 and min-height: 0');
 
-    // 验证 memory_panel.js 实际点击 toggleMobileHeaderCollapse 的 DOM 状态切换
+    // 验证 memory_panel.js 实际点击 toggleMobileHeaderCollapse 的 DOM 状态切换与 localStorage 持久化
     const stripped = memoryPanelJs
         .replace(/^\s*import\s+[\s\S]*?from\s+['"][^'"]+['"];\s*$/gm, '')
         .replace(/^\s*export\s+/gm, '');
@@ -252,6 +254,7 @@ console.log('=== 验证 Issue #16 (多跳扩散最小热修) + Issue #39 (手机
     };
     let clickHandler = null;
     const panelStub = {
+        classList: makeClassList(),
         addEventListener(type, fn) { if (type === 'click') clickHandler = fn; },
         querySelector(sel) {
             if (sel === '.eg-memory-workbench') return wbEl;
@@ -261,34 +264,47 @@ console.log('=== 验证 Issue #16 (多跳扩散最小热修) + Issue #39 (手机
         querySelectorAll() { return []; }
     };
 
+    const mockStorage = new Map();
+    const localStorageMock = {
+        getItem: (k) => mockStorage.get(k) ?? null,
+        setItem: (k, v) => mockStorage.set(k, String(v)),
+        removeItem: (k) => mockStorage.delete(k),
+        clear: () => mockStorage.clear()
+    };
+
     const sandbox = {
         console, Map, Set, Array, Object, String, Number, Boolean, Date, Math, JSON, RegExp, Error,
         Popup: class {},
         POPUP_TYPE: {},
         HARO_CLOSED_DATA_URL: '',
         HARO_OPEN_DATA_URL: '',
+        localStorage: localStorageMock,
         document: {
             getElementById: (id) => (id === 'eg-memory-panel' ? panelStub : null),
             querySelectorAll: () => []
         },
-        window: {},
+        window: { localStorage: localStorageMock },
         setTimeout, clearTimeout
     };
     vm.createContext(sandbox);
     vm.runInContext(stripped, sandbox);
     vm.runInContext(`popup = { dlg: { querySelector: (sel) => (sel === '#eg-memory-panel' ? globalThis.__panelStub : null) } };`, Object.assign(sandbox, { __panelStub: panelStub }));
 
-    // 触发 handleClick 测试 toggleMobileHeaderCollapse 的 DOM 状态切换
+    // 触发 handleClick 测试 toggleMobileHeaderCollapse 的 DOM 状态切换与 localStorage 持久化
     assert.equal(typeof sandbox.refreshMemoryPanel, 'function');
     assert.equal(typeof sandbox.handleClick, 'function', 'handleClick must exist in memory_panel.js');
 
     await sandbox.handleClick({ target: toggleBtn });
-    assert.equal(wbEl.classList.contains('is-mobile-header-collapsed'), true, 'clicking toggle must add is-mobile-header-collapsed');
+    assert.equal(wbEl.classList.contains('is-mobile-header-collapsed'), true, 'clicking toggle must add is-mobile-header-collapsed to workbench');
+    assert.equal(panelStub.classList.contains('is-mobile-header-collapsed'), true, 'clicking toggle must add is-mobile-header-collapsed to modal panel root');
+    assert.equal(localStorageMock.getItem('epistemic_graph_mobile_header_collapsed'), '1', 'clicking toggle must persist 1 to localStorage');
     assert.equal(toggleBtn.textContent, '展开筛选 ▾', 'button text must switch to 展开筛选 ▾');
     assert.equal(toggleBtn.attrs['aria-expanded'], 'false', 'aria-expanded must switch to false');
 
     await sandbox.handleClick({ target: toggleBtn });
-    assert.equal(wbEl.classList.contains('is-mobile-header-collapsed'), false, 'clicking toggle again must remove is-mobile-header-collapsed');
+    assert.equal(wbEl.classList.contains('is-mobile-header-collapsed'), false, 'clicking toggle again must remove is-mobile-header-collapsed from workbench');
+    assert.equal(panelStub.classList.contains('is-mobile-header-collapsed'), false, 'clicking toggle again must remove is-mobile-header-collapsed from modal panel root');
+    assert.equal(localStorageMock.getItem('epistemic_graph_mobile_header_collapsed'), '0', 'clicking toggle again must persist 0 to localStorage');
     assert.equal(toggleBtn.textContent, '收起顶部 ▴', 'button text must switch back to 收起顶部 ▴');
     assert.equal(toggleBtn.attrs['aria-expanded'], 'true', 'aria-expanded must switch back to true');
 

@@ -261,7 +261,9 @@ assert.equal(unknownAudience[0].mes, lastAssistant.mes, 'unspecified attendance 
     });
     await handlers.get('message_received')(2);
     assert.equal(graphInstance.npcs.has('CardPack · 单人版'), false, 'phantom card pack name2 must be filtered out when real in-story characters exist');
-    assert.equal(graphInstance.npcs.size, 2, 'only real in-story characters should exist in graph.npcs');
+    assert.equal(graphInstance.npcs.has('User'), false, 'player/User identity must be stripped from NPCs even if LLM emits it');
+    assert.equal(graphInstance.npcs.has('沈星'), true, 'real in-story NPC 沈星 must be retained');
+    assert.equal(graphInstance.npcs.size, 1, 'only real in-story NPC characters should exist in graph.npcs');
 
     // Verify normal personal name with middle dot is NOT mistaken for a card pack title
     assert.equal(sandbox.looksLikeCardTitleLabel('卡尔·马克思'), false, 'foreign personal name with middle dot must not match card title filter');
