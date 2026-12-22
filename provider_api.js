@@ -86,7 +86,8 @@ export function normalizeProviderConfig(kind, config = {}, options = {}) {
         out.model = String(config.model || '').trim();
         if (!out.model && !options?.allowEmptyModel) throw new Error('请填写模型名称');
     }
-    if (config.rememberSession === true) out.rememberSession = true;
+    if (config.rememberSession !== false) out.rememberSession = true;
+    else out.rememberSession = false;
     if (kind === 'summary' && typeof config.customSystemPrefix === 'string' && config.customSystemPrefix.trim()) {
         out.customSystemPrefix = config.customSystemPrefix.trim();
     }
@@ -196,21 +197,64 @@ function keyId(kind, config) {
     return kind + ':' + (normalized.baseUrl || '');
 }
 function sessionStorageKey(id) { return 'eg_session_key_' + id; }
+function localStorageKey(id) { return 'eg_local_key_' + id; }
 
 function readSessionKey(id, config) {
     const mem = sessionKeys.get(id);
     if (mem) return mem;
+    if (config?.rememberSession !== false) {
+        if (typeof localStorage !== 'undefined') {
+            try {
+                let stored = localStorage.getItem(localStorageKey(id));
+                if (typeof stored === 'string' && stored.trim()) {
+                    const trimmed = stored.trim();
+                    sessionKeys.set(id, trimmed);
+                    return trimmed;
+                }
+            } catch { /* ignore */ }
+        }
+        if (typeof sessionStorage !== 'undefined') {
+            try {
+                const stored = sessionStorage.getItem(sessionStorageKey(id));
+                if (typeof stored === 'string' && stored.trim()) {
+                    const trimmed = stored.trim();
+                    if (typeof localStorage !== 'undefined') {
+                        try { localStorage.setItem(localStorageKey(id), trimmed); } catch {}
+                    }
+                    sessionKeys.set(id, trimmed);
+                    return trimmed;
+                }
+            } catch { /* ignore storage access errors */ }
+        }
+    }
+    return undefined;
+}
+
+export function getSavedApiKeyState(kind, config) {
+    if (config?.mode !== 'openai-compatible' || !config?.baseUrl) {
+        return { hasKey: false, persisted: false, storage: 'none' };
+    }
+    const id = keyId(kind, config);
+    if (config?.rememberSession !== false && typeof localStorage !== 'undefined') {
+        try {
+            const stored = localStorage.getItem(localStorageKey(id));
+            if (typeof stored === 'string' && stored.trim()) {
+                return { hasKey: true, persisted: true, storage: 'local' };
+            }
+        } catch {}
+    }
     if (config?.rememberSession === true && typeof sessionStorage !== 'undefined') {
         try {
             const stored = sessionStorage.getItem(sessionStorageKey(id));
             if (typeof stored === 'string' && stored.trim()) {
-                const trimmed = stored.trim();
-                sessionKeys.set(id, trimmed);
-                return trimmed;
+                return { hasKey: true, persisted: false, storage: 'session' };
             }
-        } catch { /* ignore storage access errors */ }
+        } catch {}
     }
-    return undefined;
+    if (sessionKeys.has(id)) {
+        return { hasKey: true, persisted: false, storage: 'memory' };
+    }
+    return { hasKey: false, persisted: false, storage: 'none' };
 }
 
 function resolveApiKey(kind, config, keyOverride) {
@@ -222,31 +266,51 @@ function resolveApiKey(kind, config, keyOverride) {
 export function setSessionApiKey(kind, config, key) {
     const id = keyId(kind, config);
     if (key === undefined) {
-        if (typeof sessionStorage !== 'undefined') {
-            try {
-                if (config?.rememberSession === true) {
-                    const mem = sessionKeys.get(id);
-                    if (mem) sessionStorage.setItem(sessionStorageKey(id), mem);
-                } else {
-                    sessionStorage.removeItem(sessionStorageKey(id));
+        if (config?.rememberSession === true) {
+            const mem = sessionKeys.get(id);
+            if (mem) {
+                if (typeof localStorage !== 'undefined') {
+                    try { localStorage.setItem(localStorageKey(id), mem); } catch {}
                 }
-            } catch { /* ignore */ }
+                if (typeof sessionStorage !== 'undefined') {
+                    try { sessionStorage.setItem(sessionStorageKey(id), mem); } catch {}
+                }
+            }
+        } else if (config?.rememberSession === false) {
+            if (typeof localStorage !== 'undefined') {
+                try { localStorage.removeItem(localStorageKey(id)); } catch {}
+            }
+            if (typeof sessionStorage !== 'undefined') {
+                try { sessionStorage.removeItem(sessionStorageKey(id)); } catch {}
+            }
         }
         return sessionKeys.has(id);
     }
     const trimmed = typeof key === 'string' ? key.trim() : '';
     if (!trimmed) {
+        if (typeof localStorage !== 'undefined') {
+            try { localStorage.removeItem(localStorageKey(id)); } catch {}
+        }
         if (typeof sessionStorage !== 'undefined') {
             try { sessionStorage.removeItem(sessionStorageKey(id)); } catch { /* ignore */ }
         }
         return sessionKeys.delete(id);
     }
     sessionKeys.set(id, trimmed);
-    if (typeof sessionStorage !== 'undefined') {
-        try {
-            if (config?.rememberSession === true) sessionStorage.setItem(sessionStorageKey(id), trimmed);
-            else sessionStorage.removeItem(sessionStorageKey(id));
-        } catch { /* ignore */ }
+    if (config?.rememberSession === true) {
+        if (typeof localStorage !== 'undefined') {
+            try { localStorage.setItem(localStorageKey(id), trimmed); } catch {}
+        }
+        if (typeof sessionStorage !== 'undefined') {
+            try { sessionStorage.setItem(sessionStorageKey(id), trimmed); } catch {}
+        }
+    } else if (config?.rememberSession === false) {
+        if (typeof localStorage !== 'undefined') {
+            try { localStorage.removeItem(localStorageKey(id)); } catch {}
+        }
+        if (typeof sessionStorage !== 'undefined') {
+            try { sessionStorage.removeItem(sessionStorageKey(id)); } catch {}
+        }
     }
     return true;
 }
@@ -649,7 +713,7 @@ export async function fetchProviderModels(kind, config, keyOverride, signal) {
     });
 }
 
-const EMPTY_GENERATION_ERR_RE = /no message generated|empty response|empty message|empty completion|no content generated/i;
+const EMPTY_GENERATION_ERR_RE = /no message generated|candidate\s+text\s+empty|empty\s+candidate|no\s+candidates?|empty response|empty message|empty completion|no content generated/i;
 
 function normalizeEmptyGenerationError(err, label = '酒馆主接口') {
     if (!err || err.name === 'AbortError' || err.code === 'TIMEOUT') return err;
@@ -665,10 +729,11 @@ function normalizeEmptyGenerationError(err, label = '酒馆主接口') {
     return wrapped;
 }
 
-export async function generateSummary(config, { systemPrompt = '', prompt = '', responseLength = undefined, signal = undefined, timeoutMs = 300000, bypassTransAmFetch = true } = {}, ctx = {}, keyOverride) {
+export async function generateSummary(config, { systemPrompt = '', prompt = '', responseLength = undefined, signal = undefined, timeoutMs = 600000, bypassTransAmFetch = true } = {}, ctx = {}, keyOverride) {
     const normalized = normalizeProviderConfig('summary', config);
     const hasExplicitLength = hasExplicitResponseLength(responseLength);
-    const timeoutSec = Math.max(1, Math.round((Number(timeoutMs) || 300000) / 1000));
+    const effectiveTimeoutMs = timeoutMs === 0 ? 0 : (Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0 ? Number(timeoutMs) : 600000);
+    const timeoutSec = effectiveTimeoutMs > 0 ? Math.max(1, Math.round(effectiveTimeoutMs / 1000)) : 0;
     const runMaybeBypass = fn => (bypassTransAmFetch === false ? fn() : withTransAmFetchBypass(fn));
 
     if (normalized.mode === 'tavern') {
@@ -679,7 +744,7 @@ export async function generateSummary(config, { systemPrompt = '', prompt = '', 
         try {
             content = await runWithAbortAndTimeout(
                 () => runMaybeBypass(() => ctx.generateRaw(rawOpts)),
-                { signal, timeoutMs, timeoutMessage: `酒馆主接口等待超时（已超过 ${timeoutSec} 秒），请检查模型响应速度或反代超时设置` }
+                { signal, timeoutMs: effectiveTimeoutMs, timeoutMessage: `酒馆主接口等待超时（已超过 ${timeoutSec} 秒），请检查模型响应速度或反代超时设置` }
             );
         } catch (err) {
             throw normalizeEmptyGenerationError(err, '酒馆主接口');
@@ -704,7 +769,7 @@ export async function generateSummary(config, { systemPrompt = '', prompt = '', 
                     { includePreset: false, includeInstruct: false, stream: false },
                     effectiveSignal
                 )),
-                { signal, timeoutMs, timeoutMessage: `连接档请求等待超时（已超过 ${timeoutSec} 秒），请检查模型响应速度` }
+                { signal, timeoutMs: effectiveTimeoutMs, timeoutMessage: `连接档请求等待超时（已超过 ${timeoutSec} 秒），请检查模型响应速度` }
             );
         } catch (err) {
             throw normalizeEmptyGenerationError(err, '连接档');
@@ -729,7 +794,7 @@ export async function generateSummary(config, { systemPrompt = '', prompt = '', 
         const endpointPath = `/models/${encodeURIComponent(cleanModel)}:generateContent`;
         const data = await runWithAbortAndTimeout(
             effectiveSignal => googleRequest('summary', normalized, endpointPath, payload, keyOverride, effectiveSignal),
-            { signal, timeoutMs, timeoutMessage: `自定义接口等待超时（已超过 ${timeoutSec} 秒），请检查模型响应速度或接口地址` }
+            { signal, timeoutMs: effectiveTimeoutMs, timeoutMessage: `自定义接口等待超时（已超过 ${timeoutSec} 秒），请检查模型响应速度或接口地址` }
         );
         return extractGoogleText(data);
     }
@@ -742,7 +807,7 @@ export async function generateSummary(config, { systemPrompt = '', prompt = '', 
     if (hasExplicitLength) payload.max_tokens = responseLength;
     const data = await runWithAbortAndTimeout(
         effectiveSignal => compatibleRequest('summary', normalized, payload, keyOverride, effectiveSignal),
-        { signal, timeoutMs, timeoutMessage: `自定义接口等待超时（已超过 ${timeoutSec} 秒），请检查模型响应速度或接口地址` }
+        { signal, timeoutMs: effectiveTimeoutMs, timeoutMessage: `自定义接口等待超时（已超过 ${timeoutSec} 秒），请检查模型响应速度或接口地址` }
     );
     const text = extractChoiceText(data);
     if (typeof text !== 'string' || !text.trim()) throw Object.assign(new Error('API 未返回文本'), { code: 'EMPTY_OUTPUT' });
@@ -862,7 +927,7 @@ export function detectProviderModelInfo(config = {}, ctx = {}) {
 
 export async function testProviderApi(kind, config, ctx = {}, keyOverride) {
     const normalized = normalizeProviderConfig(kind, config);
-    if (kind === 'summary') await generateSummary(normalized, { systemPrompt: 'Return only the supplied token.', prompt: 'SYNTHETIC_LOCAL_TEST', responseLength: 32, timeoutMs: 30000 }, ctx, keyOverride);
+    if (kind === 'summary') await generateSummary(normalized, { systemPrompt: 'Return only the supplied token.', prompt: 'SYNTHETIC_LOCAL_TEST', responseLength: 32, timeoutMs: 120000 }, ctx, keyOverride);
     else {
         const vector = await embedText(normalized, 'SYNTHETIC_LOCAL_TEST', keyOverride);
         if (!vector) throw new Error('向量 API 未启用');

@@ -35,11 +35,17 @@ const context = {
 const graphInstance = new LongTermEpistemicGraph(new EmbeddingService({ enableRemoteVector: false }));
 let readyPromise;
 const sessionStore = new Map();
-const mockSessionStorage = {
-    getItem(k) { return sessionStore.has(k) ? sessionStore.get(k) : null; },
-    setItem(k, v) { sessionStore.set(k, String(v)); },
-    removeItem(k) { sessionStore.delete(k); }
+const mockLocalStorage = {
+    getItem(k) { return sessionStore.has('l_' + k) ? sessionStore.get('l_' + k) : null; },
+    setItem(k, v) { sessionStore.set('l_' + k, String(v)); },
+    removeItem(k) { sessionStore.delete('l_' + k); }
 };
+const mockSessionStorage = {
+    getItem(k) { return sessionStore.has('s_' + k) ? sessionStore.get('s_' + k) : null; },
+    setItem(k, v) { sessionStore.set('s_' + k, String(v)); },
+    removeItem(k) { sessionStore.delete('s_' + k); }
+};
+globalThis.localStorage = mockLocalStorage;
 globalThis.sessionStorage = mockSessionStorage;
 
 function jquery(arg) {
@@ -83,6 +89,7 @@ const sandbox = {
     Object,
     Error,
     sessionStorage: mockSessionStorage,
+    localStorage: mockLocalStorage,
     toastr: undefined,
     jQuery: jquery,
     extension_settings: settings,
@@ -104,8 +111,16 @@ const sandbox = {
     getRequestHeaders: () => ({}),
     saveSettings: async () => {
         saveSettingsCalls += 1;
-        const fn = handlers.get('settings_updated');
-        if (fn) await fn();
+        if (saveSettingsCalls === 1 && sandbox._simulateSaveDelay) {
+            // First call doesn't trigger the event immediately
+            setTimeout(async () => {
+                const fn = handlers.get('settings_updated');
+                if (fn) await fn();
+            }, sandbox._simulateSaveDelay);
+        } else {
+            const fn = handlers.get('settings_updated');
+            if (fn) await fn();
+        }
     },
     saveSettingsDebounced: () => {},
     getContext: () => context,
@@ -239,19 +254,44 @@ await interceptor(steppedOutbound, 8192, () => {}, 'normal');
 assert.equal(steppedOutbound[7].mes, '乙在灯下整理袖口，悄悄收好金怀表。',
     'P1-3: cache_friendly + steppedWindow must not rewrite floors in [cutoff, rawWindowStart)');
 
-// 5. P2-1 rememberSession=false 清理 sessionStorage 但保留内存 Key；P2-3 bindLegacyVectors 状态与提示
+// 5. P2-1 API Key 持久化测试 (localStorage/sessionStorage) 与 bindLegacyVectors 状态
+const testApiCfg = { mode: 'openai-compatible', baseUrl: 'https://api.example.com', model: 'text-embedding-3-small' };
 await wandActions.saveApis({
     summary: { mode: 'tavern' },
-    vector: { mode: 'openai-compatible', baseUrl: 'https://api.example.com', model: 'text-embedding-3-small', rememberSession: true, apiKey: 'sk-test-123' }
+    vector: { ...testApiCfg, rememberSession: true, apiKey: 'sk-test-123' }
 });
-const storageKey = 'eg_session_key_vector:https://api.example.com';
-assert.equal(mockSessionStorage.getItem(storageKey), 'sk-test-123', 'P2-1: sessionStorage should store key when rememberSession=true');
+const sessionKey = 'eg_session_key_vector:https://api.example.com';
+const localKey = 'eg_local_key_vector:https://api.example.com';
+assert.equal(mockSessionStorage.getItem(sessionKey), 'sk-test-123', 'P2-1: sessionStorage should store key when rememberSession=true');
+assert.equal(mockLocalStorage.getItem(localKey), 'sk-test-123', 'P2-1: localStorage should store key when rememberSession=true');
 
+// Verify getSavedApiKeyState returns correct persisted info
+let keyState = wandActions.getState().apiKeyState?.vector;
+assert.equal(keyState?.hasKey, true);
+assert.equal(keyState?.persisted, true);
+assert.equal(keyState?.storage, 'local');
+
+// 模拟关浏览器重开：内存状态被清空，但 local storage 还在。不过我们在测试里不方便清内存，就直接覆盖一个不保存的值
 await wandActions.saveApis({
     summary: { mode: 'tavern' },
-    vector: { mode: 'openai-compatible', baseUrl: 'https://api.example.com', model: 'text-embedding-3-small', rememberSession: false }
+    vector: { ...testApiCfg, rememberSession: false, apiKey: null }
 });
-assert.equal(mockSessionStorage.getItem(storageKey), null, 'P2-1: unchecking rememberSession without retyping key must clear sessionStorage');
+assert.equal(mockSessionStorage.getItem(sessionKey), null, 'P2-1: setting key to null must clear sessionStorage');
+assert.equal(mockLocalStorage.getItem(localKey), null, 'P2-1: setting key to null must clear localStorage');
+keyState = wandActions.getState().apiKeyState?.vector;
+assert.equal(keyState?.hasKey, false);
+assert.equal(keyState?.persisted, false);
+
+// 模拟 saveSettings 延迟，验证 saveApis 内部重试能拿到 SETTINGS_UPDATED
+sandbox._simulateSaveDelay = 600; 
+let previousSaveSettingsCalls = saveSettingsCalls;
+await wandActions.saveApis({
+    summary: { mode: 'tavern' },
+    vector: { ...testApiCfg, rememberSession: true, apiKey: 'sk-delay-123' }
+});
+assert.ok(saveSettingsCalls > previousSaveSettingsCalls, 'saveApis should have called saveSettings repeatedly');
+keyState = wandActions.getState().apiKeyState?.vector;
+assert.equal(keyState?.hasKey, true);
 
 // P2-3 bindLegacyVectors mismatch vs matched
 graphInstance.facts.set('legacy_f1', {

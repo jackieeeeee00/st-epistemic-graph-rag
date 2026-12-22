@@ -78,6 +78,8 @@ function extractNormalizedViewModel(viewModel = {}) {
     const coreFacts = Array.isArray(vm.coreFacts)
         ? vm.coreFacts
         : (Array.isArray(snap.coreFacts) ? snap.coreFacts : []);
+    const rawProtagonist = vm.protagonist ?? snap.protagonist ?? null;
+    const protagonist = rawProtagonist && typeof rawProtagonist === 'object' ? rawProtagonist : null;
     const remoteCallbackNpc = typeof vm.remoteCallbackNpc === 'string'
         ? vm.remoteCallbackNpc.trim()
         : '';
@@ -112,6 +114,7 @@ function extractNormalizedViewModel(viewModel = {}) {
         presentNpcIds,
         relations,
         coreFacts,
+        protagonist,
         remoteCallbackNpc,
         followLabel,
         npcCount,
@@ -142,7 +145,22 @@ export function renderStatusBarHtml(viewModel = {}, uiState = {}) {
         return npc.id === vm.remoteCallbackNpc || npc.name === vm.remoteCallbackNpc;
     };
 
-    // 顶栏芯片：物理在场角色 + 远程通话/回拨对象（标 📞）
+    const hasStoryActivity = Boolean(
+        vm.storyTime ||
+        vm.location ||
+        vm.npcs.length > 0 ||
+        vm.factCount > 0 ||
+        vm.relations.length > 0 ||
+        vm.coreFacts.length > 0
+    );
+    const showProtagonist = Boolean(
+        vm.protagonist &&
+        typeof vm.protagonist.name === 'string' &&
+        vm.protagonist.name.trim() &&
+        (hasStoryActivity || vm.protagonist.hasStatusData)
+    );
+
+    // 顶栏芯片：主角芯片（最前）+ 物理在场角色 + 远程通话/回拨对象（标 📞）
     const chipItems = [];
     const seenChipIds = new Set();
     for (const npc of vm.npcs) {
@@ -172,22 +190,88 @@ export function renderStatusBarHtml(viewModel = {}, uiState = {}) {
         }
     }
 
-    const chipsHtml = chipItems.length > 0
-        ? chipItems.map(chip => {
-            const cls = [
-                'eg-sbar-chip',
-                chip.isPresent ? 'is-present' : '',
-                chip.isRemote ? 'is-remote' : ''
-            ].filter(Boolean).join(' ');
-            const prefix = chip.isRemote ? '<span class="eg-sbar-chip-phone" aria-hidden="true">📞</span>' : '';
-            return `<button type="button" class="${cls}" data-sbar-action="select-npc-chip" data-npc-id="${escapeHtml(chip.id)}" title="${escapeHtml(chip.name)}${chip.isRemote ? '（远程通话/回拨）' : '（在场）'}">${prefix}<span class="eg-sbar-chip-name">${escapeHtml(chip.name)}</span></button>`;
-        }).join('')
+    const protagonistChipHtml = showProtagonist
+        ? `<button type="button" class="eg-sbar-chip eg-sbar-chip--protagonist" data-sbar-action="select-protagonist-chip" data-action="select-protagonist-chip" title="查看主角状态">🧑 ${escapeHtml(vm.protagonist.name)}</button>`
+        : '';
+
+    const npcChipsHtml = chipItems.map(chip => {
+        const cls = [
+            'eg-sbar-chip',
+            chip.isPresent ? 'is-present' : '',
+            chip.isRemote ? 'is-remote' : ''
+        ].filter(Boolean).join(' ');
+        const prefix = chip.isRemote ? '<span class="eg-sbar-chip-phone" aria-hidden="true">📞</span>' : '';
+        return `<button type="button" class="${cls}" data-sbar-action="select-npc-chip" data-npc-id="${escapeHtml(chip.id)}" title="${escapeHtml(chip.name)}${chip.isRemote ? '（远程通话/回拨）' : '（在场）'}">${prefix}<span class="eg-sbar-chip-name">${escapeHtml(chip.name)}</span></button>`;
+    }).join('');
+
+    const chipsHtml = (protagonistChipHtml || npcChipsHtml)
+        ? `${protagonistChipHtml}${npcChipsHtml}`
         : '<span class="eg-sbar-empty-hint">等待首轮剧情同步</span>';
 
     const displayTime = vm.storyTime || '时间未定';
     const displayLocation = vm.location || '地点未明';
 
-    // Tab 1: 在场角色 / 全部角色
+    // Tab 1: 主角状态卡（独立置顶）+ 在场角色 / 全部角色
+    let protagonistCardHtml = '';
+    if (showProtagonist) {
+        const p = vm.protagonist;
+        const pId = String(p.id || p.name || '__USER__');
+        const pName = String(p.name || p.id || '主角');
+        const pOverriddenSet = new Set(Array.isArray(p.overriddenFields) ? p.overriddenFields : []);
+        const isEditingProtagonist = ui.editingNpcId === pId;
+        const pCores = Array.isArray(p.coreFacts) ? p.coreFacts : [];
+
+        const pFieldRows = STATUS_BAR_FIELDS.map(({ key, label }) => {
+            const rawVal = typeof p[key] === 'string' ? p[key].trim() : '';
+            const isOverridden = pOverriddenSet.has(key);
+            if (!rawVal && !isOverridden) return '';
+            const isInheritedLoc = key === 'location' && Boolean(p.locationInherited) && !isOverridden;
+            return `<div class="eg-sbar-field-row" data-field="${key}"><span class="eg-sbar-field-label">${escapeHtml(label)}</span><span class="eg-sbar-field-value">${escapeHtml(rawVal || '（已清空）')}</span>${isInheritedLoc ? '<span class="eg-sbar-field-tag eg-sbar-field-tag--inherited">同步场景</span>' : ''}${isOverridden ? '<span class="eg-sbar-override-tag">手改</span>' : ''}</div>`;
+        }).filter(Boolean);
+
+        const pEditFormRows = STATUS_BAR_FIELDS.map(({ key, label, placeholder }) => {
+            const isOverridden = pOverriddenSet.has(key);
+            const isInheritedLoc = key === 'location' && Boolean(p.locationInherited) && !isOverridden;
+            const currentVal = isInheritedLoc ? '' : (typeof p[key] === 'string' ? p[key] : '');
+            return `
+            <div class="eg-sbar-edit-row" data-field="${key}">
+              <label class="eg-sbar-edit-label">
+                <span>${escapeHtml(label)}</span>
+                ${isOverridden ? '<span class="eg-sbar-override-tag">手改</span>' : ''}
+              </label>
+              <input type="text" class="eg-sbar-input" data-sbar-input="${key}" data-sbar-field="${key}" data-npc-id="${escapeHtml(pId)}" value="${escapeHtml(currentVal)}" placeholder="${escapeHtml(placeholder)}" maxlength="60" />
+              <div class="eg-sbar-edit-actions">
+                <button type="button" class="eg-sbar-mini-btn eg-sbar-save-btn" data-sbar-action="save-override" data-npc-id="${escapeHtml(pId)}" data-sbar-field="${key}">保存</button>
+                <button type="button" class="eg-sbar-mini-btn eg-sbar-clear-btn" data-sbar-action="clear-override" data-npc-id="${escapeHtml(pId)}" data-sbar-field="${key}" title="清空手工覆写并恢复随剧情自动追踪">恢复</button>
+              </div>
+            </div>`;
+        }).join('');
+
+        protagonistCardHtml = `
+        <article class="eg-sbar-npc-card eg-sbar-protagonist-card" data-protagonist-card="1" data-npc-card="${escapeHtml(pId)}" data-npc-id="${escapeHtml(pId)}">
+          <header class="eg-sbar-card-head">
+            <div class="eg-sbar-card-title-wrap">
+              <strong class="eg-sbar-npc-name">${escapeHtml(pName)}</strong>
+              <span class="eg-sbar-badge eg-sbar-badge--protagonist">主角</span>
+            </div>
+            <div class="eg-sbar-card-actions">
+              <button type="button" class="eg-sbar-card-btn eg-sbar-edit-toggle ${isEditingProtagonist ? 'is-active' : ''}" data-sbar-action="toggle-edit" data-action="toggle-edit" data-npc-id="${escapeHtml(pId)}" aria-expanded="${isEditingProtagonist ? 'true' : 'false'}">✏️ 改状态</button>
+              <button type="button" class="eg-sbar-card-btn eg-sbar-open-mem" data-sbar-action="open-memory" data-action="open-memory" data-npc-id="__USER__">记忆中心 →</button>
+            </div>
+          </header>
+          ${pFieldRows.length > 0 ? `<div class="eg-sbar-fields">${pFieldRows.join('')}</div>` : ''}
+          ${!p.hasStatusData ? '<div class="eg-sbar-card-muted eg-sbar-muted eg-sbar-protagonist-hint">后续剧情将自动记录主角状态，也可点「改状态」手动补充</div>' : ''}
+          ${pCores.length > 0 ? `<div class="eg-sbar-npc-cores eg-sbar-core-list">${pCores.map((cf, idx) => {
+              const coreKey = `protagonist:${pId}:${cf.factId || cf.shortId || idx}`;
+              const isCoreExpanded = ui.expandedCoreIds.has(coreKey);
+              return `<div class="eg-sbar-core-item ${isCoreExpanded ? 'is-expanded' : ''}" data-sbar-action="toggle-core-expand" data-core-key="${escapeHtml(coreKey)}" data-fact-id="${escapeHtml(cf.factId || cf.shortId || '')}" role="button" tabindex="0" aria-expanded="${isCoreExpanded ? 'true' : 'false'}" title="点击展开/收起完整核心记忆"><div class="eg-sbar-core-meta"><span class="eg-sbar-core-star" aria-hidden="true">⭐</span>${cf.storyTime ? `<span class="eg-sbar-core-time">${escapeHtml(cf.storyTime)}</span>` : ''}</div><div class="eg-sbar-core-text">${escapeHtml(cf.content || '')}</div></div>`;
+          }).join('')}</div>` : ''}
+          <div class="eg-sbar-edit-form" data-npc-edit-form="${escapeHtml(pId)}" ${isEditingProtagonist ? '' : 'hidden'}>
+            ${pEditFormRows}
+          </div>
+        </article>`;
+    }
+
     const presentOrRemoteNpcs = vm.npcs.filter(n => n && (isNpcPresent(n) || isNpcRemote(n)));
     const displayedNpcs = ui.showAllNpcs ? vm.npcs : presentOrRemoteNpcs;
 
@@ -283,14 +367,21 @@ export function renderStatusBarHtml(viewModel = {}, uiState = {}) {
               </div>
             </article>`;
         }).join('')
-        : `<div class="eg-sbar-empty-panel">${
-            vm.npcs.length > 0 && !ui.showAllNpcs
-                ? '当前场景暂无在场角色，可切换至「全部角色」查看离场人物状态'
-                : '等待首轮剧情同步角色状态'
-        }</div>`;
+        : (showProtagonist && vm.npcs.length === 0
+            ? ''
+            : `<div class="eg-sbar-empty-panel">${
+                vm.npcs.length > 0 && !ui.showAllNpcs
+                    ? '当前场景暂无在场角色，可切换至「全部角色」查看离场人物状态'
+                    : '等待首轮剧情同步角色状态'
+            }</div>`);
 
     // Tab 2: 人物关系
     const npcNameMap = new Map();
+    if (vm.protagonist) {
+        const pDisplayName = vm.protagonist.name || vm.protagonist.id || '';
+        if (vm.protagonist.id && pDisplayName) npcNameMap.set(vm.protagonist.id, pDisplayName);
+        if (pDisplayName) npcNameMap.set('__USER__', pDisplayName);
+    }
     for (const n of vm.npcs) {
         if (n && n.id) npcNameMap.set(n.id, n.name || n.id);
     }
@@ -380,9 +471,8 @@ export function renderStatusBarHtml(viewModel = {}, uiState = {}) {
           </div>` : ''}
         </div>
         <div class="eg-sbar-panel ${ui.activeTab === 'npcs' ? 'is-active' : ''}" data-sbar-panel="npcs" ${ui.activeTab === 'npcs' ? '' : 'hidden'}>
-          <div class="eg-sbar-npc-list">
-            ${npcCardsHtml}
-          </div>
+          ${protagonistCardHtml}
+          ${npcCardsHtml ? `<div class="eg-sbar-npc-list">${npcCardsHtml}</div>` : ''}
         </div>
         <div class="eg-sbar-panel ${ui.activeTab === 'relations' ? 'is-active' : ''}" data-sbar-panel="relations" ${ui.activeTab === 'relations' ? '' : 'hidden'}>
           ${relationsHtml}
@@ -411,13 +501,13 @@ function findActionNode(target, root) {
     if (!target) return null;
     if (typeof target.closest === 'function') {
         try {
-            const found = target.closest('[data-sbar-action]');
+            const found = target.closest('[data-sbar-action], [data-action]');
             if (found && containsNode(root, found)) return found;
         } catch { /* fall through */ }
     }
     let cur = target;
     while (cur) {
-        const action = cur.dataset?.sbarAction ?? cur.getAttribute?.('data-sbar-action');
+        const action = cur.dataset?.sbarAction ?? cur.getAttribute?.('data-sbar-action') ?? cur.dataset?.action ?? cur.getAttribute?.('data-action');
         if (action) return cur;
         if (cur === root) break;
         cur = cur.parentElement || cur.parentNode || null;
@@ -513,7 +603,7 @@ export function createStatusBarController(options = {}) {
         if (!rootEl) return;
         const actionEl = findActionNode(ev?.target, rootEl);
         if (!actionEl) return;
-        const action = readAttr(actionEl, 'sbarAction', 'data-sbar-action');
+        const action = readAttr(actionEl, 'sbarAction', 'data-sbar-action') || readAttr(actionEl, 'action', 'data-action');
         if (!action) return;
 
         if (action === 'toggle-expand') {
@@ -523,7 +613,7 @@ export function createStatusBarController(options = {}) {
             return;
         }
 
-        if (action === 'select-npc-chip') {
+        if (action === 'select-npc-chip' || action === 'select-protagonist-chip') {
             uiState.activeTab = 'npcs';
             uiState.expanded = true;
             syncVisibilityAndRender();

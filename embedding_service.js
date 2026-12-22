@@ -7,12 +7,31 @@ function redactAuth(raw) {
         .replace(/([?&]key=)[^&\s]+/gi, '$1[redacted]');
 }
 
+export function isRateLimitError(err) {
+    if (!err || typeof err !== 'object') return false;
+    if (err.status === 429 || err.code === 'RATE_LIMITED') return true;
+    const text = `${err.message || ''} ${err.rawMessage || ''} ${err.code || ''}`;
+    return /\b429\b|rate[\s_-]*limit(?:ed)?|too\s*many\s*requests|触发限流|限流/i.test(text);
+}
+
 export class EmbeddingService {
     constructor(options = {}) {
         this.getConfig = options.getConfig || (() => options.config || { mode: 'disabled' });
         this.cache = new Map();
         this.maxCacheSize = options.maxCacheSize || 600;
         this._lastWarnAt = 0;
+        const baseDelay = Number(options.retryBaseDelayMs);
+        this.retryBaseDelayMs = Number.isFinite(baseDelay) && baseDelay >= 0 ? baseDelay : 1500;
+        const maxRetries = Number(options.maxRateLimitRetries);
+        this.maxRateLimitRetries = Number.isFinite(maxRetries) && maxRetries >= 0 ? Math.floor(maxRetries) : 3;
+        const paceMs = Number(options.rateLimitPaceMs);
+        this.rateLimitPaceMs = Number.isFinite(paceMs) && paceMs >= 0 ? paceMs : 1200;
+        this.delayFn = typeof options.delayFn === 'function'
+            ? options.delayFn
+            : (ms => new Promise(resolve => setTimeout(resolve, ms)));
+        this.requestEmbeddings = typeof options.requestEmbeddings === 'function'
+            ? options.requestEmbeddings
+            : requestEmbeddings;
     }
 
     get spaceId() {
@@ -89,47 +108,103 @@ export class EmbeddingService {
         }
         const uniqueTexts = [...pending.keys()];
         const safeBatch = Math.max(1, batchSize | 0);
+        let rateLimitSeen = false;
+        const resolveRateLimitDelay = (err, attempt) => {
+            const raw = Number.isFinite(err?.retryAfterMs) && err.retryAfterMs >= 0
+                ? err.retryAfterMs
+                : (this.retryBaseDelayMs * (2 ** attempt));
+            return Math.min(60000, Math.max(0, raw));
+        };
         for (let start = 0; start < uniqueTexts.length; start += safeBatch) {
+            if (start > 0 && rateLimitSeen && this.rateLimitPaceMs > 0) {
+                await this.delayFn(this.rateLimitPaceMs);
+            }
             const chunk = uniqueTexts.slice(start, start + safeBatch);
-            try {
-                const vectors = await requestEmbeddings(config, chunk);
+            let chunkVectors = null;
+            let nonRateLimitErr = null;
+            let rateLimitErr = null;
+            for (let attempt = 0; ; attempt++) {
+                try {
+                    chunkVectors = await this.requestEmbeddings(config, chunk);
+                    rateLimitErr = null;
+                    break;
+                } catch (err) {
+                    if (isRateLimitError(err)) {
+                        rateLimitSeen = true;
+                        rateLimitErr = err;
+                        if (attempt < this.maxRateLimitRetries) {
+                            await this.delayFn(resolveRateLimitDelay(err, attempt));
+                            continue;
+                        }
+                        break;
+                    }
+                    nonRateLimitErr = err;
+                    break;
+                }
+            }
+            if (chunkVectors) {
                 for (let j = 0; j < chunk.length; j++) {
-                    const vec = vectors[j];
+                    const vec = chunkVectors[j];
                     this._cacheSet(space + '\0' + chunk[j], vec);
                     for (const idx of pending.get(chunk[j])) results[idx] = vec;
                 }
-            } catch (err) {
-                const isAuthErr = /HTTP\s+(401|403)\b/i.test(String(err?.message || ''));
-                if (isAuthErr) {
-                    if (strict) throw this._formatError(err);
-                    this._warnThrottled(err);
-                    continue;
-                }
-                for (const item of chunk) {
+                continue;
+            }
+            if (rateLimitErr) {
+                if (strict) throw this._formatError(rateLimitErr);
+                this._warnThrottled(rateLimitErr);
+                continue;
+            }
+            const err = nonRateLimitErr;
+            const isAuthErr = /HTTP\s+(401|403)\b/i.test(String(err?.message || ''));
+            if (isAuthErr) {
+                if (strict) throw this._formatError(err);
+                this._warnThrottled(err);
+                continue;
+            }
+            for (const item of chunk) {
+                let itemDone = false;
+                for (let itemAttempt = 0; ; itemAttempt++) {
                     try {
                         const input = item.length > 4000 ? item.slice(0, 4000) : item;
-                        const single = await requestEmbeddings(config, [input]);
+                        const single = await this.requestEmbeddings(config, [input]);
                         const vec = single?.[0] || null;
                         if (vec) {
                             this._cacheSet(space + '\0' + item, vec);
                             for (const idx of pending.get(item)) results[idx] = vec;
                         }
+                        itemDone = true;
+                        break;
                     } catch (itemErr) {
+                        if (isRateLimitError(itemErr)) {
+                            rateLimitSeen = true;
+                            if (itemAttempt < this.maxRateLimitRetries) {
+                                await this.delayFn(resolveRateLimitDelay(itemErr, itemAttempt));
+                                continue;
+                            }
+                            if (strict) throw this._formatError(itemErr);
+                            this._warnThrottled(itemErr);
+                            break;
+                        }
                         if (item.length > 4000) {
                             try {
-                                const truncated = await requestEmbeddings(config, [item.slice(0, 4000)]);
+                                const truncated = await this.requestEmbeddings(config, [item.slice(0, 4000)]);
                                 const vec = truncated?.[0] || null;
                                 if (vec) {
                                     this._cacheSet(space + '\0' + item, vec);
                                     for (const idx of pending.get(item)) results[idx] = vec;
-                                    continue;
+                                    itemDone = true;
+                                    break;
                                 }
                             } catch { /* fall through */ }
                         }
                         if (strict) throw this._formatError(itemErr);
                         this._warnThrottled(itemErr);
+                        itemDone = true;
+                        break;
                     }
                 }
+                if (!itemDone) break;
             }
         }
         return results;

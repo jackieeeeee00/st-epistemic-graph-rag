@@ -81,10 +81,13 @@ assert.equal(invalidQuery.status, 'invalid_rule_fallback');
 assert.doesNotThrow(() => extractQueryFloorText(hospitalFloor, { includeRegex: '/(/' }), 'bad rules never break normal generation');
 
 const configuredDescription = describeAssistantStoryBody(storyFilter);
-assert.match(configuredDescription, /STORY BODY RANGE \(configured; rules signature: v1:/);
-assert.match(configuredDescription, /include tags: story/);
-assert.match(configuredDescription, /include regex: \/车站广播/);
-assert.match(configuredDescription, /exclude tags: ta_status, ta_npc_inner/);
+assert.match(configuredDescription, /STORY BODY RANGE \(configured\):/);
+assert.doesNotMatch(configuredDescription, /rules signature:/);
+assert.match(configuredDescription, /- include tags: story/);
+assert.match(configuredDescription, /- include regex: \/车站广播/);
+assert.match(configuredDescription, /- exclude tags: ta_status, ta_npc_inner/);
+assert.doesNotMatch(configuredDescription, /- exclude regex:/);
+assert.doesNotMatch(configuredDescription, /\(none\)/);
 assert.match(configuredDescription, /Only events explicitly narrated as actually happening inside that story body are evidence/);
 assert.match(configuredDescription, /mere mentions of a person\/place\/object are context only/);
 assert.match(configuredDescription, /emit exactly one <ta_graph_delta> block in the same reply/);
@@ -229,10 +232,13 @@ const liveChat = context.chat.map(row => ({ ...row }));
 await interceptor(liveChat, 8192, () => {}, 'normal');
 const scopedBuild = prompts.get('epistemic_graph_rag_build') || '';
 assert.match(scopedBuild, /<ta_graph_delta>/);
-assert.match(scopedBuild, /STORY BODY RANGE \(configured; rules signature: v1:/);
-assert.match(scopedBuild, /include tags: story/);
-assert.match(scopedBuild, /include regex: \/车站广播/);
-assert.match(scopedBuild, /exclude tags: ta_status, ta_npc_inner/);
+assert.match(scopedBuild, /STORY BODY RANGE \(configured\):/);
+assert.doesNotMatch(scopedBuild, /rules signature:/);
+assert.match(scopedBuild, /- include tags: story/);
+assert.match(scopedBuild, /- include regex: \/车站广播/);
+assert.match(scopedBuild, /- exclude tags: ta_status, ta_npc_inner/);
+assert.doesNotMatch(scopedBuild, /- exclude regex:/);
+assert.doesNotMatch(scopedBuild, /\(none\)/);
 assert.match(scopedBuild, /Only events explicitly narrated as actually happening inside that story body are evidence/);
 assert.match(scopedBuild, /Choice or option menus/);
 assert.match(scopedBuild, /emit exactly one <ta_graph_delta> block in the same reply/);
@@ -312,7 +318,8 @@ assert.match(prompts.get('epistemic_graph_rag_build') || '', /Choice or option m
 /* Panel copy delegates to the same live scope description. */
 const copiedRules = sandbox.buildGraphRulesText(settings['st-epistemic-graph-rag']);
 assert.match(copiedRules, /<ta_graph_delta>/);
-assert.match(copiedRules, /STORY BODY RANGE \(configured; rules signature: v1:/);
+assert.match(copiedRules, /STORY BODY RANGE \(configured\):/);
+assert.doesNotMatch(copiedRules, /rules signature:/);
 
 /* A broken custom rule still yields a build prompt and a legacy query fallback. */
 settings['st-epistemic-graph-rag'].includeRegex = '/(/';

@@ -27,6 +27,7 @@ function cloneEventForBackup(ev) {
         ...ev,
         ...(Array.isArray(ev.participants) ? { participants: [...ev.participants] } : {}),
         ...(Array.isArray(ev.userMsgPresent) ? { userMsgPresent: [...ev.userMsgPresent] } : {}),
+        ...(Array.isArray(ev.earlierParticipants) ? { earlierParticipants: [...ev.earlierParticipants] } : {}),
         ...(ev.statusDelta && typeof ev.statusDelta === 'object'
             ? {
                 statusDelta: Object.fromEntries(

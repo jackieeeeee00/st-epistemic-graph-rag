@@ -14,6 +14,26 @@ function isRateLimitError(err) {
     return err?.status === 429 || /\b429\b|rate\s*limit|too\s*many\s*requests|限流/i.test(msg);
 }
 
+function isEmptyOutputError(err) {
+    if (err?.code === 'EMPTY_OUTPUT') return true;
+    const text = `${err?.message || ''} ${err?.rawMessage || ''}`;
+    return /no message generated|candidate\s+text\s+empty|empty\s+candidate|no\s+candidates?|未返回文本|未生成文本|返回为空/i.test(text);
+}
+
+function isTransientGatewayError(err) {
+    if ([502, 503, 504].includes(Number(err?.status))) return true;
+    const text = `${err?.message || ''} ${err?.rawMessage || ''}`;
+    return /\b(502|503|504)\b|bad gateway|service unavailable|gateway time-?out/i.test(text);
+}
+
+function isNonRetryableError(err, signal) {
+    if (signal?.aborted || err?.name === 'AbortError') return true;
+    if ([400, 401, 403].includes(Number(err?.status))) return true;
+    if (err?.code === 'MODEL_REFUSAL') return true;
+    const text = `${err?.message || ''} ${err?.rawMessage || ''}`;
+    return /\bHTTP\s*(400|401|403)\b|MODEL_REFUSAL/i.test(text);
+}
+
 function sleepWithSignal(ms, signal) {
     if (signal?.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'));
     return new Promise((resolve, reject) => {
@@ -29,20 +49,80 @@ function sleepWithSignal(ms, signal) {
     });
 }
 
-async function requestWithBackoff(fn, signal, maxRetries = 3) {
-    let attempt = 0;
+export async function requestWithBackoff(fn, {
+    signal = null,
+    maxRetries = 3,
+    supportsKernelFallback = false,
+    baseDelayMs = 1500,
+    emptyDelayMs = 300,
+    gatewayDelayMs = 500,
+    delayFn = null,
+    onRateLimit = null
+} = {}) {
+    let rateLimitAttempt = 0;
+    let extraRecoveryAttempt = 0;
+    const maxExtraRecovery = 2;
+    let bypassTransAmFetch = true;
+    let triedKernelFallback = false;
+    let justSwitchedToKernel = false;
+    const wait = typeof delayFn === 'function'
+        ? async (ms) => {
+            if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+            await delayFn(ms);
+            if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+        }
+        : (ms) => sleepWithSignal(ms, signal);
+
     while (true) {
         if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
         try {
-            return await fn();
+            return await fn({ bypassTransAmFetch });
         } catch (err) {
-            if (signal?.aborted || err?.name === 'AbortError') throw err;
-            if (isRateLimitError(err) && attempt < maxRetries) {
-                const delayMs = 1500 * Math.pow(2, attempt);
-                attempt++;
-                await sleepWithSignal(delayMs, signal);
+            if (isNonRetryableError(err, signal)) throw err;
+
+            if (isRateLimitError(err)) {
+                try { onRateLimit?.(err); } catch { /* ignore */ }
+                if (rateLimitAttempt < maxRetries) {
+                    const rawDelay = Number.isFinite(err?.retryAfterMs) && err.retryAfterMs >= 0
+                        ? err.retryAfterMs
+                        : (baseDelayMs * Math.pow(2, rateLimitAttempt));
+                    const delayMs = Math.min(60000, Math.max(0, rawDelay));
+                    rateLimitAttempt++;
+                    justSwitchedToKernel = false;
+                    await wait(delayMs);
+                    continue;
+                }
+            }
+
+            if (isEmptyOutputError(err)) {
+                if (supportsKernelFallback && !triedKernelFallback) {
+                    triedKernelFallback = true;
+                    bypassTransAmFetch = false;
+                    justSwitchedToKernel = true;
+                    extraRecoveryAttempt++;
+                    await wait(emptyDelayMs);
+                    continue;
+                }
+                if (extraRecoveryAttempt < maxExtraRecovery) {
+                    extraRecoveryAttempt++;
+                    justSwitchedToKernel = false;
+                    await wait(emptyDelayMs);
+                    continue;
+                }
+                throw err;
+            }
+
+            if (isTransientGatewayError(err) && extraRecoveryAttempt < maxExtraRecovery) {
+                extraRecoveryAttempt++;
+                if (justSwitchedToKernel) {
+                    bypassTransAmFetch = true;
+                    justSwitchedToKernel = false;
+                    extraRecoveryAttempt = maxExtraRecovery;
+                }
+                await wait(gatewayDelayMs);
                 continue;
             }
+
             throw err;
         }
     }
@@ -52,16 +132,21 @@ export async function runBatchEpisodeConsolidation({
     graph,
     visibleFullFloors = null,
     currentMsgId = Infinity,
+    includeCooldown = false,
     providerSettings = { mode: 'tavern' },
     ctx = {},
     onProgress = null,
-    signal = null
+    signal = null,
+    timeoutMs = 600000,
+    rateLimitPaceMs = 1200,
+    delayFn = null,
+    retryOptions = {}
 } = {}) {
     if (!graph || typeof graph.findPendingConsolidationGroups !== 'function') {
         throw new Error('图谱实例不支持大事件合并');
     }
 
-    const groups = graph.findPendingConsolidationGroups({ visibleFullFloors, currentMsgId });
+    const groups = graph.findPendingConsolidationGroups({ visibleFullFloors, currentMsgId, includeCooldown });
     if (!groups.length) {
         return { totalGroups: 0, consolidatedCount: 0, foldedFactsCount: 0, skippedCount: 0, errors: [] };
     }
@@ -71,9 +156,20 @@ export async function runBatchEpisodeConsolidation({
     let skippedCount = 0;
     const errors = [];
     const createdEpisodes = [];
+    let rateLimitSeen = false;
+    const paceWait = typeof delayFn === 'function'
+        ? async (ms) => {
+            if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+            await delayFn(ms);
+            if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+        }
+        : (ms) => sleepWithSignal(ms, signal);
 
     for (let i = 0; i < groups.length; i++) {
         if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+        if (i > 0 && rateLimitSeen && rateLimitPaceMs > 0) {
+            await paceWait(rateLimitPaceMs);
+        }
         const group = groups[i];
         onProgress?.({
             current: i + 1,
@@ -105,15 +201,23 @@ export async function runBatchEpisodeConsolidation({
                     customSystemPrefix: providerSettings?.customSystemPrefix
                 })
                 : CONSOLIDATION_SYSTEM_PROMPT;
+            const mode = providerSettings?.mode || 'tavern';
+            const supportsKernelFallback = mode === 'tavern' || mode === 'profile';
             const rawText = await requestWithBackoff(
-                () => generateSummary(providerSettings, {
+                ({ bypassTransAmFetch }) => generateSummary(providerSettings, {
                     systemPrompt,
                     prompt,
-                    responseLength: 600,
-                    timeoutMs: 60000,
-                    signal
+                    timeoutMs,
+                    signal,
+                    bypassTransAmFetch
                 }, ctx),
-                signal
+                {
+                    signal,
+                    supportsKernelFallback,
+                    ...(delayFn ? { delayFn } : {}),
+                    onRateLimit: () => { rateLimitSeen = true; },
+                    ...retryOptions
+                }
             );
             const parsed = extractLastJsonPayload(rawText);
             if (!parsed || typeof parsed !== 'object' || typeof parsed.summary !== 'string') {

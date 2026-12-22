@@ -689,6 +689,19 @@
   border-color: rgba(224,124,156,0.3);
   border-color: color-mix(in srgb, var(--eg-acc) 30%, transparent);
 }
+.eg-npc-protagonist {
+  border-color: color-mix(in srgb, var(--hr-green, #48a68b) 36%, var(--eg-border));
+  background: color-mix(in srgb, var(--hr-green, #48a68b) 9%, transparent);
+  margin: 4px 0;
+}
+.eg-npc-protagonist:hover {
+  background: color-mix(in srgb, var(--hr-green, #48a68b) 16%, transparent);
+  border-color: color-mix(in srgb, var(--hr-green, #48a68b) 56%, var(--eg-border));
+}
+.eg-npc-protagonist.active {
+  background: color-mix(in srgb, var(--hr-green, #48a68b) 20%, transparent);
+  border-color: var(--eg-ok, var(--hr-green, #48a68b));
+}
 
 .eg-npc-avatar {
   width: 32px;
@@ -708,6 +721,10 @@
   background: rgba(224,124,156,0.15);
   background: color-mix(in srgb, var(--eg-acc) 15%, transparent);
   color: var(--eg-acc);
+}
+.eg-npc-avatar.is-protagonist {
+  background: color-mix(in srgb, var(--hr-green, #48a68b) 20%, transparent);
+  color: var(--eg-fg);
 }
 .eg-online-dot {
   position: absolute;
@@ -839,8 +856,48 @@
   .eg-memory-workbench.is-mobile-header-collapsed .eg-mobile-quick-strip,
   .eg-memory-workbench.is-mobile-header-collapsed .eg-workbench-head,
   .eg-memory-workbench.is-mobile-header-collapsed [data-wb="metaEditorHolder"],
-  .eg-memory-workbench.is-mobile-header-collapsed .eg-wb-tools-row {
+  .eg-memory-workbench.is-mobile-header-collapsed .eg-wb-tools-row,
+  .eg-memory-workbench.is-mobile-header-collapsed .eg-action-banner[data-wb],
+  .eg-panel-modal.is-mobile-header-collapsed .eg-action-banner[data-wb] {
     display: none !important;
+  }
+  .eg-panel-modal.is-mobile-header-collapsed .eg-modal-header {
+    padding: 6px 12px 0;
+    gap: 4px;
+  }
+  .eg-panel-modal.is-mobile-header-collapsed .eg-brand-block {
+    align-items: center;
+    gap: 8px;
+  }
+  .eg-panel-modal.is-mobile-header-collapsed .eg-haro-btn {
+    width: 28px;
+    height: 28px;
+    border-radius: 8px;
+  }
+  .eg-panel-modal.is-mobile-header-collapsed .eg-haro-btn img {
+    width: 18px;
+    height: 18px;
+  }
+  .eg-panel-modal.is-mobile-header-collapsed .eg-brand-eyebrow,
+  .eg-panel-modal.is-mobile-header-collapsed .eg-brand-kicker,
+  .eg-panel-modal.is-mobile-header-collapsed .eg-brand-sub,
+  .eg-panel-modal.is-mobile-header-collapsed .eg-brand-title-row .eg-ver-pill {
+    display: none !important;
+  }
+  .eg-panel-modal.is-mobile-header-collapsed .eg-brand-title-row {
+    margin: 0;
+  }
+  .eg-panel-modal.is-mobile-header-collapsed .eg-brand-title {
+    font-size: 14px;
+    line-height: 28px;
+    white-space: nowrap;
+  }
+  .eg-panel-modal.is-mobile-header-collapsed .eg-header-right {
+    margin-top: 2px;
+  }
+  .eg-panel-modal.is-mobile-header-collapsed .eg-main-tab {
+    padding: 4px 8px 6px;
+    font-size: 12px;
   }
 }
 
@@ -885,6 +942,17 @@
   background: color-mix(in srgb, var(--eg-acc) 15%, transparent);
   border-color: var(--eg-acc);
   color: var(--eg-acc);
+}
+.eg-quick-chip--protagonist {
+  border-color: color-mix(in srgb, var(--hr-green, #48a68b) 45%, var(--eg-border));
+  background: color-mix(in srgb, var(--hr-green, #48a68b) 12%, transparent);
+  color: var(--eg-fg);
+}
+.eg-quick-chip--protagonist.active {
+  border-color: var(--eg-ok, var(--hr-green, #48a68b));
+  background: color-mix(in srgb, var(--hr-green, #48a68b) 22%, transparent);
+  color: var(--eg-fg);
+  font-weight: 600;
 }
 
 /* Action Banner */
@@ -1296,6 +1364,31 @@ button.eg-knower-tag:hover,
   background: color-mix(in srgb, var(--eg-acc) 22%, transparent);
   color: var(--eg-acc);
   font-weight: 500;
+}
+.eg-knower-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--eg-border);
+  background: color-mix(in srgb, var(--eg-fg) 8%, transparent);
+  color: var(--eg-fg);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+.eg-knower-chip--solo {
+  border-color: color-mix(in srgb, var(--hr-green, #48a68b) 50%, var(--eg-border));
+  background: color-mix(in srgb, var(--hr-green, #48a68b) 16%, transparent);
+  color: var(--eg-fg);
+}
+.eg-knower-chip--orphan {
+  border-color: color-mix(in srgb, var(--eg-fg) 26%, var(--eg-border));
+  background: color-mix(in srgb, var(--eg-fg) 9%, transparent);
+  color: color-mix(in srgb, var(--eg-fg) 80%, transparent);
 }
 
 /* Tabs 2 & 3: Ops & Settings */
@@ -2391,6 +2484,18 @@ button.eg-knower-tag:hover,
   background: color-mix(in srgb, var(--eg-warn) 14%, transparent);
 }
 
+.eg-sbar-chip--protagonist {
+  border-color: color-mix(in srgb, var(--eg-ok) 55%, var(--eg-border));
+  background: color-mix(in srgb, var(--eg-ok) 18%, transparent);
+  color: var(--eg-fg);
+  font-weight: 600;
+}
+
+.eg-sbar-chip--protagonist:hover {
+  background: color-mix(in srgb, var(--eg-ok) 28%, transparent);
+  border-color: var(--eg-ok);
+}
+
 .eg-sbar-chip-phone {
   font-size: 11px;
   line-height: 1;
@@ -2545,6 +2650,15 @@ button.eg-knower-tag:hover,
   opacity: 0.84;
 }
 
+.eg-sbar-protagonist-card {
+  border-color: color-mix(in srgb, var(--eg-ok) 48%, var(--eg-border));
+  background: color-mix(in srgb, var(--eg-ok) 9%, color-mix(in srgb, var(--eg-fg) 3%, transparent));
+}
+
+.eg-sbar-protagonist-card + .eg-sbar-npc-list {
+  margin-top: 8px;
+}
+
 .eg-sbar-card-head {
   display: flex;
   align-items: center;
@@ -2671,6 +2785,49 @@ button.eg-knower-tag:hover,
   font-weight: 600;
   background: color-mix(in srgb, var(--eg-warn) 22%, transparent);
   color: var(--eg-warn);
+}
+
+.eg-sbar-badge--protagonist {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  border-color: color-mix(in srgb, var(--eg-ok) 52%, var(--eg-border));
+  background: color-mix(in srgb, var(--eg-ok) 18%, transparent);
+  color: var(--eg-fg);
+}
+
+.eg-sbar-field-tag {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  white-space: nowrap;
+  margin-left: 4px;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1.5;
+}
+
+.eg-sbar-field-tag--inherited {
+  border: 1px solid color-mix(in srgb, var(--eg-fg) 24%, var(--eg-border));
+  background: color-mix(in srgb, var(--eg-fg) 9%, transparent);
+  color: color-mix(in srgb, var(--eg-fg) 84%, transparent);
+}
+
+.eg-sbar-protagonist-hint {
+  padding: 5px 8px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: color-mix(in srgb, var(--eg-fg) 80%, transparent);
+  background: color-mix(in srgb, var(--eg-fg) 6%, transparent);
+  opacity: 1;
+  word-break: break-word;
+  overflow-wrap: anywhere;
 }
 
 .eg-sbar-fields,
@@ -3035,6 +3192,16 @@ button.eg-knower-tag:hover,
   }
 
   .eg-sbar-card-btn {
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .eg-sbar-protagonist-card .eg-sbar-field-row {
+    flex-wrap: wrap;
+  }
+
+  .eg-sbar-badge--protagonist,
+  .eg-sbar-field-tag--inherited {
     white-space: nowrap;
     flex-shrink: 0;
   }

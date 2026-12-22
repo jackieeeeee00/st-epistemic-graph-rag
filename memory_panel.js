@@ -170,12 +170,51 @@ function baseUrlPlaceholder(apiFormat) {
     return 'https://api.example.com/v1 或 https://generativelanguage.googleapis.com/v1beta';
 }
 
-function apiFields(kind, title, config = {}) {
+function describeApiKeyState(keyState) {
+    if (keyState?.persisted) {
+        return {
+            text: '✓ 已保存在本机浏览器（重开不丢失）',
+            color: 'var(--egm-ok, #2e9f52)',
+            placeholder: '留空则继续使用已保存的密钥'
+        };
+    }
+    if (keyState?.hasKey) {
+        return {
+            text: '⚠ 仅当前页面有效（关闭浏览器会清空）',
+            color: 'var(--egm-warn, #d98218)',
+            placeholder: '留空则继续使用已保存的密钥'
+        };
+    }
+    return {
+        text: '未保存密钥',
+        color: 'var(--SmartThemeQuoteColor, #888)',
+        placeholder: '请粘贴 API Key'
+    };
+}
+
+function syncApiKeyStateUi(section, keyState) {
+    if (!section) return;
+    const keyStateBadge = section.querySelector('[data-key-state]');
+    const apiKeyInput = section.querySelector('[data-field="apiKey"]');
+    const info = describeApiKeyState(keyState);
+    if (keyStateBadge) {
+        keyStateBadge.textContent = info.text;
+        if (!keyStateBadge.style) keyStateBadge.style = {};
+        keyStateBadge.style.color = info.color;
+    }
+    if (apiKeyInput) {
+        apiKeyInput.placeholder = info.placeholder;
+    }
+}
+
+function apiFields(kind, title, config = {}, keyState = undefined) {
     const vector = kind === 'vector';
     const mode = config.mode || (vector ? 'disabled' : 'tavern');
     const apiFormat = ['auto', 'openai', 'google'].includes(config.apiFormat) ? config.apiFormat : 'auto';
     const profiles = kind === 'summary' ? (actions?.getState?.().profiles || []) : [];
-    const rememberSession = config.rememberSession === true;
+    const rememberSession = config.rememberSession !== false;
+    const resolvedKeyState = keyState ?? actions?.getState?.()?.apiKeyState?.[kind];
+    const keyInfo = describeApiKeyState(resolvedKeyState);
     return `<section class="egm-api" data-api="${kind}">
       <div class="egm-api-head">
         <h4>${title}</h4>
@@ -215,9 +254,15 @@ function apiFields(kind, title, config = {}) {
           <select class="text_pole egm-fetched-models" data-field="fetchedModel" aria-label="选择已拉取的模型" hidden></select>
           <div class="egm-models-status" data-state="models-status" aria-live="polite"></div>
         </div>
-        <label class="egm-field"><span>API Key</span><input class="text_pole" data-field="apiKey" type="password" value="" autocomplete="new-password" placeholder="留空则保留此地址已保存的密钥"></label>
+        <div class="egm-field">
+          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom: 4px;">
+            <span>API Key</span>
+            <span class="egm-key-state" data-key-state="${kind}" style="font-size:12px;color:${keyInfo.color};">${escapeHtml(keyInfo.text)}</span>
+          </div>
+          <input class="text_pole" data-field="apiKey" type="password" value="" autocomplete="new-password" placeholder="${escapeHtml(keyInfo.placeholder)}">
+        </div>
         <div class="egm-api-checks">
-          <label class="egm-checkbox-inline"><input type="checkbox" data-field="rememberSession" ${rememberSession ? 'checked' : ''}> 仅当前标签页记住 Key（关页即焚）</label>
+          <label class="egm-checkbox-inline"><input type="checkbox" data-field="rememberSession" ${rememberSession ? 'checked' : ''}> 本机浏览器记住 Key（关浏览器不丢失）</label>
           <label class="egm-checkbox-inline"><input type="checkbox" data-field="clearKey"> 清除已保存密钥</label>
         </div>
         <div class="egm-actions egm-api-actions">
@@ -266,10 +311,10 @@ function panelHtml(state = {}) {
     const pluginHiddenCount = Number(inspector.pluginHiddenCount) || 0;
     const timelineLabel = inspector.timeAnchor?.currentLabel ? ` · 时间轴：${escapeHtml(inspector.timeAnchor.currentLabel)}` : '';
     const chatLabel = inspector.chatId || state.chatName || (state.hasChat ? '当前聊天' : '未打开聊天');
-    const version = "v0.8.11";
+    const version = "v0.8.12";
     
     return `
-  <div id="${ROOT_ID}" class="eg-panel-modal">
+  <div id="${ROOT_ID}" class="eg-panel-modal${mobileHeaderCollapsed ? ' is-mobile-header-collapsed' : ''}">
     <!-- 顶栏 -->
     <header class="eg-modal-header">
       <div class="eg-brand-block">
@@ -360,7 +405,10 @@ function memoriesTabHtml(state = {}) {
           
           <div class="eg-action-banner hidden" data-wb="consolidateBanner">
              <div class="eg-action-banner-text" data-state="consolidateBannerText">待合并提示</div>
-             <button class="eg-btn eg-btn-accent" type="button" data-action="runEpisodeConsolidation">一键合并整理</button>
+             <div style="display:flex;gap:6px;align-items:center;flex-shrink:0;">
+                <button class="eg-btn eg-btn-ghost eg-btn-sm" type="button" data-action="resetConsolidationCooldown" data-wb="resetCooldownBannerBtn" style="white-space:nowrap;" hidden>解除冷却</button>
+                <button class="eg-btn eg-btn-accent" type="button" data-action="runEpisodeConsolidation" style="white-space:nowrap;">一键合并整理</button>
+             </div>
           </div>
 
           <div class="eg-workbench-head">
@@ -452,6 +500,10 @@ function backfillTabHtml(state = {}) {
     const backfillBatchTokens = Number.isFinite(rawBatchTokens) && rawBatchTokens > 0
         ? Math.min(200000, Math.max(1500, Math.round(rawBatchTokens)))
         : 0;
+    const rawTimeoutSec = s.summaryTimeoutSec === '' || s.summaryTimeoutSec === null || s.summaryTimeoutSec === undefined ? 600 : Number(s.summaryTimeoutSec);
+    const summaryTimeoutSec = Number.isFinite(rawTimeoutSec) && rawTimeoutSec >= 0
+        ? (rawTimeoutSec === 0 ? 0 : Math.max(10, Math.min(3600, Math.round(rawTimeoutSec))))
+        : 600;
     const vectorEnabled = (state.vectorApi?.mode || 'disabled') !== 'disabled';
     const coveredFloorCount = Number(inspector.coveredFloorCount) || 0;
     const pluginHiddenCount = Number(inspector.pluginHiddenCount) || 0;
@@ -474,13 +526,19 @@ function backfillTabHtml(state = {}) {
               <span class="eg-badge eg-badge-ep" data-state="consolidationPreviewBadge" data-role="consolidationPreviewBadge" ${initGroups > 0 ? '' : 'hidden'}>${initGroups > 0 ? `${initGroups} 组 · ${initFacts} 条` : '无待合并'}</span>
             </h3>
             <p>按「离开近期 ${recentWindow} 楼窗口 + 同场景同知情满 4 条细碎事实」自动归桶蒸馏为大事件；已标 ⭐ 核心记忆自动常驻不参与压缩。</p>
-            <div class="eg-hint-text" data-state="consolidationPreview" data-role="consolidationPreview" style="font-size:12px;opacity:.82;">
+            <div style="font-size:12px;opacity:.88;margin-bottom:8px;line-height:1.5;">
+              <div>• <strong>保留最近 <span data-state="recentWindow">${recentWindow}</span> 楼原文（防隐藏/合并窗口）</strong>：仅保护近期鲜活原文不被隐藏，也不被提前压缩成大事件；</div>
+              <div>• <strong>每轮实时入库</strong>：每回合正常聊天均自动记录新原子记忆，不受保留原文楼数限制；</div>
+              <div>• <strong>大事件自动合并</strong>：超窗且同场景同知情满 4 条细碎事实时自动归桶。<strong>切换场景换人后旧场景桶不会随正文自动触发</strong>，主模型连续 2 轮跳过会暂入冷却，均可在此一键合并。</div>
+            </div>
+            <div class="eg-hint-text" data-state="consolidationPreview" data-role="consolidationPreview" style="font-size:12px;opacity:.82;margin-bottom:8px;">
               ${initGroups > 0
                   ? `检测到 ${initGroups} 个待整理场景桶（共 ${initFacts} 条细碎事实），可压缩为高密度大事件总览`
                   : '暂无待合并的同场景连续旧事件（满 4 条同场景同知情记忆自动可合并）'}
             </div>
             <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:4px;">
               <button class="eg-btn eg-btn-accent" type="button" data-action="runEpisodeConsolidation" ${!state.hasChat || state.running ? 'disabled' : ''}>立即合并整理旧事件</button>
+              <button class="eg-btn eg-btn-ghost" type="button" data-action="resetConsolidationCooldown" data-wb="resetCooldownCardBtn" hidden>解除冷却</button>
             </div>
           </div>
 
@@ -543,6 +601,11 @@ function backfillTabHtml(state = {}) {
             <span>单批输入 Token 预算（0 = 自动）</span>
             <input class="eg-text-pole" type="number" min="0" max="200000" step="1000" data-config-field="backfillBatchTokens" value="${escapeHtml(backfillBatchTokens)}" placeholder="0 = 自动（大模型最高 100000）">
             <div class="eg-toggle-sub">填 0 按模型自动分批（主流大模型默认最高 10 万 tokens），也可手动输入 1500～200000；遇截断或限流会自动二分拆小重试。</div>
+          </div>
+          <div class="eg-field">
+            <span>单次请求超时（秒）</span>
+            <input class="eg-text-pole" type="number" min="0" max="3600" step="30" data-config-field="summaryTimeoutSec" value="${escapeHtml(summaryTimeoutSec)}" placeholder="600（填 0 不限制）">
+            <div class="eg-toggle-sub">默认 600 秒（10 分钟），适配 4C 等慢思考模型；填 0 表示不限制（可随时点停止中断）。同时作用于历史提取与合并整理旧事件。</div>
           </div>
           <div class="eg-ops-grid">
             <div class="eg-field" style="margin-bottom:0;">
@@ -618,8 +681,8 @@ function settingsTabHtml(state = {}) {
         <div class="eg-panel-card eg-card" style="margin-bottom:16px;">
           <h3>🔌 摘要与增强接口</h3>
           <div class="egm-apis">
-            ${apiFields('summary', '回填总结接口', state.summaryApi)}
-            ${apiFields('vector', '同义词向量增强', state.vectorApi)}
+            ${apiFields('summary', '回填总结接口', state.summaryApi, state.apiKeyState?.summary)}
+            ${apiFields('vector', '同义词向量增强', state.vectorApi, state.apiKeyState?.vector)}
           </div>
         </div>
 
@@ -734,6 +797,10 @@ function updateApiVisibility(section) {
     const apiFormat = section.querySelector('[data-field="apiFormat"]')?.value || 'auto';
     const baseUrlInput = section.querySelector('[data-field="baseUrl"]');
     if (baseUrlInput) baseUrlInput.placeholder = baseUrlPlaceholder(apiFormat);
+
+    const kind = section.dataset?.api || section.querySelector('[data-key-state]')?.dataset?.keyState;
+    syncApiKeyStateUi(section, kind ? actions?.getState?.()?.apiKeyState?.[kind] : undefined);
+
     const test = section.querySelector('[data-action="test"]');
     if (test) test.disabled = mode === 'disabled';
 }
@@ -760,6 +827,29 @@ let npcSearchQuery = '';
 let npcSortMode = 'active'; // active, count, name
 let bgCollapsed = false;
 let mobileHeaderCollapsed = false;
+
+const STORAGE_KEY_MOBILE_HEADER_COLLAPSED = 'epistemic_graph_mobile_header_collapsed';
+
+function getSavedMobileHeaderCollapsed() {
+    try {
+        if (typeof localStorage !== 'undefined' && localStorage?.getItem) {
+            return localStorage.getItem(STORAGE_KEY_MOBILE_HEADER_COLLAPSED) === '1';
+        }
+    } catch { /* ignore */ }
+    return false;
+}
+
+function setSavedMobileHeaderCollapsed(val) {
+    try {
+        if (typeof localStorage !== 'undefined' && localStorage?.setItem) {
+            localStorage.setItem(STORAGE_KEY_MOBILE_HEADER_COLLAPSED, val ? '1' : '0');
+        }
+    } catch { /* ignore */ }
+}
+
+try {
+    mobileHeaderCollapsed = getSavedMobileHeaderCollapsed();
+} catch { /* ignore */ }
 
 function collectWorkbenchNpcs(npcs, inspector) {
     const activeRaw = Array.isArray(npcs) ? npcs : [];
@@ -883,11 +973,32 @@ function renderNpcLists(panel, state, npcs, inspector) {
       return block;
     };
 
+    const protagonist = inspector?.protagonist && typeof inspector.protagonist.name === 'string' && inspector.protagonist.name.trim()
+        ? inspector.protagonist
+        : null;
+
     let html = '';
     if (!q) {
-      const allCore = hasInspectedItems
-          ? (uniqueCoreFactIds.size + fallbackCoreSum)
-          : list.reduce((s, a) => s + a.coreCount, 0);
+      const allInspected = typeof actions?.inspectAllFacts === 'function' ? actions.inspectAllFacts() : null;
+      const allInspectedItems = Array.isArray(allInspected?.items) ? allInspected.items : null;
+      let allCore = 0;
+      let allTotal = null;
+      if (allInspectedItems) {
+        allTotal = Number.isFinite(Number(allInspected?.totalCount)) ? Number(allInspected.totalCount) : allInspectedItems.length;
+        const allCoreIds = new Set();
+        let allCoreFallback = 0;
+        for (const m of allInspectedItems) {
+          if (m?.isCore) {
+            if (m.factId) allCoreIds.add(m.factId);
+            else allCoreFallback++;
+          }
+        }
+        allCore = allCoreIds.size + allCoreFallback;
+      } else {
+        allCore = hasInspectedItems
+            ? (uniqueCoreFactIds.size + fallbackCoreSum)
+            : list.reduce((s, a) => s + a.coreCount, 0);
+      }
       html += `
         <button type="button" class="eg-npc-row ${selectedNpcId === '__ALL__' ? 'active' : ''}" data-action="selectNpc" data-npc-id="__ALL__">
           <div class="eg-npc-avatar is-all">🧭</div>
@@ -896,10 +1007,34 @@ function renderNpcLists(panel, state, npcs, inspector) {
             <div class="eg-npc-sub-line">全局检索 · 跨视角查核心与事件</div>
           </div>
           <div class="eg-npc-metrics">
+            ${allTotal !== null ? `<span class="eg-count-pill">${allTotal}</span>` : ''}
             ${allCore ? `<span class="eg-core-mini">⭐${allCore}</span>` : ''}
           </div>
         </button>
       `;
+    }
+
+    if (protagonist) {
+      const pName = protagonist.name.trim();
+      const matchesProtagonist = !q || pName.toLowerCase().includes(q) || '主角'.includes(q) || '主角视角'.includes(q);
+      if (matchesProtagonist) {
+        const pFactCount = Number(protagonist.factCount) || 0;
+        const pSoloCount = Number(protagonist.soloCount) || 0;
+        const pCoreCount = Number(protagonist.coreCount) || 0;
+        html += `
+          <button type="button" class="eg-npc-row eg-npc-item eg-npc-protagonist ${selectedNpcId === '__USER__' ? 'active' : ''}" data-action="selectNpc" data-npc-id="__USER__">
+            <div class="eg-npc-avatar is-protagonist">${escapeHtml(pName.slice(0, 1))}</div>
+            <div class="eg-npc-info">
+              <div class="eg-npc-name-line"><span class="eg-npc-name-text">🧑 主角视角 · ${escapeHtml(pName)}</span></div>
+              <div class="eg-npc-sub-line">主角经历与独行记忆${pSoloCount > 0 ? ` · 独行 ${pSoloCount} 条` : ''}</div>
+            </div>
+            <div class="eg-npc-metrics">
+              <span class="eg-count-pill">${pFactCount}</span>
+              ${pCoreCount > 0 ? `<span class="eg-core-mini">⭐${pCoreCount}</span>` : ''}
+            </div>
+          </button>
+        `;
+      }
     }
 
     if (q || npcSortMode !== 'active') {
@@ -919,9 +1054,12 @@ function renderNpcLists(panel, state, npcs, inspector) {
     const quickStrip = panel.querySelector('[data-wb="mobileQuickStrip"]');
     if (quickStrip) {
       const activeNpcs = list.filter(n => n.group === 'active').slice(0,5);
+      const protagonistQuickChip = protagonist
+        ? `<button type="button" class="eg-quick-chip eg-quick-chip--protagonist ${selectedNpcId === '__USER__' ? 'active' : ''}" data-action="selectNpc" data-npc-id="__USER__">🧑 ${escapeHtml(protagonist.name.trim())} (${Number(protagonist.factCount) || 0})</button>`
+        : '';
       quickStrip.innerHTML = `
         <button type="button" class="eg-quick-chip ${selectedNpcId === '__ALL__' ? 'active' : ''}" data-action="selectNpc" data-npc-id="__ALL__">🧭 全部</button>
-      ` + activeNpcs.map(n => `<button type="button" class="eg-quick-chip ${selectedNpcId === n.id ? 'active' : ''}" data-action="selectNpc" data-npc-id="${escapeHtml(n.id)}">${escapeHtml(n.name)} (${n.count})</button>`).join('');
+      ` + protagonistQuickChip + activeNpcs.map(n => `<button type="button" class="eg-quick-chip ${selectedNpcId === n.id ? 'active' : ''}" data-action="selectNpc" data-npc-id="${escapeHtml(n.id)}">${escapeHtml(n.name)} (${n.count})</button>`).join('');
     }
     
     // Labels
@@ -930,6 +1068,7 @@ function renderNpcLists(panel, state, npcs, inspector) {
     const mLabel = panel.querySelector('[data-wb="mobilePickerLabel"]');
     if (mLabel) {
       if (selectedNpcId === '__ALL__') mLabel.textContent = `🧭 全部角色时间线（${list.length}人）`;
+      else if (selectedNpcId === '__USER__' && protagonist) mLabel.textContent = `🧑 主角视角 · ${protagonist.name.trim()}（${Number(protagonist.factCount) || 0}条记忆）`;
       else {
         const curr = list.find(n=>n.id===selectedNpcId);
         if(curr) mLabel.textContent = `👤 ${curr.name}（${curr.count}条记忆）`;
@@ -942,8 +1081,11 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
     if (!panel) return;
     syncSearchClearButtons(panel);
     const workbench = panel.querySelector('.eg-memory-workbench');
-    if (workbench) {
+    if (workbench?.classList) {
         workbench.classList.toggle('is-mobile-header-collapsed', mobileHeaderCollapsed);
+    }
+    if (panel?.classList) {
+        panel.classList.toggle('is-mobile-header-collapsed', mobileHeaderCollapsed);
     }
     const mobileCollapseBtn = panel.querySelector('[data-action="toggleMobileHeaderCollapse"]');
     if (mobileCollapseBtn) {
@@ -955,8 +1097,14 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
     const npcs = Array.isArray(inspector.npcs) ? inspector.npcs : [];
     const allNpcs = collectWorkbenchNpcs(npcs, inspector);
     const activeOnlyNpcs = allNpcs.filter(n => !n.isArchived);
+    const protagonist = inspector?.protagonist && typeof inspector.protagonist.name === 'string' && inspector.protagonist.name.trim()
+        ? inspector.protagonist
+        : null;
     
-    if (!selectedNpcId || (!allNpcs.some(n => n.id === selectedNpcId) && selectedNpcId !== '__ALL__')) {
+    if (
+        !selectedNpcId ||
+        (!allNpcs.some(n => n.id === selectedNpcId) && selectedNpcId !== '__ALL__' && !(selectedNpcId === '__USER__' && protagonist))
+    ) {
         selectedNpcId = '__ALL__';
     }
 
@@ -991,7 +1139,9 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
     const wbTitle = panel.querySelector('[data-wb="wbTitle"]');
     const wbMeta = panel.querySelector('[data-wb="wbMeta"]');
     const wbActions = panel.querySelector('[data-wb="wbActions"]');
-    if (selectedNpcId === '__ALL__') {
+    const isAllView = selectedNpcId === '__ALL__';
+    const isProtagonistView = selectedNpcId === '__USER__' && Boolean(protagonist);
+    if (isAllView) {
        if (wbTitle) wbTitle.textContent = '🧭 全部角色时间线';
        if (wbMeta) wbMeta.textContent = '跨全员检索 · 核心记忆自动置顶';
        if(metaEditorHolder) metaEditorHolder.innerHTML = '';
@@ -999,6 +1149,15 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
            if (wbActions.style) wbActions.style.display = 'none';
            wbActions.innerHTML = `<button class="eg-btn eg-btn-ghost" type="button" data-action="openMergeNpc" disabled>合并到…</button>
              <button class="eg-btn eg-btn-ghost" type="button" data-action="archiveNpc" disabled>移入背景</button>`;
+       }
+    } else if (isProtagonistView) {
+       const pName = protagonist.name.trim();
+       if (wbTitle) wbTitle.textContent = `🧑 主角视角 · ${pName}`;
+       if (wbMeta) wbMeta.textContent = '主角天然知晓正文经历，不参与 NPC 防读心隔离；此处汇总涉及主角的全部记忆与独行事件。';
+       if (metaEditorHolder) metaEditorHolder.innerHTML = '';
+       if (wbActions) {
+           if (wbActions.style) wbActions.style.display = 'none';
+           wbActions.innerHTML = '';
        }
     } else {
        const curNpc = allNpcs.find(n=>n.id===selectedNpcId);
@@ -1034,31 +1193,38 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
         btn.classList.toggle('active', btn.dataset.filter === memoryFilter);
     });
 
-    const isAllView = selectedNpcId === '__ALL__';
     let rawItems = [];
     if (isAllView) {
-       const byFactId = new Map();
-       const knowersByFact = new Map();
-       allNpcs.forEach(n => {
-          const ins = actions?.inspectNpc?.(n.id);
-          if (!Array.isArray(ins?.items)) return;
-          const knowerInfo = { id: n.id, name: n.name || n.id };
-          ins.items.forEach(it => {
-             if (!it?.factId) return;
-             if (!knowersByFact.has(it.factId)) knowersByFact.set(it.factId, []);
-             const kList = knowersByFact.get(it.factId);
-             if (!kList.some(k => k.id === n.id)) kList.push(knowerInfo);
-             if (!byFactId.has(it.factId)) {
-                 byFactId.set(it.factId, it);
-             } else if (it.isCore && !byFactId.get(it.factId).isCore) {
-                 byFactId.set(it.factId, { ...byFactId.get(it.factId), isCore: true });
-             }
+       if (typeof actions?.inspectAllFacts === 'function') {
+          const allInspected = actions.inspectAllFacts();
+          rawItems = Array.isArray(allInspected?.items) ? allInspected.items : [];
+       } else {
+          const byFactId = new Map();
+          const knowersByFact = new Map();
+          allNpcs.forEach(n => {
+             const ins = actions?.inspectNpc?.(n.id);
+             if (!Array.isArray(ins?.items)) return;
+             const knowerInfo = { id: n.id, name: n.name || n.id };
+             ins.items.forEach(it => {
+                if (!it?.factId) return;
+                if (!knowersByFact.has(it.factId)) knowersByFact.set(it.factId, []);
+                const kList = knowersByFact.get(it.factId);
+                if (!kList.some(k => k.id === n.id)) kList.push(knowerInfo);
+                if (!byFactId.has(it.factId)) {
+                    byFactId.set(it.factId, it);
+                } else if (it.isCore && !byFactId.get(it.factId).isCore) {
+                    byFactId.set(it.factId, { ...byFactId.get(it.factId), isCore: true });
+                }
+             });
           });
-       });
-       rawItems = [...byFactId.values()].map(it => ({
-          ...it,
-          knowers: knowersByFact.get(it.factId) || []
-       }));
+          rawItems = [...byFactId.values()].map(it => ({
+             ...it,
+             knowers: knowersByFact.get(it.factId) || []
+          }));
+       }
+    } else if (isProtagonistView) {
+       const inspected = typeof actions?.inspectProtagonist === 'function' ? actions.inspectProtagonist() : null;
+       rawItems = Array.isArray(inspected?.items) ? inspected.items : [];
     } else {
        const inspected = actions?.inspectNpc?.(selectedNpcId);
        rawItems = Array.isArray(inspected?.items) ? inspected.items : [];
@@ -1069,7 +1235,7 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
         if (memoryFilter === 'core') return Boolean(entry.isCore);
         if (memoryFilter === 'secret') return Boolean(entry.isSecret);
         if (memoryFilter === 'episode') return Boolean(entry.isEpisode);
-        if (memoryFilter === 'rumor') return Boolean(entry.distortedContent || entry.conflictRumor || entry.sourceType === 'HEARSAY' || entry.sourceType === 'RUMOR_FALSE');
+        if (memoryFilter === 'rumor') return Boolean(entry.hasRumor || entry.distortedContent || entry.conflictRumor || entry.sourceType === 'HEARSAY' || entry.sourceType === 'RUMOR_FALSE');
         return true;
     };
     
@@ -1115,11 +1281,11 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
     let html = '';
     if(cores.length) {
       html += `<div class="eg-section-divider gold">⭐ 核心态度记忆（${cores.length}）</div>`;
-      html += cores.map(item => renderFactCard(item, { isAllView })).join('');
+      html += cores.map(item => renderFactCard(item, { isAllView, isProtagonistView })).join('');
     }
     if(others.length) {
       html += `<div class="eg-section-divider">🕒 大事件与记忆明细（${others.length}）</div>`;
-      html += others.map(item => renderFactCard(item, { isAllView })).join('');
+      html += others.map(item => renderFactCard(item, { isAllView, isProtagonistView })).join('');
     }
     listNode.innerHTML = html;
 }
@@ -1186,18 +1352,27 @@ function renderFactEditorHtml(item, { isAllView = false, isChild = false } = {})
     </div>`;
 }
 
-function renderFactCard(item, { isAllView = selectedNpcId === '__ALL__' } = {}) {
+function renderFactCard(item, { isAllView = selectedNpcId === '__ALL__', isProtagonistView = selectedNpcId === '__USER__' } = {}) {
+    const isSharedPerspective = Boolean(isAllView || isProtagonistView);
     const shortId = item.shortId || item.factId;
     const floorNum = Number(item.messageId ?? 0);
     const srcLabel = sourceTypeLabel(item.sourceType, item.sourceNpc);
-    const isDistorted = Boolean(!isAllView && item.distortedContent);
-    const displayText = (!isAllView && item.distortedContent) || item.content || '';
+    const isDistorted = Boolean(!isSharedPerspective && item.distortedContent);
+    const displayText = (!isSharedPerspective && item.distortedContent) || item.content || '';
     const conflict = item.conflictRumor;
     const isEditingSelf = Boolean(editingFactId && editingFactId === item.factId);
     const tagsHtml = renderFactTagsHtml(item);
-    const knowersHtml = (isAllView && Array.isArray(item.knowers) && item.knowers.length)
-        ? `<div class="eg-fact-knowers"><span>知情：</span>${item.knowers.map(k => `<button type="button" class="eg-knower-tag" data-action="selectNpc" data-npc-id="${escapeHtml(k.id)}">${escapeHtml(k.name || k.id)}</button>`).join('')}</div>`
-        : '';
+    let knowersHtml = '';
+    if (isSharedPerspective) {
+        if (Array.isArray(item.knowers) && item.knowers.length > 0) {
+            knowersHtml = `<div class="eg-fact-knowers"><span>知情：</span>${item.knowers.map(k => `<button type="button" class="eg-knower-tag" data-action="selectNpc" data-npc-id="${escapeHtml(k.id)}">${escapeHtml(k.name || k.id)}</button>`).join('')}</div>`;
+        } else {
+            const emptyKnowerChip = item.soloProtagonist
+                ? '<span class="eg-knower-chip eg-knower-chip--solo">🧑 仅主角知情</span>'
+                : '<span class="eg-knower-chip eg-knower-chip--orphan">⚪ 无 NPC 知情</span>';
+            knowersHtml = `<div class="eg-fact-knowers"><span>知情：</span>${emptyKnowerChip}</div>`;
+        }
+    }
     
     const cls = ['eg-memory-card'];
     if(item.isCore) cls.push('is-core');
@@ -1223,7 +1398,7 @@ function renderFactCard(item, { isAllView = selectedNpcId === '__ALL__' } = {}) 
                <div class="eg-child-row">
                  <div class="eg-child-main">
                    <div class="eg-child-meta">${cFloor===-1?'开局':`F${cFloor}`} · ${escapeHtml(c.shortId||c.factId)}</div>
-                   <div class="eg-child-text">${escapeHtml((!isAllView && c.distortedContent) || c.content)}</div>
+                   <div class="eg-child-text">${escapeHtml((!isSharedPerspective && c.distortedContent) || c.content)}</div>
                    ${renderFactTagsHtml(c)}
                  </div>
                  <div class="eg-child-actions">
@@ -1231,7 +1406,7 @@ function renderFactCard(item, { isAllView = selectedNpcId === '__ALL__' } = {}) 
                    <button type="button" class="eg-btn-star ${c.isCore ? 'is-core' : ''}" data-action="toggleFactCore" data-fact-id="${escapeHtml(c.factId)}" data-is-core="${c.isCore ? '1' : '0'}" aria-pressed="${c.isCore ? 'true' : 'false'}" title="升格独立核心记忆">${c.isCore?'⭐':'☆'}</button>
                  </div>
                </div>
-               ${cEditing ? renderFactEditorHtml(c, { isAllView, isChild: true }) : ''}
+               ${cEditing ? renderFactEditorHtml(c, { isAllView: isSharedPerspective, isChild: true }) : ''}
              </div>`;
           }).join('')}</div>`;
        }
@@ -1250,7 +1425,7 @@ function renderFactCard(item, { isAllView = selectedNpcId === '__ALL__' } = {}) 
           <div class="eg-card-content">${escapeHtml(displayText)}</div>
           ${tagsHtml}
           ${knowersHtml}
-          ${isEditingSelf ? renderFactEditorHtml(item, { isAllView, isChild: false }) : ''}
+          ${isEditingSelf ? renderFactEditorHtml(item, { isAllView: isSharedPerspective, isChild: false }) : ''}
           ${childHtml}
           <div class="eg-card-footer">
             <div class="eg-card-actions">
@@ -1276,11 +1451,11 @@ function renderFactCard(item, { isAllView = selectedNpcId === '__ALL__' } = {}) 
        ${tagsHtml}
        ${conflict ? `<div style="font-size:12px; color:var(--hr-red); margin-top:4px;">冲突存疑: ${escapeHtml(conflict.distortedContent||'')}</div>` : ''}
        ${knowersHtml}
-       ${isEditingSelf ? renderFactEditorHtml(item, { isAllView, isChild: false }) : ''}
+       ${isEditingSelf ? renderFactEditorHtml(item, { isAllView: isSharedPerspective, isChild: false }) : ''}
        <div class="eg-card-footer">
          <div class="eg-card-actions">
            <button type="button" class="eg-btn eg-btn-ghost" data-action="openFactEditor" data-fact-id="${escapeHtml(item.factId)}" data-is-child="0">编辑</button>
-           ${!isAllView ? `<button type="button" class="eg-btn eg-btn-ghost" data-action="revokeFact" data-fact-id="${escapeHtml(item.factId)}">忘却</button>` : ''}
+           ${!isSharedPerspective ? `<button type="button" class="eg-btn eg-btn-ghost" data-action="revokeFact" data-fact-id="${escapeHtml(item.factId)}">忘却</button>` : ''}
            <button type="button" class="eg-btn eg-btn-ghost" data-action="deleteFact" data-fact-id="${escapeHtml(item.factId)}" style="color:var(--hr-red);">删除</button>
          </div>
        </div>
@@ -1299,7 +1474,7 @@ function triggerJsonDownload(filename, jsonText) {
 }
 
 async function saveNpcMetaFromPanel() {
-    if (!selectedNpcId) return false;
+    if (!selectedNpcId || selectedNpcId === '__ALL__' || selectedNpcId === '__USER__') return false;
     if (!actions?.saveNpcMeta) throw new Error('当前版本暂不支持保存角色信息');
     const panel = root();
     const aliases = parseTagList(panel?.querySelector('[data-wb="aliases"]')?.value);
@@ -1395,6 +1570,16 @@ async function saveSettingsFromPanel(options = {}) {
         backfillBatchTokensEl.value = String(backfillBatchTokens);
         patch.backfillBatchTokens = backfillBatchTokens;
     }
+    const summaryTimeoutSecEl = panel.querySelector('[data-config-field="summaryTimeoutSec"]');
+    if (summaryTimeoutSecEl) {
+        const rawTimeoutStr = String(summaryTimeoutSecEl.value ?? '').trim();
+        const rawTimeout = rawTimeoutStr === '' ? 600 : Number(rawTimeoutStr);
+        const summaryTimeoutSec = Number.isFinite(rawTimeout) && rawTimeout >= 0
+            ? (rawTimeout === 0 ? 0 : Math.max(10, Math.min(3600, Math.round(rawTimeout))))
+            : 600;
+        summaryTimeoutSecEl.value = String(summaryTimeoutSec);
+        patch.summaryTimeoutSec = summaryTimeoutSec;
+    }
     const includeRegexEl = panel.querySelector('[data-config-field="includeRegex"]');
     if (includeRegexEl) patch.includeRegex = String(includeRegexEl.value || '');
     const excludeTagsEl = panel.querySelector('[data-config-field="excludeTags"]');
@@ -1463,23 +1648,66 @@ function updateFloorPreviewDom(panel, res = {}) {
 
 async function saveApisFromPanel(noticeText = '✓ 接口设置已保存', onlyKind = null) {
     const state = actions?.getState?.() || {};
-    const payload = {
-        summary: onlyKind === 'vector' ? (state.summaryApi || { mode: 'tavern' }) : draft('summary'),
-        vector: onlyKind === 'summary' ? (state.vectorApi || { mode: 'disabled' }) : draft('vector')
-    };
-    await actions.saveApis(payload);
+    let finalNotice = noticeText;
+    
+    let summaryDraft = state.summaryApi || { mode: 'tavern' };
+    let vectorDraft = state.vectorApi || { mode: 'disabled' };
+    
+    let handledSummary = false;
+    let handledVector = false;
+
     if (onlyKind === 'summary' || onlyKind === 'vector') {
-        apiDirty[onlyKind] = false;
-        const section = root()?.querySelector(`[data-api="${onlyKind}"]`);
+        const otherKind = onlyKind === 'summary' ? 'vector' : 'summary';
+        const onlyDraft = draft(onlyKind);
+        if (onlyKind === 'summary') summaryDraft = onlyDraft;
+        else vectorDraft = onlyDraft;
+        handledSummary = onlyKind === 'summary';
+        handledVector = onlyKind === 'vector';
+        
+        if (apiDirty[otherKind]) {
+            const otherDraft = draft(otherKind);
+            const mode = otherDraft.mode;
+            const canSave = mode === 'tavern' || mode === 'disabled' || 
+                            (mode === 'profile' && otherDraft.profileId) || 
+                            (mode === 'openai-compatible' && otherDraft.baseUrl && otherDraft.model);
+            if (canSave) {
+                if (otherKind === 'summary') summaryDraft = otherDraft;
+                else vectorDraft = otherDraft;
+                handledSummary = true;
+                handledVector = true;
+                finalNotice = '✓ 已同时保存总结与向量接口设置';
+            } else {
+                finalNotice = '✓ 当前接口已保存（另一侧尚有未填完的草稿，补全后请再点保存）';
+            }
+        }
+    } else {
+        summaryDraft = draft('summary');
+        vectorDraft = draft('vector');
+        handledSummary = true;
+        handledVector = true;
+    }
+
+    const payload = {
+        summary: summaryDraft,
+        vector: vectorDraft
+    };
+    
+    await actions.saveApis(payload);
+    
+    if (handledSummary) {
+        apiDirty.summary = false;
+        const section = root()?.querySelector(`[data-api="summary"]`);
         section?.querySelectorAll('[data-field="apiKey"]').forEach(input => { input.value = ''; });
         section?.querySelectorAll('[data-field="clearKey"]').forEach(input => { input.checked = false; });
-    } else {
-        apiDirty.summary = false;
-        apiDirty.vector = false;
-        root()?.querySelectorAll('[data-field="apiKey"]').forEach(input => { input.value = ''; });
-        root()?.querySelectorAll('[data-field="clearKey"]').forEach(input => { input.checked = false; });
     }
-    setNotice(noticeText, 'ok');
+    if (handledVector) {
+        apiDirty.vector = false;
+        const section = root()?.querySelector(`[data-api="vector"]`);
+        section?.querySelectorAll('[data-field="apiKey"]').forEach(input => { input.value = ''; });
+        section?.querySelectorAll('[data-field="clearKey"]').forEach(input => { input.checked = false; });
+    }
+    
+    setNotice(finalNotice, 'ok');
 }
 
 function clearMergeState(panel = root()) {
@@ -1698,8 +1926,12 @@ async function handleClick(event) {
         }
         if (action === 'toggleMobileHeaderCollapse') {
             mobileHeaderCollapsed = !mobileHeaderCollapsed;
-            const workbench = panel?.querySelector('.eg-memory-workbench');
-            if (workbench) {
+            setSavedMobileHeaderCollapsed(mobileHeaderCollapsed);
+            if (panel?.classList) {
+                panel.classList.toggle('is-mobile-header-collapsed', mobileHeaderCollapsed);
+            }
+            const workbench = panel?.querySelector?.('.eg-memory-workbench');
+            if (workbench?.classList) {
                 workbench.classList.toggle('is-mobile-header-collapsed', mobileHeaderCollapsed);
             }
             button.textContent = mobileHeaderCollapsed ? '展开筛选 ▾' : '收起顶部 ▴';
@@ -1760,7 +1992,7 @@ async function handleClick(event) {
                         panel.querySelectorAll('[data-wb="newNpcName"]').forEach(el => { el.value = ''; });
                     }
                 } else if (action === 'archiveNpc') {
-                    if (npcId && npcId !== '__ALL__') await actions.archiveNpc(npcId);
+                    if (npcId && npcId !== '__ALL__' && npcId !== '__USER__') await actions.archiveNpc(npcId);
                 } else if (action === 'restoreNpc') {
                     const result = await actions.restoreNpc(button.dataset.npcId);
                     if (stillHere()) selectedNpcId = result?.npcId || button.dataset.npcId || selectedNpcId;
@@ -1794,7 +2026,7 @@ async function handleClick(event) {
                         setNotice(`✓ 已将「${result.sourceName || result.sourceId}」合并到「${result.targetName || result.targetId}」（共 ${result.mergedMemoryCount} 条记忆）`, 'ok');
                     }
                 } else if (action === 'loadCharacterSeed') {
-                    if (!npcId || npcId === '__ALL__') throw Error('请先选择当前聊天的活跃角色');
+                    if (!npcId || npcId === '__ALL__' || npcId === '__USER__') throw Error('请先选择当前聊天的活跃角色');
                     seedPreview = null;
                     field('seedEditor').textContent = '';
                     const result = await actions.previewCharacterSeed(npcId);
@@ -1890,7 +2122,7 @@ async function handleClick(event) {
                 entities: parseTagList(rawEntities),
                 keywords: parseTagList(rawKeywords)
             };
-            if (distortedInput && selectedNpcId && selectedNpcId !== '__ALL__') {
+            if (distortedInput && selectedNpcId && selectedNpcId !== '__ALL__' && selectedNpcId !== '__USER__') {
                 patch.npcId = selectedNpcId;
                 patch.distortedContent = rawDistorted.trim();
             }
@@ -2074,6 +2306,17 @@ async function handleClick(event) {
                     button.textContent = prevLabel;
                 }
             }
+        } else if (action === 'resetConsolidationCooldown') {
+            if (!actions?.resetConsolidationCooldown) return;
+            button.disabled = true;
+            try {
+                const res = actions.resetConsolidationCooldown();
+                refreshMemoryPanel();
+                const clearedCount = res?.cleared || 0;
+                setNotice(clearedCount > 0 ? `✓ 已解除 ${clearedCount} 项合并冷却，恢复随正文自动提醒` : '已恢复随正文自动提醒', 'ok');
+            } finally {
+                if (button.isConnected) button.disabled = false;
+            }
         } else if (action === 'toggleFactCore') {
             const factId = button.dataset.factId;
             const cur = button.dataset.isCore === '1';
@@ -2086,7 +2329,7 @@ async function handleClick(event) {
         } else if (action === 'revokeFact') {
             const factId = button.dataset.factId;
             const npcId = selectedNpcId;
-            if (!npcId || npcId === '__ALL__') return;
+            if (!npcId || npcId === '__ALL__' || npcId === '__USER__') return;
             if (!factId || !actions?.revokeNpcFact) return;
             await actions.revokeNpcFact(npcId, factId);
             if (editingFactId === factId) {
@@ -2416,6 +2659,10 @@ function syncPanelFromSettings(panel, s = {}) {
     syncField('backfillBatchTokens', Number.isFinite(rawSyncBatchTokens) && rawSyncBatchTokens > 0
         ? Math.min(200000, Math.max(1500, Math.round(rawSyncBatchTokens)))
         : 0);
+    const rawSyncTimeoutSec = s.summaryTimeoutSec === '' || s.summaryTimeoutSec === null || s.summaryTimeoutSec === undefined ? 600 : Number(s.summaryTimeoutSec);
+    syncField('summaryTimeoutSec', Number.isFinite(rawSyncTimeoutSec) && rawSyncTimeoutSec >= 0
+        ? (rawSyncTimeoutSec === 0 ? 0 : Math.max(10, Math.min(3600, Math.round(rawSyncTimeoutSec))))
+        : 600);
     syncField('maskAbsentHistory', s.maskAbsentHistory !== false, true);
     syncField('hideUnresolvedLedger', Boolean(s.hideUnresolvedLedger), true);
     syncField('autoHideCoveredFloors', s.autoHideCoveredFloors !== false, true);
@@ -2490,44 +2737,93 @@ export function refreshMemoryPanel() {
     const s = state.settings || {};
     syncPanelFromSettings(panel, s);
 
+    const formatConsolidationStatus = (p) => {
+        if (!p) return { text: '暂无待合并的同场景连续旧事件（满 4 条同场景同知情记忆自动可合并）', hasPending: false, pendingCount: 0, pendingFactsCount: 0, cooledDownCount: 0 };
+        const pendingCount = Number(p.pendingCount ?? p.totalGroups ?? p.groups?.length) || 0;
+        const pendingFactsCount = Number(p.pendingFactsCount ?? p.totalFacts) || 0;
+        const autoEligibleCount = Number(p.autoEligibleCount) || 0;
+        const sceneDeferredCount = Number(p.sceneDeferredCount) || 0;
+        const cooledDownCount = Number(p.cooledDownCount) || 0;
+        const inlineDisabledCount = Number(p.inlineDisabledCount) || 0;
+        const inlineConsolidateEnabled = p.inlineConsolidateEnabled !== false;
+
+        if (pendingCount <= 0) {
+            return {
+                text: '暂无待合并的同场景连续旧事件（满 4 条同场景同知情记忆自动可合并）',
+                hasPending: false,
+                pendingCount: 0,
+                pendingFactsCount: 0,
+                cooledDownCount: 0,
+                inlineConsolidateEnabled
+            };
+        }
+
+        const reasons = [];
+        if (sceneDeferredCount > 0) {
+            reasons.push(`${sceneDeferredCount} 组因切场景暂未随正文自动触发`);
+        }
+        if (cooledDownCount > 0) {
+            reasons.push(`${cooledDownCount} 组因主模型连续 2 轮未响应已冷却暂停`);
+        }
+        if (!inlineConsolidateEnabled && (inlineDisabledCount > 0 || autoEligibleCount > 0 || sceneDeferredCount > 0)) {
+            reasons.push('当前未开启随正文自动合并');
+        }
+
+        const factsPart = pendingFactsCount > 0 ? `共 ${pendingFactsCount} 条细碎事实` : '';
+        const reasonsPart = reasons.length > 0 ? `含 ${reasons.join(' / ')}` : '';
+        const subMeta = [factsPart, reasonsPart].filter(Boolean).join('；');
+
+        const text = subMeta
+            ? `有 ${pendingCount} 组旧事件待合并（${subMeta}），可点此一键合并`
+            : `有 ${pendingCount} 组旧事件待合并，可点此一键合并`;
+
+        return {
+            text,
+            hasPending: true,
+            pendingCount,
+            pendingFactsCount,
+            autoEligibleCount,
+            sceneDeferredCount,
+            cooledDownCount,
+            inlineConsolidateEnabled
+        };
+    };
+
     const applyConsolidationPreview = (p) => {
         if (root() && root() !== panel) return;
-        const groupCount = Number(p?.totalGroups ?? p?.groups?.length ?? p?.pendingCount ?? p?.count) || 0;
-        const factCountP = Number(p?.totalFacts ?? p?.factCount) || 0;
-        const hasPending = groupCount > 0;
+        const status = formatConsolidationStatus(p);
 
         panel.querySelectorAll('[data-role="pendingBadge"], [data-state="pendingBadge"]').forEach(badge => {
-            badge.textContent = String(groupCount);
-            badge.hidden = !hasPending;
-            if (badge.style) badge.style.display = hasPending ? '' : 'none';
+            badge.textContent = String(status.pendingCount);
+            badge.hidden = !status.hasPending;
+            if (badge.style) badge.style.display = status.hasPending ? '' : 'none';
         });
 
         const banner = panel.querySelector('[data-wb="consolidateBanner"]');
         if (banner) {
-            banner.hidden = !hasPending;
-            banner.classList.toggle('hidden', !hasPending);
+            banner.hidden = !status.hasPending;
+            banner.classList.toggle('hidden', !status.hasPending);
             const bannerText = banner.querySelector('[data-state="consolidateBannerText"], [data-role="consolidateBannerText"]');
-            const bannerMsg = hasPending
-                ? (factCountP > 0
-                    ? `检测到 ${groupCount} 个待整理场景桶（共 ${factCountP} 条细碎事实），可合并压缩为大事件总览`
-                    : `检测到 ${groupCount} 组待合并的同场景连续旧事件`)
-                : '';
-            if (bannerText) bannerText.textContent = bannerMsg;
-            else if (!banner.children?.length) banner.textContent = bannerMsg;
+            if (bannerText) bannerText.textContent = status.text;
+            else if (!banner.children?.length) banner.textContent = status.text;
         }
 
+        panel.querySelectorAll('[data-action="resetConsolidationCooldown"]').forEach(btn => {
+            const showBtn = status.cooledDownCount > 0;
+            btn.hidden = !showBtn;
+            if (btn.style) btn.style.display = showBtn ? '' : 'none';
+        });
+
         panel.querySelectorAll('[data-role="consolidationPreviewBadge"], [data-state="consolidationPreviewBadge"]').forEach(badge => {
-            badge.textContent = hasPending
-                ? (factCountP > 0 ? `${groupCount} 组 · ${factCountP} 条` : `${groupCount} 组待合并`)
+            badge.textContent = status.hasPending
+                ? (status.pendingFactsCount > 0 ? `${status.pendingCount} 组 · ${status.pendingFactsCount} 条` : `${status.pendingCount} 组待合并`)
                 : '无待合并';
-            badge.hidden = !hasPending;
+            badge.hidden = !status.hasPending;
         });
 
         const consolidatePreviewNode = panel.querySelector('[data-state="consolidationPreview"], [data-role="consolidationPreview"]');
         if (consolidatePreviewNode) {
-            consolidatePreviewNode.textContent = !hasPending
-                ? '暂无待合并的同场景连续旧事件（满 4 条同场景同知情记忆自动可合并）'
-                : `检测到 ${groupCount} 个待整理场景桶（共 ${factCountP} 条细碎事实），可压缩为高密度大事件总览`;
+            consolidatePreviewNode.textContent = status.text;
         }
     };
     if (actions?.getConsolidationPreview) {
@@ -2553,9 +2849,10 @@ export function refreshMemoryPanel() {
         prefixInput.value = String(state.summaryApi?.customSystemPrefix || '');
     }
     for (const kind of ['summary', 'vector']) {
+        const section = panel.querySelector(`[data-api="${kind}"]`);
+        if (section) syncApiKeyStateUi(section, state.apiKeyState?.[kind]);
         if (apiDirty[kind]) continue;
         const apiCfg = kind === 'summary' ? state.summaryApi : state.vectorApi;
-        const section = panel.querySelector(`[data-api="${kind}"]`);
         const fmtSelect = section?.querySelector('[data-field="apiFormat"]');
         if (fmtSelect && document.activeElement !== fmtSelect) {
             const nextFmt = ['auto', 'openai', 'google'].includes(apiCfg?.apiFormat) ? apiCfg.apiFormat : 'auto';
@@ -2650,6 +2947,7 @@ export function openMemoryCenter(initialTab = 'memories', options = {}) {
             editingFactId = '';
             editingFactDraft = null;
         }
+        mobileHeaderCollapsed = getSavedMobileHeaderCollapsed();
         switchTab(activeTab);
         refreshMemoryPanel();
         actions?.onPanelStateChange?.(true);
@@ -2662,6 +2960,7 @@ export function openMemoryCenter(initialTab = 'memories', options = {}) {
     }
     apiDirty = { summary: false, vector: false };
     pendingMetaSave = null;
+    mobileHeaderCollapsed = getSavedMobileHeaderCollapsed();
     selectedNpcId = targetNpcId;
     npcSearchQuery = '';
     npcSortMode = 'active';
