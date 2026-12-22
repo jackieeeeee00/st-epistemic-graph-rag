@@ -856,8 +856,48 @@
   .eg-memory-workbench.is-mobile-header-collapsed .eg-mobile-quick-strip,
   .eg-memory-workbench.is-mobile-header-collapsed .eg-workbench-head,
   .eg-memory-workbench.is-mobile-header-collapsed [data-wb="metaEditorHolder"],
-  .eg-memory-workbench.is-mobile-header-collapsed .eg-wb-tools-row {
+  .eg-memory-workbench.is-mobile-header-collapsed .eg-wb-tools-row,
+  .eg-memory-workbench.is-mobile-header-collapsed .eg-action-banner[data-wb],
+  .eg-panel-modal.is-mobile-header-collapsed .eg-action-banner[data-wb] {
     display: none !important;
+  }
+  .eg-panel-modal.is-mobile-header-collapsed .eg-modal-header {
+    padding: 6px 12px 0;
+    gap: 4px;
+  }
+  .eg-panel-modal.is-mobile-header-collapsed .eg-brand-block {
+    align-items: center;
+    gap: 8px;
+  }
+  .eg-panel-modal.is-mobile-header-collapsed .eg-haro-btn {
+    width: 28px;
+    height: 28px;
+    border-radius: 8px;
+  }
+  .eg-panel-modal.is-mobile-header-collapsed .eg-haro-btn img {
+    width: 18px;
+    height: 18px;
+  }
+  .eg-panel-modal.is-mobile-header-collapsed .eg-brand-eyebrow,
+  .eg-panel-modal.is-mobile-header-collapsed .eg-brand-kicker,
+  .eg-panel-modal.is-mobile-header-collapsed .eg-brand-sub,
+  .eg-panel-modal.is-mobile-header-collapsed .eg-brand-title-row .eg-ver-pill {
+    display: none !important;
+  }
+  .eg-panel-modal.is-mobile-header-collapsed .eg-brand-title-row {
+    margin: 0;
+  }
+  .eg-panel-modal.is-mobile-header-collapsed .eg-brand-title {
+    font-size: 14px;
+    line-height: 28px;
+    white-space: nowrap;
+  }
+  .eg-panel-modal.is-mobile-header-collapsed .eg-header-right {
+    margin-top: 2px;
+  }
+  .eg-panel-modal.is-mobile-header-collapsed .eg-main-tab {
+    padding: 4px 8px 6px;
+    font-size: 12px;
   }
 }
 

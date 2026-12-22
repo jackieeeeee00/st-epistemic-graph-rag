@@ -311,10 +311,10 @@ function panelHtml(state = {}) {
     const pluginHiddenCount = Number(inspector.pluginHiddenCount) || 0;
     const timelineLabel = inspector.timeAnchor?.currentLabel ? ` · 时间轴：${escapeHtml(inspector.timeAnchor.currentLabel)}` : '';
     const chatLabel = inspector.chatId || state.chatName || (state.hasChat ? '当前聊天' : '未打开聊天');
-    const version = "v0.8.12-dev.5";
+    const version = "v0.8.12-dev.6";
     
     return `
-  <div id="${ROOT_ID}" class="eg-panel-modal">
+  <div id="${ROOT_ID}" class="eg-panel-modal${mobileHeaderCollapsed ? ' is-mobile-header-collapsed' : ''}">
     <!-- 顶栏 -->
     <header class="eg-modal-header">
       <div class="eg-brand-block">
@@ -828,6 +828,29 @@ let npcSortMode = 'active'; // active, count, name
 let bgCollapsed = false;
 let mobileHeaderCollapsed = false;
 
+const STORAGE_KEY_MOBILE_HEADER_COLLAPSED = 'epistemic_graph_mobile_header_collapsed';
+
+function getSavedMobileHeaderCollapsed() {
+    try {
+        if (typeof localStorage !== 'undefined' && localStorage?.getItem) {
+            return localStorage.getItem(STORAGE_KEY_MOBILE_HEADER_COLLAPSED) === '1';
+        }
+    } catch { /* ignore */ }
+    return false;
+}
+
+function setSavedMobileHeaderCollapsed(val) {
+    try {
+        if (typeof localStorage !== 'undefined' && localStorage?.setItem) {
+            localStorage.setItem(STORAGE_KEY_MOBILE_HEADER_COLLAPSED, val ? '1' : '0');
+        }
+    } catch { /* ignore */ }
+}
+
+try {
+    mobileHeaderCollapsed = getSavedMobileHeaderCollapsed();
+} catch { /* ignore */ }
+
 function collectWorkbenchNpcs(npcs, inspector) {
     const activeRaw = Array.isArray(npcs) ? npcs : [];
     const archivedRaw = Array.isArray(inspector?.archivedNpcs) ? inspector.archivedNpcs : [];
@@ -1058,8 +1081,11 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
     if (!panel) return;
     syncSearchClearButtons(panel);
     const workbench = panel.querySelector('.eg-memory-workbench');
-    if (workbench) {
+    if (workbench?.classList) {
         workbench.classList.toggle('is-mobile-header-collapsed', mobileHeaderCollapsed);
+    }
+    if (panel?.classList) {
+        panel.classList.toggle('is-mobile-header-collapsed', mobileHeaderCollapsed);
     }
     const mobileCollapseBtn = panel.querySelector('[data-action="toggleMobileHeaderCollapse"]');
     if (mobileCollapseBtn) {
@@ -1900,8 +1926,12 @@ async function handleClick(event) {
         }
         if (action === 'toggleMobileHeaderCollapse') {
             mobileHeaderCollapsed = !mobileHeaderCollapsed;
-            const workbench = panel?.querySelector('.eg-memory-workbench');
-            if (workbench) {
+            setSavedMobileHeaderCollapsed(mobileHeaderCollapsed);
+            if (panel?.classList) {
+                panel.classList.toggle('is-mobile-header-collapsed', mobileHeaderCollapsed);
+            }
+            const workbench = panel?.querySelector?.('.eg-memory-workbench');
+            if (workbench?.classList) {
                 workbench.classList.toggle('is-mobile-header-collapsed', mobileHeaderCollapsed);
             }
             button.textContent = mobileHeaderCollapsed ? '展开筛选 ▾' : '收起顶部 ▴';
@@ -2917,6 +2947,7 @@ export function openMemoryCenter(initialTab = 'memories', options = {}) {
             editingFactId = '';
             editingFactDraft = null;
         }
+        mobileHeaderCollapsed = getSavedMobileHeaderCollapsed();
         switchTab(activeTab);
         refreshMemoryPanel();
         actions?.onPanelStateChange?.(true);
@@ -2929,6 +2960,7 @@ export function openMemoryCenter(initialTab = 'memories', options = {}) {
     }
     apiDirty = { summary: false, vector: false };
     pendingMetaSave = null;
+    mobileHeaderCollapsed = getSavedMobileHeaderCollapsed();
     selectedNpcId = targetNpcId;
     npcSearchQuery = '';
     npcSortMode = 'active';

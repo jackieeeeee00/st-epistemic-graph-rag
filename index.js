@@ -18,6 +18,7 @@ import {
     decodeBatch,
     updateCoverage,
     extractionRules,
+    buildBackfillExtractionRules,
     extractQueryFloorText,
     extractAssistantStoryText,
     describeAssistantStoryBody,
@@ -494,27 +495,47 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
                 ? options.cardTitle.trim()
                 : '';
             const isFilteredCardTitle = (name) => Boolean(filterCardTitle && typeof name === 'string' && name.trim().toLowerCase() === filterCardTitle.toLowerCase());
+            const protagonistProfile = resolveProtagonistProfile(
+                options.context || (typeof getContext === 'function' ? getContext() : null),
+                rawChat
+            );
+            const effectiveUserNames = new Set(protagonistProfile.userNames);
+            if (options.userNames) {
+                for (const u of options.userNames) {
+                    if (typeof u === 'string' && u.trim()) {
+                        effectiveUserNames.add(u.trim());
+                        const resolvedU = targetGraph?.resolveNpcId?.(u.trim()) || graph?.resolveNpcId?.(u.trim());
+                        if (resolvedU) effectiveUserNames.add(resolvedU);
+                    }
+                }
+            }
+            if (typeof options.protagonistName === 'string' && options.protagonistName.trim()) {
+                const pn = options.protagonistName.trim();
+                effectiveUserNames.add(pn);
+                const resolvedPn = targetGraph?.resolveNpcId?.(pn) || graph?.resolveNpcId?.(pn);
+                if (resolvedPn) effectiveUserNames.add(resolvedPn);
+            }
+            const isBlockedUserOrProtag = (name) => isProtagonistOrUserIdentity(name, effectiveUserNames, targetGraph);
             const rawParticipants = Array.isArray(payload.present || payload.participants)
                 ? (payload.present || payload.participants)
                 : [];
             const rawUserPresent = Array.isArray(payload.userPresent || payload.userMsgPresent)
                 ? (payload.userPresent || payload.userMsgPresent)
                 : null;
-            const hasRealOtherNpc = rawParticipants.some(p => typeof p === 'string' && p.trim() && !isFilteredCardTitle(p))
-                || normalizedGrants.some(g => typeof g?.npcId === 'string' && g.npcId.trim() && !isFilteredCardTitle(g.npcId));
-            const cleanedParticipants = (filterCardTitle && hasRealOtherNpc)
-                ? rawParticipants.filter(p => !isFilteredCardTitle(p))
-                : rawParticipants;
-            const cleanedUserPresent = (rawUserPresent && filterCardTitle && hasRealOtherNpc)
-                ? rawUserPresent.filter(p => !isFilteredCardTitle(p))
-                : rawUserPresent;
-            const cleanedGrants = (filterCardTitle && hasRealOtherNpc)
-                ? normalizedGrants.filter(g => !isFilteredCardTitle(g?.npcId))
-                : normalizedGrants;
+            const isRealNonUserNonCardNpc = (name) => typeof name === 'string' && name.trim() && !isFilteredCardTitle(name) && !isBlockedUserOrProtag(name);
+            const hasRealOtherNpc = rawParticipants.some(isRealNonUserNonCardNpc)
+                || normalizedGrants.some(g => isRealNonUserNonCardNpc(g?.npcId));
+            const shouldStripParticipantOrGrant = (name) => isBlockedUserOrProtag(name)
+                || Boolean(filterCardTitle && hasRealOtherNpc && isFilteredCardTitle(name));
+            const cleanedParticipants = rawParticipants.filter(p => !shouldStripParticipantOrGrant(p));
+            const cleanedUserPresent = rawUserPresent
+                ? rawUserPresent.filter(p => !shouldStripParticipantOrGrant(p))
+                : null;
+            const cleanedGrants = normalizedGrants.filter(g => !shouldStripParticipantOrGrant(g?.npcId));
             const rawEarlierPresent = payload.earlierPresent || payload.earlierParticipants;
-            const cleanedEarlierPresent = (Array.isArray(rawEarlierPresent) && filterCardTitle && hasRealOtherNpc)
-                ? rawEarlierPresent.filter(p => !isFilteredCardTitle(p))
-                : (Array.isArray(rawEarlierPresent) ? rawEarlierPresent : null);
+            const cleanedEarlierPresent = Array.isArray(rawEarlierPresent)
+                ? rawEarlierPresent.filter(p => !shouldStripParticipantOrGrant(p))
+                : null;
             const rawStatus = (payload.status && typeof payload.status === 'object')
                 ? payload.status
                 : ((payload.statusDelta && typeof payload.statusDelta === 'object') ? payload.statusDelta : null);
@@ -657,8 +678,88 @@ function resolveProtagonistIdentity(context, rawChat) {
 function isUserIdentity(nameOrId, userNames) {
     if (!nameOrId || !userNames) return false;
     if (userNames.has(nameOrId)) return true;
-    const resolvedId = graph?.resolveNpcId?.(nameOrId);
+    const trimmed = typeof nameOrId === 'string' ? nameOrId.trim() : '';
+    if (trimmed && userNames.has(trimmed)) return true;
+    const resolvedId = graph?.resolveNpcId?.(trimmed || nameOrId);
     return resolvedId ? userNames.has(resolvedId) : false;
+}
+
+function isProtagonistOrUserIdentity(nameOrId, userNames, targetGraph = graph) {
+    if (typeof nameOrId !== 'string') return false;
+    const trimmed = nameOrId.trim();
+    if (!trimmed) return false;
+    if (isUserIdentity(trimmed, userNames)) return true;
+    if (trimmed === '主角' && !targetGraph?.npcs?.has?.('主角')) return true;
+    return false;
+}
+
+function extractDefaultPersonaFromPowerUser(pu) {
+    if (!pu || typeof pu !== 'object') return '';
+    const defKey = typeof pu.default_persona === 'string' ? pu.default_persona.trim() : '';
+    if (!defKey || !pu.personas || typeof pu.personas !== 'object') return '';
+    const entry = pu.personas[defKey];
+    if (typeof entry === 'string') return entry;
+    if (entry && typeof entry === 'object' && typeof entry.description === 'string') return entry.description;
+    return '';
+}
+
+export function resolveProtagonistProfile(context = (typeof getContext === 'function' ? getContext() : null), rawChat = context?.chat) {
+    const { userNames, protagonistName, protagonistId } = resolveProtagonistIdentity(context, rawChat);
+    const aliasSet = new Set(userNames);
+    if (protagonistName) aliasSet.add(protagonistName);
+
+    let puGlobal = null;
+    try {
+        puGlobal = typeof globalThis !== 'undefined' ? (globalThis.power_user || null) : null;
+    } catch { /* ignore */ }
+
+    const personaCandidates = [
+        context?.powerUserSettings?.persona_description,
+        puGlobal?.persona_description,
+        context?.persona,
+        extractDefaultPersonaFromPowerUser(context?.powerUserSettings),
+        extractDefaultPersonaFromPowerUser(puGlobal),
+    ];
+    let rawPersona = '';
+    for (const cand of personaCandidates) {
+        if (typeof cand === 'string' && cand.trim()) {
+            rawPersona = cand.trim();
+            break;
+        }
+    }
+
+    if (rawPersona) {
+        const headLines = rawPersona.slice(0, 200).split(/\r?\n/).slice(0, 3);
+        for (const line of headLines) {
+            const m = /^(?:[-*•>#\s]*)(?:姓名|名字|真名|主角名|Name)\s*[:：]\s*([^\r\n，。,;；|\/]+?)(?:[\r\n，。,;；|\/]|$)/i.exec(line.trim());
+            if (m && m[1]) {
+                const candidate = m[1].trim().replace(/^["'「『【]+|["'」』】]+$/g, '').trim();
+                if (candidate && candidate.length <= 16 && candidate !== 'unused' && !/[。！？!?]/.test(candidate)) {
+                    aliasSet.add(candidate);
+                    if (typeof graph?.resolveNpcId === 'function') {
+                        const resolvedAlias = graph.resolveNpcId(candidate);
+                        if (resolvedAlias) aliasSet.add(resolvedAlias);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    const MAX_PERSONA_CHARS = 260;
+    const cleanedPersona = rawPersona.replace(/[\r\n]+/g, ' ').replace(/\s{2,}/g, ' ').trim();
+    const persona = cleanedPersona.length > MAX_PERSONA_CHARS
+        ? `${cleanedPersona.slice(0, MAX_PERSONA_CHARS - 1).trimEnd()}…`
+        : cleanedPersona;
+
+    return {
+        name: protagonistName,
+        protagonistName,
+        protagonistId,
+        persona,
+        aliases: [...aliasSet].filter(Boolean),
+        userNames: aliasSet
+    };
 }
 
 function collectUserNames(context = getContext(), rawChat = [], extraChat = null) {
@@ -1134,7 +1235,8 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
         } else {
             graph._lastPromptedConsolidationKey = null;
         }
-        setExtensionPrompt(BUILD_PROMPT_TAG, `${buildGraphRulesText(s)}\n\n${timelineConstraint}\n\nAdditional constraints:\n${extraConstraints.join('\n')}${consolidateTagBlock}`, extension_prompt_types.IN_CHAT, 1);
+        const protagonistProfile = resolveProtagonistProfile(context, rawChat);
+        setExtensionPrompt(BUILD_PROMPT_TAG, `${buildGraphRulesText(s, protagonistProfile)}\n\n${timelineConstraint}\n\nAdditional constraints:\n${extraConstraints.join('\n')}${consolidateTagBlock}`, extension_prompt_types.IN_CHAT, 1);
     }
 
     if (isSceneMode) {
@@ -1270,6 +1372,11 @@ async function startBackfill(mode = 'gap') {
     const bookSignature = sources => JSON.stringify(sources.filter(s => s.book).map(s => [s.key, s.stamp]));
     let skippedRefusedCount = 0;
     const timeAnchor = graph.ensureBaselineTimeAnchor(getContext()?.chat || []);
+    const protagonistProfile = resolveProtagonistProfile(ctx, ctx.chat);
+    const backfillExtractionRules = buildBackfillExtractionRules({
+        protagonistName: protagonistProfile.name,
+        protagonistPersona: protagonistProfile.persona
+    });
     const initialApiCfg = getSettings().summaryApi || { mode: 'tavern' };
     const modelInfo = detectProviderModelInfo(initialApiCfg, ctx);
     const budget = resolveBackfillBudget({
@@ -1277,7 +1384,7 @@ async function startBackfill(mode = 'gap') {
         model: modelInfo.model,
         maxContext: modelInfo.maxContext
     });
-    const baseSysForEstimate = buildBackfillSystemPrompt(extractionRules, {
+    const baseSysForEstimate = buildBackfillSystemPrompt(backfillExtractionRules, {
         mode: initialApiCfg.mode,
         customSystemPrefix: initialApiCfg.customSystemPrefix
     });
@@ -1286,6 +1393,8 @@ async function startBackfill(mode = 'gap') {
     let effectiveInputTokens = budget.inputTokens;
     let effectiveMaxCount = budget.maxCount;
     let omitResponseLength = false;
+    let rateLimitSeen = false;
+    const RATE_LIMIT_BATCH_PACE_MS = 1500;
 
     const decodeWithKnown = (rawOut, targetBatch) => {
         const liveAnchor = graph.timeAnchor || timeAnchor;
@@ -1350,7 +1459,7 @@ async function startBackfill(mode = 'gap') {
         const isKernelManagedMode = apiCfg.mode === 'tavern' || apiCfg.mode === 'profile';
         const bypassKernelTool = forceToolFreeBypass && isKernelManagedMode;
         const useInternalEscape = Boolean(escaped);
-        const baseSys = buildBackfillSystemPrompt(extractionRules, {
+        const baseSys = buildBackfillSystemPrompt(backfillExtractionRules, {
             mode: apiCfg.mode,
             customSystemPrefix: apiCfg.customSystemPrefix
         });
@@ -1358,7 +1467,11 @@ async function startBackfill(mode = 'gap') {
             ? `${baseSys}\n\nRETRY NOTE: Previous attempt was refused or malformed. Use strictly neutral, concise, non-graphic archival summaries in "content" and shortest clean anchor substrings in "quote". Output ONLY valid JSON.`
             : baseSys;
         const rawPrompt = useInternalEscape
-            ? buildEscapedBackfillPrompt(targetBatch, { bracketSourceHeader: bypassKernelTool })
+            ? buildEscapedBackfillPrompt(targetBatch, {
+                bracketSourceHeader: bypassKernelTool,
+                protagonistName: protagonistProfile.name,
+                protagonistPersona: protagonistProfile.persona
+            })
             : targetBatch.map((s, i) => `${bypassKernelTool ? `[SOURCE ${i}]` : `SOURCE ${i}`}\n${s.text}`).join('\n\n');
         const liveAnchor = graph.timeAnchor || timeAnchor;
         const anchorHeader = `TIMELINE ANCHOR: baseline="${liveAnchor.baseLabel}", latest="${liveAnchor.currentLabel}"`;
@@ -1435,12 +1548,15 @@ async function startBackfill(mode = 'gap') {
                     }
                     throw err;
                 }
-                if (isRateLimitError(err) && retry < 3) {
-                    const delayMs = Number.isFinite(err?.retryAfterMs) ? err.retryAfterMs : (2000 * (2 ** retry));
-                    setProgress(`触发接口限流 (429)，等待 ${Math.max(1, Math.ceil(delayMs / 1000))} 秒后自动重试（第 ${retry + 1}/3 次）…`);
-                    await waitWithAbort(delayMs, controller?.signal);
-                    if (!active()) return { aborted: true, decoded: [] };
-                    continue;
+                if (isRateLimitError(err)) {
+                    rateLimitSeen = true;
+                    if (retry < 3) {
+                        const delayMs = Number.isFinite(err?.retryAfterMs) ? err.retryAfterMs : (2000 * (2 ** retry));
+                        setProgress(`触发接口限流 (429)，等待 ${Math.max(1, Math.ceil(delayMs / 1000))} 秒后自动重试（第 ${retry + 1}/3 次）…`);
+                        await waitWithAbort(delayMs, controller?.signal);
+                        if (!active()) return { aborted: true, decoded: [] };
+                        continue;
+                    }
                 }
                 if (isTransientRetryError(err) && retry < 2) {
                     const delayMs = 1500 * (2 ** retry);
@@ -1484,6 +1600,11 @@ async function startBackfill(mode = 'gap') {
             }
             let decoded = [];
             if (batch.length) {
+                if (rateLimitSeen) {
+                    setProgress(`已启用限流温和节流，等待 ${Math.max(1, Math.ceil(RATE_LIMIT_BATCH_PACE_MS / 1000))} 秒后继续下一批…`);
+                    await waitWithAbort(RATE_LIMIT_BATCH_PACE_MS, controller?.signal);
+                    if (!active()) break;
+                }
                 const savedCount = sources.filter(s => graph.events.get(s.key)?.backfill?.stamp === s.stamp).length;
                 const skipSummary = formatBackfillSkipSummary(lastBackfillDiagnostics);
                 const skipSuffix = skipSummary ? ` · 已跳过: ${skipSummary}` : '';
@@ -1585,6 +1706,16 @@ async function startBackfill(mode = 'gap') {
                         if (preservedCoreIds.has(f.id) || preservedCoreByContent.has(`${item.event.id}::${String(f.content || '').trim()}`)) {
                             f.isCore = true;
                         }
+                    }
+                    if (Array.isArray(item.event?.participants)) {
+                        item.event.participants = item.event.participants.filter(
+                            p => !isProtagonistOrUserIdentity(p, protagonistProfile.userNames, staged)
+                        );
+                    }
+                    if (Array.isArray(item.epistemicGrants)) {
+                        item.epistemicGrants = item.epistemicGrants.filter(
+                            g => !isProtagonistOrUserIdentity(g?.npcId, protagonistProfile.userNames, staged)
+                        );
                     }
                     item.event.backfill.usable = item.facts.length > 0;
                     await staged.ingestEvent(item);
@@ -1983,11 +2114,42 @@ const GRAPH_STATUS_BAR_ADDON = `Optional status-bar delta fields inside <ta_grap
 - "status": {"<character_or_protagonist>":{"state":"...","mood":"...","outfit":"...","goal":"...","location":"..."}} (record state changes for both NPCs and the protagonist/player; only output keys that substantively changed this turn; fill "" to clear an old item; present characters inherit top-level "location" by default so do not repeat it)
 - "relations": [{"from":"<charA_or_protagonist>","to":"<charB_or_protagonist>","label":"<brief relationship/attitude>"}] (only output when a relationship changes; keep label concise)`;
 
-function buildGraphRulesText(settings = getSettings()) {
+function buildProtagonistPromptBlock({ protagonistName = '', protagonistPersona = '' } = {}) {
+    const cleanName = typeof protagonistName === 'string' ? protagonistName.trim() : '';
+    const cleanPersona = typeof protagonistPersona === 'string' ? protagonistPersona.trim() : '';
+    if (!cleanName && !cleanPersona) return '';
+    const lines = ['[PROTAGONIST IDENTITY]'];
+    if (cleanName) {
+        lines.push(`Current player/protagonist: "${cleanName}"`);
+    } else {
+        lines.push('Current player/protagonist: (player character)');
+    }
+    if (cleanPersona) {
+        lines.push(`Protagonist persona background: ${cleanPersona}`);
+    }
+    const targetRef = cleanName ? `"${cleanName}"` : 'the player/protagonist';
+    lines.push(
+        `- Do NOT invent a separate NPC named "主角" / "protagonist" or put ${targetRef} into "present", "earlierPresent", or "grants".`,
+        cleanName
+            ? `- Treat the player character as "${cleanName}"${cleanPersona ? ' consistent with their persona background' : ''} (use "${cleanName}" in "entities", "status", and "relations" when recording protagonist facts/state).`
+            : '- Treat the player character consistent with their persona background when recording protagonist facts/state.'
+    );
+    return lines.join('\n');
+}
+
+export function buildGraphRulesText(settings = getSettings(), protagonistProfile = null) {
     const base = settings?.statusBarEnabled !== false
         ? `${GRAPH_RULES_TEXT}\n\n${GRAPH_STATUS_BAR_ADDON}`
         : GRAPH_RULES_TEXT;
-    return `${base}\n\n${describeAssistantStoryBody(currentStoryFilter(settings))}`;
+    const resolvedProfile = protagonistProfile || (typeof getContext === 'function' ? resolveProtagonistProfile(getContext(), getContext()?.chat) : null);
+    const protagonistBlock = buildProtagonistPromptBlock({
+        protagonistName: resolvedProfile?.name,
+        protagonistPersona: resolvedProfile?.persona
+    });
+    const parts = [base];
+    if (protagonistBlock) parts.push(protagonistBlock);
+    parts.push(describeAssistantStoryBody(currentStoryFilter(settings)));
+    return parts.join('\n\n');
 }
 
 function setDomMessageGhost(floor, hidden) {
