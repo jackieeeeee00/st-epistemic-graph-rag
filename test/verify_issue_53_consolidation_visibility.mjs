@@ -218,12 +218,11 @@ console.log('=== Running Issue #53 Consolidation Visibility Verification Tests =
     assert.match(indexSrc, /getConsolidationPreview[\s\S]*?findPendingConsolidationGroups\(\s*\{\s*visibleFullFloors/, 'getConsolidationPreview 必须传递 visibleFullFloors');
     assert.match(indexSrc, /runEpisodeConsolidation[\s\S]*?runBatchEpisodeConsolidation\(\s*\{\s*[\s\S]*?visibleFullFloors/, 'runEpisodeConsolidation 必须传递 visibleFullFloors');
 
-    // 版本号统一为 0.8.12-dev.6
-    assert.match(panelSrc, /v0\.8\.12-dev\.6/, 'memory_panel.js 版本号必须升级到 v0.8.12-dev.6');
+    // 三端版本号严格一致校验
     const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-    assert.equal(pkg.version, '0.8.12-dev.6', 'package.json 版本号必须升级到 0.8.12-dev.6');
     const manifest = JSON.parse(fs.readFileSync(new URL('../manifest.json', import.meta.url), 'utf8'));
-    assert.equal(manifest.version, '0.8.12-dev.6', 'manifest.json 版本号必须升级到 0.8.12-dev.6');
+    assert.equal(pkg.version, manifest.version, 'package.json 与 manifest.json 版本号必须严格一致');
+    assert.ok(panelSrc.includes(`v${pkg.version}`), `memory_panel.js 必须包含当前版本号 v${pkg.version}`);
 
     console.log('[PASS] 4. 面板 UI 源码契约与版本号断言通过');
 }
