@@ -534,16 +534,15 @@ console.log('=== Running Issue #14 Protagonist/Persona & Issue #13 Backfill Paci
 }
 
 // ---------------------------------------------------------------------------
-// 5. Version consistency check (0.8.12-dev.6)
+// 5. Version consistency check (three-tier strict consistency)
 // ---------------------------------------------------------------------------
 {
     const pkg = JSON.parse(fs.readFileSync(new URL('package.json', projectRoot), 'utf8'));
     const manifest = JSON.parse(fs.readFileSync(new URL('manifest.json', projectRoot), 'utf8'));
     const panelSrc = fs.readFileSync(new URL('memory_panel.js', projectRoot), 'utf8');
-    assert.equal(pkg.version, '0.8.12-dev.6');
-    assert.equal(manifest.version, '0.8.12-dev.6');
-    assert.match(panelSrc, /const version = "v0\.8\.12-dev\.6";/);
-    console.log('[PASS] 5. Version bumped consistently to 0.8.12-dev.6');
+    assert.equal(pkg.version, manifest.version, 'package.json and manifest.json versions must match');
+    assert.ok(panelSrc.includes(`const version = "v${pkg.version}";`), `memory_panel.js must contain version v${pkg.version}`);
+    console.log(`[PASS] 5. Version bumped consistently to ${pkg.version}`);
 }
 
 console.log('=== ALL ISSUE #14 & #13 VERIFICATION TESTS PASSED ===');
