@@ -495,19 +495,30 @@ function extractTextFromParts(content) {
         .join('');
 }
 
-function extractChoiceText(data) {
+function isTruncatedFinishReason(reason) {
+    const norm = String(reason || '').trim().toLowerCase();
+    return norm === 'length' || norm === 'max_tokens' || norm === 'max_output_tokens';
+}
+
+function extractChoiceText(data, { onMeta = undefined } = {}) {
     const choice = data?.choices?.[0];
+    const finishReason = choice?.finish_reason ?? choice?.finishReason ?? '';
+    const truncated = isTruncatedFinishReason(finishReason);
     const msg = choice?.message;
     const text = (
         extractTextFromParts(msg?.content) ||
         (typeof choice?.text === 'string' ? choice.text : '') ||
         (typeof data?.content === 'string' ? data.content : '')
     ).trim();
-    if (text) return text;
+    if (text) {
+        onMeta?.({ finishReason, truncated });
+        return text;
+    }
 
     const rawToolArgs = msg?.tool_calls?.[0]?.function?.arguments ?? msg?.function_call?.arguments;
     if (typeof rawToolArgs === 'string' && rawToolArgs.trim()) {
         const trimmedArgs = rawToolArgs.trim();
+        onMeta?.({ finishReason, truncated });
         try {
             const parsed = JSON.parse(trimmedArgs);
             if (typeof parsed?.content === 'string' && parsed.content.trim()) return parsed.content.trim();
@@ -525,14 +536,24 @@ function extractChoiceText(data) {
         (typeof choice?.reasoning_content === 'string' ? choice.reasoning_content : '') ||
         (typeof choice?.reasoning === 'string' ? choice.reasoning : '')
     ).trim();
+    if (truncated) {
+        throw Object.assign(
+            new Error(reasoning
+                ? '模型输出达到上限被截断（仅返回思考过程，思考过程可能占满了输出额度），未生成正文'
+                : '模型输出达到上限被截断（思考过程可能占满了输出额度），未生成有效正文'),
+            { code: 'TRUNCATED_MAX_TOKENS', finishReason }
+        );
+    }
     if (reasoning) {
         throw new Error('模型仅返回思考过程，未输出正文 JSON（请检查模型输出上限或改用非思考模型）');
     }
     return '';
 }
 
-function extractGoogleText(data) {
+function extractGoogleText(data, { onMeta = undefined } = {}) {
     const candidate = Array.isArray(data?.candidates) ? data.candidates[0] : null;
+    const finishReason = candidate?.finishReason || '';
+    const truncated = isTruncatedFinishReason(finishReason);
     const parts = Array.isArray(candidate?.content?.parts) ? candidate.content.parts : [];
     let thoughtCount = 0;
     const textParts = [];
@@ -547,7 +568,10 @@ function extractGoogleText(data) {
         }
     }
     const text = textParts.join('').trim();
-    if (text) return text;
+    if (text) {
+        onMeta?.({ finishReason, truncated });
+        return text;
+    }
 
     const blockReason = data?.promptFeedback?.blockReason;
     if (blockReason && blockReason !== 'BLOCK_REASON_UNSPECIFIED') {
@@ -556,21 +580,23 @@ function extractGoogleText(data) {
         throw err;
     }
 
-    if (thoughtCount > 0) {
-        throw new Error('模型仅返回思考过程，未输出正文 JSON，请提高单次最大输出长度或切换为非思考模型后重试');
-    }
-
-    const finishReason = candidate?.finishReason;
     if (typeof finishReason === 'string' && GOOGLE_REFUSAL_REASONS.has(finishReason)) {
         const err = new Error(`Google 原生接口安全拦截 (${finishReason})`);
         err.code = 'MODEL_REFUSAL';
         throw err;
     }
 
-    if (finishReason === 'MAX_TOKENS') {
-        const err = new Error('模型输出达到上限被截断，未返回有效正文，请提高最大输出长度或缩小批次后重试');
-        err.code = 'MAX_TOKENS';
+    if (truncated) {
+        const err = new Error(thoughtCount > 0
+            ? '模型输出达到上限被截断（仅返回思考过程，思考过程可能占满了输出额度），未生成正文'
+            : '模型输出达到上限被截断（思考过程可能占满了输出额度），未生成有效正文');
+        err.code = 'TRUNCATED_MAX_TOKENS';
+        err.finishReason = finishReason;
         throw err;
+    }
+
+    if (thoughtCount > 0) {
+        throw new Error('模型仅返回思考过程，未输出正文 JSON，请提高单次最大输出长度或切换为非思考模型后重试');
     }
 
     throw Object.assign(new Error('API 未返回文本'), { code: 'EMPTY_OUTPUT' });
@@ -729,7 +755,7 @@ function normalizeEmptyGenerationError(err, label = '酒馆主接口') {
     return wrapped;
 }
 
-export async function generateSummary(config, { systemPrompt = '', prompt = '', responseLength = undefined, signal = undefined, timeoutMs = 600000, bypassTransAmFetch = true } = {}, ctx = {}, keyOverride) {
+export async function generateSummary(config, { systemPrompt = '', prompt = '', responseLength = undefined, signal = undefined, timeoutMs = 600000, bypassTransAmFetch = true, onMeta = undefined } = {}, ctx = {}, keyOverride) {
     const normalized = normalizeProviderConfig('summary', config);
     const hasExplicitLength = hasExplicitResponseLength(responseLength);
     const effectiveTimeoutMs = timeoutMs === 0 ? 0 : (Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0 ? Number(timeoutMs) : 600000);
@@ -752,6 +778,7 @@ export async function generateSummary(config, { systemPrompt = '', prompt = '', 
         if (typeof content !== 'string' || !content.trim()) {
             throw Object.assign(new Error('酒馆主接口返回为空（可能上游超时或思考链占满输出）'), { code: 'EMPTY_OUTPUT' });
         }
+        onMeta?.({ finishReason: '', truncated: false });
         return content;
     }
 
@@ -776,6 +803,7 @@ export async function generateSummary(config, { systemPrompt = '', prompt = '', 
         }
         const content = typeof result === 'string' ? result : result?.content;
         if (typeof content !== 'string' || !content.trim()) throw Object.assign(new Error('连接档未返回文本'), { code: 'EMPTY_OUTPUT' });
+        onMeta?.({ finishReason: '', truncated: false });
         return content;
     }
 
@@ -796,7 +824,7 @@ export async function generateSummary(config, { systemPrompt = '', prompt = '', 
             effectiveSignal => googleRequest('summary', normalized, endpointPath, payload, keyOverride, effectiveSignal),
             { signal, timeoutMs: effectiveTimeoutMs, timeoutMessage: `自定义接口等待超时（已超过 ${timeoutSec} 秒），请检查模型响应速度或接口地址` }
         );
-        return extractGoogleText(data);
+        return extractGoogleText(data, { onMeta });
     }
 
     const payload = {
@@ -809,7 +837,7 @@ export async function generateSummary(config, { systemPrompt = '', prompt = '', 
         effectiveSignal => compatibleRequest('summary', normalized, payload, keyOverride, effectiveSignal),
         { signal, timeoutMs: effectiveTimeoutMs, timeoutMessage: `自定义接口等待超时（已超过 ${timeoutSec} 秒），请检查模型响应速度或接口地址` }
     );
-    const text = extractChoiceText(data);
+    const text = extractChoiceText(data, { onMeta });
     if (typeof text !== 'string' || !text.trim()) throw Object.assign(new Error('API 未返回文本'), { code: 'EMPTY_OUTPUT' });
     return text;
 }
@@ -927,7 +955,7 @@ export function detectProviderModelInfo(config = {}, ctx = {}) {
 
 export async function testProviderApi(kind, config, ctx = {}, keyOverride) {
     const normalized = normalizeProviderConfig(kind, config);
-    if (kind === 'summary') await generateSummary(normalized, { systemPrompt: 'Return only the supplied token.', prompt: 'SYNTHETIC_LOCAL_TEST', responseLength: 32, timeoutMs: 120000 }, ctx, keyOverride);
+    if (kind === 'summary') await generateSummary(normalized, { systemPrompt: 'Return only the supplied token.', prompt: 'SYNTHETIC_LOCAL_TEST', timeoutMs: 120000 }, ctx, keyOverride);
     else {
         const vector = await embedText(normalized, 'SYNTHETIC_LOCAL_TEST', keyOverride);
         if (!vector) throw new Error('向量 API 未启用');

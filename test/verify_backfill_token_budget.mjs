@@ -36,16 +36,19 @@ assert.equal(backfill.estimateTokens(undefined), 0);
     const gemini = backfill.resolveBackfillBudget({ model: 'gemini-2.5-pro' });
     assert.equal(gemini.mode, 'auto');
     assert.equal(gemini.inputTokens, 100000);
-    assert.equal(gemini.maxOutputTokens, 32768);
+    assert.equal(gemini.maxOutputTokens, 65536);
+    assert.equal(gemini.isThinkingModel, true);
     assert.equal(gemini.maxCount, 24);
 
     const claude = backfill.resolveBackfillBudget({ model: 'claude-sonnet-4-20250514' });
     assert.equal(claude.inputTokens, 100000);
-    assert.equal(claude.maxOutputTokens, 16384);
+    assert.equal(claude.maxOutputTokens, 32768);
+    assert.equal(claude.isThinkingModel, true);
 
     const gpt5 = backfill.resolveBackfillBudget({ model: 'gpt-5' });
     assert.equal(gpt5.inputTokens, 100000);
-    assert.equal(gpt5.maxOutputTokens, 16384);
+    assert.equal(gpt5.maxOutputTokens, 32768);
+    assert.equal(gpt5.isThinkingModel, true);
 
     const deepseek = backfill.resolveBackfillBudget({ model: 'deepseek-chat' });
     assert.equal(deepseek.inputTokens, 48000);
