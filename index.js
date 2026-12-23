@@ -39,7 +39,7 @@ import {
     computeBackfillResponseLength
 } from './backfill.js';
 import { mountMemoryWand, refreshMemoryPanel, openMemoryCenter, toggleMemoryCenter, isOpen as isMemoryCenterOpen } from './memory_panel.js';
-import { generateSummary, normalizeProviderConfig, setSessionApiKey, getSavedApiKeyState, testProviderApi, fetchProviderModels, detectTransAmKernel, isTransAmPluginToolDisabled, buildBackfillSystemPrompt, detectProviderModelInfo } from './provider_api.js';
+import { generateSummary, normalizeProviderConfig, setSessionApiKey, getSavedApiKeyState, testProviderApi, fetchProviderModels, detectTransAmKernel, isTransAmPluginToolDisabled, supportsHaroMemoryTakeover, buildBackfillSystemPrompt, detectProviderModelInfo } from './provider_api.js';
 import { ensureDisplayHideRegex } from './display_regex.js';
 import { createHaroFab } from './haro_fab.js';
 import { createStatusBarController } from './status_bar.js';
@@ -1440,7 +1440,8 @@ async function startBackfill(mode = 'gap') {
         /\b502\b|bad gateway|没有工具调用|无工具调用|no tool[_\s-]?call|tool_choice|tool_calls|function_?call/i.test(
             `${err?.message || ''} ${err?.rawMessage || ''}`
         );
-    let forceToolFreeBypass = true;
+    const takeoverSupported = typeof supportsHaroMemoryTakeover === 'function' && supportsHaroMemoryTakeover();
+    let forceToolFreeBypass = !takeoverSupported;
     let toolDiscardBlockedNonBypass = false;
 
     const waitWithAbort = (ms, signal) => new Promise((resolve, reject) => {
@@ -1463,7 +1464,8 @@ async function startBackfill(mode = 'gap') {
     const runSingleAttempt = async (targetBatch, { escaped = false } = {}) => {
         const apiCfg = getSettings().summaryApi || { mode: 'tavern' };
         const isKernelManagedMode = apiCfg.mode === 'tavern' || apiCfg.mode === 'profile';
-        const bypassKernelTool = forceToolFreeBypass && isKernelManagedMode;
+        const bypassKernelTool = forceToolFreeBypass && (isKernelManagedMode || takeoverSupported);
+        const bypassTransAmFetch = takeoverSupported ? forceToolFreeBypass : (isKernelManagedMode ? forceToolFreeBypass : true);
         const useInternalEscape = Boolean(escaped);
         const baseSys = buildBackfillSystemPrompt(backfillExtractionRules, {
             mode: apiCfg.mode,
@@ -1494,7 +1496,8 @@ async function startBackfill(mode = 'gap') {
                 systemPrompt: attemptSysPrompt,
                 prompt,
                 ...(responseLength !== undefined ? { responseLength } : {}),
-                bypassTransAmFetch: bypassKernelTool,
+                bypassTransAmFetch,
+                op: useInternalEscape ? 'repair' : 'backfill',
                 signal: controller?.signal,
                 timeoutMs: resolveSummaryTimeoutMs(getSettings()),
                 onMeta: (meta) => { lastMeta = meta; },
@@ -1537,7 +1540,7 @@ async function startBackfill(mode = 'gap') {
                 if (!active() || err?.name === 'AbortError') throw err;
                 const curMode = getSettings().summaryApi?.mode || 'tavern';
                 const isKernelMode = curMode === 'tavern' || curMode === 'profile';
-                if (!forceToolFreeBypass && detectTransAmKernel() && isKernelMode && isToolCallDiscardError(err)) {
+                if (!forceToolFreeBypass && detectTransAmKernel() && (isKernelMode || takeoverSupported) && isToolCallDiscardError(err)) {
                     forceToolFreeBypass = true;
                     toolDiscardBlockedNonBypass = true;
                     setProgress('检测到上游因工具调用异常丢弃响应 (502)，已自动切换无工具直连模式重试…');

@@ -1,4 +1,4 @@
-import { generateSummary, buildBackfillSystemPrompt } from './provider_api.js';
+import { generateSummary, buildBackfillSystemPrompt, supportsHaroMemoryTakeover } from './provider_api.js';
 import { extractLastJsonPayload } from './backfill.js';
 
 const CONSOLIDATION_SYSTEM_PROMPT = [
@@ -24,6 +24,12 @@ function isTransientGatewayError(err) {
     if ([502, 503, 504].includes(Number(err?.status))) return true;
     const text = `${err?.message || ''} ${err?.rawMessage || ''}`;
     return /\b(502|503|504)\b|bad gateway|service unavailable|gateway time-?out/i.test(text);
+}
+
+function isToolCallDiscardError(err) {
+    if (Number(err?.status) === 502) return true;
+    const text = `${err?.message || ''} ${err?.rawMessage || ''}`;
+    return /\b502\b|bad gateway|没有工具调用|无工具调用|no tool[_\s-]?call|tool_choice|tool_calls|function_?call/i.test(text);
 }
 
 function isNonRetryableError(err, signal) {
@@ -53,6 +59,8 @@ export async function requestWithBackoff(fn, {
     signal = null,
     maxRetries = 3,
     supportsKernelFallback = false,
+    initialBypassTransAmFetch = true,
+    supportsTakeover502Fallback = false,
     baseDelayMs = 1500,
     emptyDelayMs = 300,
     gatewayDelayMs = 500,
@@ -62,7 +70,7 @@ export async function requestWithBackoff(fn, {
     let rateLimitAttempt = 0;
     let extraRecoveryAttempt = 0;
     const maxExtraRecovery = 2;
-    let bypassTransAmFetch = true;
+    let bypassTransAmFetch = Boolean(initialBypassTransAmFetch);
     let triedKernelFallback = false;
     let justSwitchedToKernel = false;
     const wait = typeof delayFn === 'function'
@@ -110,6 +118,14 @@ export async function requestWithBackoff(fn, {
                     continue;
                 }
                 throw err;
+            }
+
+            if (!bypassTransAmFetch && supportsTakeover502Fallback && isToolCallDiscardError(err) && extraRecoveryAttempt < maxExtraRecovery) {
+                extraRecoveryAttempt++;
+                bypassTransAmFetch = true;
+                justSwitchedToKernel = false;
+                await wait(gatewayDelayMs);
+                continue;
             }
 
             if (isTransientGatewayError(err) && extraRecoveryAttempt < maxExtraRecovery) {
@@ -202,18 +218,22 @@ export async function runBatchEpisodeConsolidation({
                 })
                 : CONSOLIDATION_SYSTEM_PROMPT;
             const mode = providerSettings?.mode || 'tavern';
-            const supportsKernelFallback = mode === 'tavern' || mode === 'profile';
+            const takeoverSupported = typeof supportsHaroMemoryTakeover === 'function' && supportsHaroMemoryTakeover(ctx?.env || globalThis);
+            const supportsKernelFallback = !takeoverSupported && (mode === 'tavern' || mode === 'profile');
             const rawText = await requestWithBackoff(
                 ({ bypassTransAmFetch }) => generateSummary(providerSettings, {
                     systemPrompt,
                     prompt,
                     timeoutMs,
                     signal,
-                    bypassTransAmFetch
+                    bypassTransAmFetch,
+                    op: 'consolidation'
                 }, ctx),
                 {
                     signal,
                     supportsKernelFallback,
+                    initialBypassTransAmFetch: !takeoverSupported,
+                    supportsTakeover502Fallback: takeoverSupported,
                     ...(delayFn ? { delayFn } : {}),
                     onRateLimit: () => { rateLimitSeen = true; },
                     ...retryOptions
