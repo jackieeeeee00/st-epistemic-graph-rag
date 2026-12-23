@@ -311,7 +311,7 @@ function panelHtml(state = {}) {
     const pluginHiddenCount = Number(inspector.pluginHiddenCount) || 0;
     const timelineLabel = inspector.timeAnchor?.currentLabel ? ` · 时间轴：${escapeHtml(inspector.timeAnchor.currentLabel)}` : '';
     const chatLabel = inspector.chatId || state.chatName || (state.hasChat ? '当前聊天' : '未打开聊天');
-    const version = "v0.8.13-dev.3";
+    const version = "v0.8.13-dev.4";
     
     return `
   <div id="${ROOT_ID}" class="eg-panel-modal${mobileHeaderCollapsed ? ' is-mobile-header-collapsed' : ''}">
@@ -1183,9 +1183,11 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
          if (wbActions.style) wbActions.style.display = 'flex';
          const mergeDisabled = isArchivedNpc || !state.hasChat || Boolean(state.running) || activeOnlyNpcs.length < 2;
          wbActions.innerHTML = isArchivedNpc
-           ? `<button class="eg-btn eg-btn-accent-soft" type="button" data-action="restoreNpc" data-npc-id="${escapeHtml(selectedNpcId)}" ${state.running ? 'disabled' : ''}>移回活跃</button>`
+           ? `<button class="eg-btn eg-btn-accent-soft" type="button" data-action="restoreNpc" data-npc-id="${escapeHtml(selectedNpcId)}" ${state.running ? 'disabled' : ''}>移回活跃</button>
+              <button class="eg-btn eg-btn-ghost eg-btn-danger" type="button" data-action="deleteNpc" data-npc-id="${escapeHtml(selectedNpcId)}" ${state.running ? 'disabled' : ''}>删除角色</button>`
            : `<button class="eg-btn eg-btn-ghost" type="button" data-action="openMergeNpc" ${mergeDisabled ? 'disabled' : ''}>合并到…</button>
-              <button class="eg-btn eg-btn-ghost" type="button" data-action="archiveNpc" ${state.running ? 'disabled' : ''}>移入背景</button>`;
+              <button class="eg-btn eg-btn-ghost" type="button" data-action="archiveNpc" ${state.running ? 'disabled' : ''}>移入背景</button>
+              <button class="eg-btn eg-btn-ghost eg-btn-danger" type="button" data-action="deleteNpc" data-npc-id="${escapeHtml(selectedNpcId)}" ${state.running ? 'disabled' : ''}>删除角色</button>`;
        }
     }
     
@@ -1969,7 +1971,7 @@ async function handleClick(event) {
             switchTab('backfill');
             return;
         }
-        if (['createNpc', 'archiveNpc', 'restoreNpc', 'loadCharacterSeed', 'importCharacterSeed', 'openMergeNpc', 'cancelMergeNpc', 'confirmMergeNpc'].includes(action)) {
+        if (['createNpc', 'archiveNpc', 'restoreNpc', 'deleteNpc', 'loadCharacterSeed', 'importCharacterSeed', 'openMergeNpc', 'cancelMergeNpc', 'confirmMergeNpc'].includes(action)) {
             const panel = root();
             const state = actions.getState();
             const chatId = state.inspector?.chatId;
@@ -1996,6 +1998,20 @@ async function handleClick(event) {
                 } else if (action === 'restoreNpc') {
                     const result = await actions.restoreNpc(button.dataset.npcId);
                     if (stillHere()) selectedNpcId = result?.npcId || button.dataset.npcId || selectedNpcId;
+                } else if (action === 'deleteNpc') {
+                    const targetNpcId = button.dataset.npcId || npcId;
+                    if (!targetNpcId || targetNpcId === '__ALL__' || targetNpcId === '__USER__') return;
+                    if (!actions?.deleteNpc) throw Error('当前版本暂不支持删除角色');
+                    const confirmMsg = `确定彻底删除角色「${targetNpcId}」吗？该角色会从角色列表中永久移除，其既有记忆将保留为共同历史或转入「旁白背景设定」（不会丢失剧情）。`;
+                    if (typeof globalThis.confirm === 'function' && !globalThis.confirm(confirmMsg)) {
+                        return;
+                    }
+                    const result = await actions.deleteNpc(targetNpcId);
+                    if (stillHere()) {
+                        selectedNpcId = '__ALL__';
+                        render(panel, actions.getState());
+                        setNotice(`✓ 已删除角色「${result?.deletedNpcId || targetNpcId}」（${result?.preservedSharedFacts ?? 0} 条共同记忆已保留，${result?.convertedBackgroundFacts ?? 0} 条转入旁白背景）`, 'ok');
+                    }
                 } else if (action === 'openMergeNpc') {
                     if (state.running) throw Error('回填期间不能合并角色，请等待当前记忆任务结束');
                     const npcs = Array.isArray(state.inspector?.npcs) ? state.inspector.npcs : [];
