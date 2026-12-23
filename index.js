@@ -34,7 +34,8 @@ import {
     formatEmptySmartBackfillMessage,
     estimateTokens,
     estimateBatchTokens,
-    resolveBackfillBudget
+    resolveBackfillBudget,
+    computeBackfillResponseLength
 } from './backfill.js';
 import { mountMemoryWand, refreshMemoryPanel, openMemoryCenter, toggleMemoryCenter, isOpen as isMemoryCenterOpen } from './memory_panel.js';
 import { generateSummary, normalizeProviderConfig, setSessionApiKey, getSavedApiKeyState, testProviderApi, fetchProviderModels, detectTransAmKernel, isTransAmPluginToolDisabled, buildBackfillSystemPrompt, detectProviderModelInfo } from './provider_api.js';
@@ -1410,7 +1411,10 @@ async function startBackfill(mode = 'gap') {
     const isRateLimitError = err => err?.status === 429 || /429|too many requests|rate limit/i.test(`${err?.message || ''} ${err?.rawMessage || ''}`);
     const isContextOverflowError = err => err?.status === 413 || ((err?.status === 400 || !err?.status) && /context length|token limit|too many tokens|exceeds|maximum context/i.test(`${err?.message || ''} ${err?.rawMessage || ''}`));
     const isMaxTokensParamError = err => (err?.status === 400 || !err?.status) && /max_tokens|maxOutputTokens|max_completion_tokens|output token/i.test(`${err?.message || ''} ${err?.rawMessage || ''}`);
-    const isOutputTruncationError = err => err?.code === 'MAX_TOKENS' || /MAX_TOKENS|达到上限被截断|仅返回思考过程/i.test(`${err?.message || ''} ${err?.rawMessage || ''}`);
+    const isOutputTruncationError = err =>
+        err?.code === 'TRUNCATED_MAX_TOKENS' ||
+        err?.code === 'MAX_TOKENS' ||
+        /TRUNCATED_MAX_TOKENS|MAX_TOKENS|达到上限被截断|仅返回思考过程/i.test(`${err?.message || ''} ${err?.rawMessage || ''}`);
     const isRecoverableDecodeError = err => ['MODEL_REFUSAL', 'INVALID_JSON', 'EMPTY_OUTPUT', 'DECODE_VALIDATION'].includes(err?.code);
     const isTransientRetryError = err =>
         err?.code === 'TIMEOUT' ||
@@ -1425,7 +1429,7 @@ async function startBackfill(mode = 'gap') {
             `${err?.message || ''} ${err?.rawMessage || ''}`
         );
     const isSplitableBatchError = err =>
-        ['INVALID_JSON', 'EMPTY_OUTPUT', 'DECODE_VALIDATION'].includes(err?.code) ||
+        ['INVALID_JSON', 'EMPTY_OUTPUT', 'DECODE_VALIDATION', 'TRUNCATED_MAX_TOKENS'].includes(err?.code) ||
         isOutputTruncationError(err) ||
         isContextOverflowError(err) ||
         isSplitableGatewayOrTimeoutError(err);
@@ -1476,17 +1480,22 @@ async function startBackfill(mode = 'gap') {
         const liveAnchor = graph.timeAnchor || timeAnchor;
         const anchorHeader = `TIMELINE ANCHOR: baseline="${liveAnchor.baseLabel}", latest="${liveAnchor.currentLabel}"`;
         const prompt = `${anchorHeader}\n\n${rawPrompt}`;
+        let lastMeta = null;
         const callOnce = async () => {
-            const responseLength = omitResponseLength
-                ? undefined
-                : Math.min(budget.maxOutputTokens, Math.max(8192, 4096 + targetBatch.length * 800));
+            lastMeta = null;
+            const responseLength = computeBackfillResponseLength({
+                budget,
+                batchLength: targetBatch.length,
+                omitResponseLength,
+            });
             return await generateSummary(apiCfg, {
                 systemPrompt: attemptSysPrompt,
                 prompt,
                 ...(responseLength !== undefined ? { responseLength } : {}),
                 bypassTransAmFetch: bypassKernelTool,
                 signal: controller?.signal,
-                timeoutMs: resolveSummaryTimeoutMs(getSettings())
+                timeoutMs: resolveSummaryTimeoutMs(getSettings()),
+                onMeta: (meta) => { lastMeta = meta; },
             }, ctx);
         };
         let raw;
@@ -1505,8 +1514,12 @@ async function startBackfill(mode = 'gap') {
             return { aborted: false, decoded: decodeWithKnown(raw, targetBatch) };
         } catch (decodeErr) {
             console.error(MODULE, '回填模型原始输出:', raw);
-            if (decodeErr && typeof decodeErr === 'object' && !decodeErr.code) {
-                decodeErr.code = 'DECODE_VALIDATION';
+            if (decodeErr && typeof decodeErr === 'object') {
+                if (lastMeta?.truncated === true) {
+                    decodeErr.code = 'TRUNCATED_MAX_TOKENS';
+                } else if (!decodeErr.code) {
+                    decodeErr.code = 'DECODE_VALIDATION';
+                }
             }
             throw decodeErr;
         }
@@ -1526,6 +1539,11 @@ async function startBackfill(mode = 'gap') {
                     forceToolFreeBypass = true;
                     toolDiscardBlockedNonBypass = true;
                     setProgress('检测到上游因工具调用异常丢弃响应 (502)，已自动切换无工具直连模式重试…');
+                    continue;
+                }
+                if (err?.code === 'TRUNCATED_MAX_TOKENS' && !omitResponseLength) {
+                    omitResponseLength = true;
+                    setProgress('检测到输出达到上限（思考链可能占满输出额度），已自动解除 max_tokens 限制原批重试…');
                     continue;
                 }
                 if (err?.code === 'EMPTY_OUTPUT') {

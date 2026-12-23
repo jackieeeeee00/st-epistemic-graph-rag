@@ -1204,10 +1204,18 @@ export function estimateTokens(text) {
     return Math.ceil(total);
 }
 
+const THINKING_MODEL_RE = /gemini-2\.5|gemini-3|gemini-4|gemini-helium|claude-3\.7|claude-3-7|claude-4|claude-sonnet-4|claude-opus-4|gpt-5|\bo1(?:-|\b)|\bo3(?:-|\b)|\bo4(?:-|\b)|deepseek-r1|deepseek-reasoner|\bqwq\b|qwen-?3|thinking|reasoner/i;
+
+export function isThinkingCapableModel(model = '') {
+    const modelLower = String(model || '').trim().toLowerCase();
+    return Boolean(modelLower && THINKING_MODEL_RE.test(modelLower));
+}
+
 export function resolveBackfillBudget({ batchTokens = 0, model = '', maxContext = 0 } = {}) {
     const rawManual = Number(batchTokens);
     const isManual = Number.isFinite(rawManual) && rawManual > 0;
     const modelLower = String(model || '').trim().toLowerCase();
+    const isThinkingModel = isThinkingCapableModel(modelLower);
     const rawMaxContext = Number(maxContext);
     const validMaxContext = Number.isFinite(rawMaxContext) && rawMaxContext > 0 ? Math.floor(rawMaxContext) : 0;
 
@@ -1215,7 +1223,7 @@ export function resolveBackfillBudget({ batchTokens = 0, model = '', maxContext 
     if (isManual) {
         inputTokens = clampInt(rawManual, 1500, 200000);
     } else {
-        if (/gemini-2\.5|gemini-3|gemini-4|gemini-pro|gemini-flash|claude-3\.5|claude-3-5|claude-3\.7|claude-4|claude-sonnet-4|claude-opus-4|gpt-4\.1|gpt-5/.test(modelLower)) {
+        if (/gemini-2\.5|gemini-3|gemini-4|gemini-helium|gemini-pro|gemini-flash|claude-3\.5|claude-3-5|claude-3\.7|claude-4|claude-sonnet-4|claude-opus-4|gpt-4\.1|gpt-5/.test(modelLower)) {
             inputTokens = 100000;
         } else if (/deepseek|gpt-4o|qwen|glm-4|moonshot|kimi/.test(modelLower)) {
             inputTokens = 48000;
@@ -1234,9 +1242,11 @@ export function resolveBackfillBudget({ batchTokens = 0, model = '', maxContext 
         : clampInt(Math.floor(inputTokens / 1200), 4, 24);
 
     let maxOutputTokens = 16384;
-    if (/gemini-2\.5|gemini-3|gemini-4/.test(modelLower)) {
+    if (/gemini-2\.5|gemini-3|gemini-4|gemini-helium/.test(modelLower)) {
+        maxOutputTokens = 65536;
+    } else if (isThinkingModel) {
         maxOutputTokens = 32768;
-    } else if (/claude-3\.5|claude-3-5|claude-3\.7|claude-4|claude-sonnet-4|claude-opus-4|gpt-4\.1|gpt-5/.test(modelLower)) {
+    } else if (/claude-3\.5|claude-3-5|gpt-4\.1/.test(modelLower)) {
         maxOutputTokens = 16384;
     } else if (/deepseek/.test(modelLower)) {
         maxOutputTokens = 8192;
@@ -1246,8 +1256,20 @@ export function resolveBackfillBudget({ batchTokens = 0, model = '', maxContext 
         inputTokens,
         maxCount,
         maxOutputTokens,
+        isThinkingModel,
         mode: isManual ? 'manual' : 'auto',
     };
+}
+
+export function computeBackfillResponseLength({ budget = null, batchLength = 1, omitResponseLength = false } = {}) {
+    if (omitResponseLength) return undefined;
+    if (budget?.isThinkingModel) {
+        return Math.max(32768, Number(budget.maxOutputTokens) || 65536);
+    }
+    return Math.min(
+        Number(budget?.maxOutputTokens) || 16384,
+        Math.max(8192, 4096 + Math.max(1, Number(batchLength) || 1) * 800)
+    );
 }
 
 export function estimateBatchTokens(batch, { overheadTokens = 900, perSourceOverheadTokens = 32 } = {}) {
