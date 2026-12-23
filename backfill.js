@@ -1291,7 +1291,8 @@ export function nextBatch(sources, graph, maxCountOrOptions = 2, maxChars = 3600
         const maxCount = Math.max(1, Number(maxCountOrOptions.maxCount ?? 64) || 64);
         let usedTokens = overheadTokens;
         for (const s of sources) {
-            if (graph.events.get(s.key)?.backfill?.stamp === s.stamp) continue;
+            const receipt = graph.events.get(s.key)?.backfill;
+            if (receipt?.stamp === s.stamp && receipt.usable !== false) continue;
             const itemTokens = estimateTokens(s.text) + perSourceOverheadTokens;
             if (batch.length && (batch.length >= maxCount || usedTokens + itemTokens > maxTokens)) break;
             batch.push(s);
@@ -1302,7 +1303,8 @@ export function nextBatch(sources, graph, maxCountOrOptions = 2, maxChars = 3600
     const maxCount = maxCountOrOptions;
     let chars = 0;
     for (const s of sources) {
-        if (graph.events.get(s.key)?.backfill?.stamp === s.stamp) continue;
+        const receipt = graph.events.get(s.key)?.backfill;
+        if (receipt?.stamp === s.stamp && receipt.usable !== false) continue;
         if (batch.length && (batch.length >= maxCount || chars + s.text.length > maxChars)) break;
         batch.push(s);
         chars += s.text.length;
@@ -1460,6 +1462,7 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime } = {}
         const ids = new Map();
         const facts = [];
         const warnings = [];
+        const attemptedFacts = item.facts.length;
         let skippedFacts = 0;
         for (const f of item.facts) {
             totalAttemptedFacts++;
@@ -1545,6 +1548,8 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime } = {}
             },
             facts,
             epistemicGrants: grants,
+            attemptedFacts,
+            skippedFacts,
             skipped: skippedCount,
             skippedCount,
             warnings,
@@ -1552,6 +1557,13 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime } = {}
     });
     if (totalAttemptedFacts > 0 && totalValidFacts === 0) throw Error('事实缺少可核对的来源引文，当前批未保存');
     return decoded;
+}
+
+export function isBackfillItemUsable(item) {
+    if (!item || typeof item !== 'object') return false;
+    if (Array.isArray(item.facts) && item.facts.length > 0) return true;
+    if (item.event?.backfill?.book) return false;
+    return Number(item.attemptedFacts || 0) === 0 && Number(item.skippedFacts || 0) === 0;
 }
 
 export function updateCoverage(graph, sources) {
