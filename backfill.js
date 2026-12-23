@@ -1,6 +1,7 @@
 // TRANS-AM uses this fingerprint to bind an archive entry to the selected chat swipe.
 import { GHOST_HIDE_META_KEY } from './ghost_hide.js';
 import { normalizeStoryTime } from './long_term_graph_rag.js';
+const OOC_FLOOR_META_KEY = 'epistemic_graph_ooc';
 const META = 'ta_big_summary_v1';
 function hash(text, value = 2166136261) {
     for (let i = 0; i < text.length; i++) value = Math.imul(value ^ text.charCodeAt(i), 16777619);
@@ -26,8 +27,8 @@ export function summaryBook(ctx) {
     return (meta?.book || (meta?.ownerChatId ? '' : ctx.chatMetadata?.world_info) || '').trim();
 }
 
-export const NARRATIVE_STRIP_RE = /<(ta_graph_delta|graph_op|ta_npc_inner|tw_npc_inner|ta_inner|ta_plan|ta_resolve|thinking|think|thought)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi;
-export const QUERY_NOISE_TAG_RE = /<(ta_graph_delta|graph_op|ta_npc_inner|tw_npc_inner|ta_inner|ta_plan|ta_resolve|thinking|think|thought|ta_status|ta_choices|ta_hub|ta_record|UpdateVariable|JSONPatch)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)|\[第\d+楼历史隔离：[^\]]*\]|【本角色未注意到该段细节】|【未察觉细节】/gi;
+export const NARRATIVE_STRIP_RE = /<(ta_graph_delta|ta_graph_retcon|graph_op|ta_npc_inner|tw_npc_inner|ta_inner|ta_plan|ta_resolve|thinking|think|thought)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi;
+export const QUERY_NOISE_TAG_RE = /<(ta_graph_delta|ta_graph_retcon|graph_op|ta_npc_inner|tw_npc_inner|ta_inner|ta_plan|ta_resolve|thinking|think|thought|ta_status|ta_choices|ta_hub|ta_record|UpdateVariable|JSONPatch)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)|\[第\d+楼历史隔离：[^\]]*\]|【本角色未注意到该段细节】|【未察觉细节】/gi;
 
 export const DEFAULT_BACKFILL_STORY_FILTER = Object.freeze({
     includeTags: '',
@@ -37,13 +38,13 @@ export const DEFAULT_BACKFILL_STORY_FILTER = Object.freeze({
 });
 
 export const DEFAULT_ASSISTANT_NOISE_TAGS = Object.freeze([
-    'ta_graph_delta', 'graph_op', 'thinking', 'think', 'thought', 'ta_resolve',
+    'ta_graph_delta', 'ta_graph_retcon', 'graph_op', 'thinking', 'think', 'thought', 'ta_resolve',
     'ta_plan', 'ta_status', 'ta_hub', 'ta_record', 'ta_user_record', 'ta_choices', 'ta_npc_inner', 'ta_noise_pad', 'ta_source',
     'tw_plan', 'tw_status', 'tw_hub', 'tw_record', 'tw_user_record', 'tw_choices', 'tw_npc_inner', 'tw_noise_pad', 'tw_source',
     'UpdateVariable', 'JSONPatch', 'VariableUpdate', 'style', 'script',
 ]);
 
-const DEFAULT_ASSISTANT_STRIP_RE = /<(ta_graph_delta|graph_op|thinking|think|thought|ta_resolve|(?:ta|tw)_(?:plan|status|hub|record|user_record|choices|npc_inner|noise_pad|source)|UpdateVariable|JSONPatch|VariableUpdate|style|script)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi;
+const DEFAULT_ASSISTANT_STRIP_RE = /<(ta_graph_delta|ta_graph_retcon|graph_op|thinking|think|thought|ta_resolve|(?:ta|tw)_(?:plan|status|hub|record|user_record|choices|npc_inner|noise_pad|source)|UpdateVariable|JSONPatch|VariableUpdate|style|script)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi;
 
 const VALID_TAG_NAME_RE = /^[\p{L}\p{N}_][\p{L}\p{N}_:.-]*$/u;
 const ALLOWED_REGEX_FLAGS_RE = /^[gimsu]*$/;
@@ -1105,7 +1106,7 @@ export function planSources(ctx, bookName, book, onlyBook = false, { tailReserve
         const chatLen = Array.isArray(ctx.chat) ? ctx.chat.length : 0;
         const maxGapIndex = tailReserve > 0 ? Math.max(0, chatLen - tailReserve) : chatLen;
         ctx.chat.forEach((m, i) => {
-            if (i >= maxGapIndex || archived.has(i) || (m.is_system && m.extra?.[GHOST_HIDE_META_KEY] !== true)) return;
+            if (i >= maxGapIndex || archived.has(i) || m?.extra?.[OOC_FLOOR_META_KEY] === true || (m.is_system && m.extra?.[GHOST_HIDE_META_KEY] !== true)) return;
             const { role, text } = rowData(m);
             if (role !== 'assistant') {
                 if (text.trim()) sources.push({ key: JSON.stringify(['chat', i]), refs: [[i, floorStamp(m)]], text: (m.name || role) + '：' + text });

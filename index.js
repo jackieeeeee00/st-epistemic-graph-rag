@@ -9,7 +9,7 @@ import {
 } from '../../../../script.js';
 import { GraphStorage } from './db_store.js';
 import { EmbeddingService } from './embedding_service.js';
-import { LongTermEpistemicGraph } from './long_term_graph_rag.js';
+import { LongTermEpistemicGraph, STATUS_FIELDS } from './long_term_graph_rag.js';
 import { importGraphJson as importGraphJsonImpl, exportGraphJson as exportGraphJsonImpl, buildExportFilename } from './graph_io.js';
 import {
     summaryBook,
@@ -257,6 +257,208 @@ function clearGenerationPrompts() {
 
 function log(...args) {
     if (getSettings().debugLog) console.log(MODULE, ...args);
+}
+
+export const OOC_FLOOR_META_KEY = 'epistemic_graph_ooc';
+const activeOocGenerationChats = new Set();
+
+function checkPresetOocReviewEnabled(preset) {
+    if (!preset || typeof preset !== 'object') return null;
+    if (Array.isArray(preset.prompt_order)) {
+        const globalEntry = preset.prompt_order.find(e => e && (e.character_id === 100001 || String(e.character_id) === '100001') && Array.isArray(e.order));
+        const orderedEntries = globalEntry ? [globalEntry, ...preset.prompt_order.filter(e => e !== globalEntry)] : preset.prompt_order;
+        for (const entry of orderedEntries) {
+            if (!entry || !Array.isArray(entry.order)) continue;
+            const hit = entry.order.find(item => item && item.identifier === 'ta-ooc-review');
+            if (hit) {
+                return hit.enabled === true;
+            }
+        }
+    }
+    if (Array.isArray(preset.prompts)) {
+        const p = preset.prompts.find(item => item && item.identifier === 'ta-ooc-review');
+        if (p) {
+            return p.enabled === true;
+        }
+    }
+    return null;
+}
+
+export function isTransAmOocReviewActive(context = getContext(), env = globalThis) {
+    try {
+        const candidates = [];
+        if (context?.chatCompletionSettings && typeof context.chatCompletionSettings === 'object') {
+            candidates.push(context.chatCompletionSettings);
+        }
+        if (env?.oai_settings && typeof env.oai_settings === 'object') {
+            candidates.push(env.oai_settings);
+        }
+        const presetManager = typeof context?.getPresetManager === 'function'
+            ? context.getPresetManager('openai')
+            : null;
+        if (presetManager && typeof presetManager.getCompletionPresetByName === 'function') {
+            const selectedName = typeof presetManager.getSelectedPresetName === 'function'
+                ? presetManager.getSelectedPresetName()
+                : undefined;
+            const presetObj = selectedName !== undefined
+                ? presetManager.getCompletionPresetByName(selectedName)
+                : presetManager.getCompletionPresetByName();
+            if (presetObj && typeof presetObj === 'object') {
+                candidates.push(presetObj);
+            }
+        }
+        for (const cand of candidates) {
+            const verdict = checkPresetOocReviewEnabled(cand);
+            if (verdict !== null) return verdict;
+        }
+        if (env?.document && typeof env.document.querySelector === 'function') {
+            const btn = env.document.querySelector('[data-ta-mini-ooc]');
+            if (btn && typeof btn.getAttribute === 'function') {
+                return btn.getAttribute('aria-pressed') === 'true';
+            }
+        }
+    } catch { /* ignore */ }
+    return false;
+}
+
+function buildOocRetconProtocolPrompt() {
+    return `[TRANS-AM 拷打模式联动 · 记忆图谱只读核对与修订协议]
+当前处于 OOC 拷打/讨论模式：
+1. 上文记忆参考中的每条事实均附带短编号（如 [id=f12]），可用于核对既有剧情事实、知情者与状态。
+2. 纯讨论、分析、挑错或提出修改建议阶段，**禁止输出任何标签**（严禁输出任何记忆建图标签或 <ta_graph_retcon>），绝不将 OOC 讨论记入角色记忆。
+3. **仅当用户明确确认要删除或修改某条既有剧情/设定时**，在回复末尾附带修订标签（各字段均可选，仅包含用户已确认的改动）：
+<ta_graph_retcon>{"delete":["f12"],"update":[{"id":"f15","content":"..."}],"status":{"角色名":{"location":"...","state":"..."}},"relations":[{"from":"角色A","to":"角色B","label":"..."}]}</ta_graph_retcon>`;
+}
+
+export function parseAndApplyGraphRetcon(messageText, messageId, targetGraph = graph, options = {}) {
+    const emptyResult = { applied: false, deletedCount: 0, updatedCount: 0, statusUpdated: false, relationsUpdated: false };
+    if (!messageText || typeof messageText !== 'string' || !targetGraph) return emptyResult;
+
+    const cleanedText = messageText.replace(/<(thinking|think|thought|ta_plan)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '');
+    const retconRegex = /<ta_graph_retcon\b[^>]*>([\s\S]*?)<\/ta_graph_retcon\s*>/gi;
+    let lastMatch = null;
+    let match;
+    while ((match = retconRegex.exec(cleanedText)) !== null) {
+        lastMatch = match;
+    }
+    if (!lastMatch) return emptyResult;
+
+    let payload = null;
+    try {
+        payload = extractLastJsonPayload(lastMatch[1]);
+    } catch (err) {
+        console.error(MODULE, '解析 <ta_graph_retcon> 失败:', err);
+        return emptyResult;
+    }
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+        return emptyResult;
+    }
+
+    const shortIdMap = new Map();
+    if (targetGraph.facts instanceof Map) {
+        for (const fact of targetGraph.facts.values()) {
+            if (fact?.shortId && fact?.id) {
+                shortIdMap.set(fact.shortId, fact.id);
+            }
+        }
+    }
+    const resolveRealFactId = (rawId) => {
+        if (typeof rawId !== 'string' && typeof rawId !== 'number') return '';
+        const key = String(rawId).trim();
+        if (!key) return '';
+        if (shortIdMap.has(key)) return shortIdMap.get(key);
+        const resolved = typeof targetGraph.resolveFactRef === 'function' ? targetGraph.resolveFactRef(key) : null;
+        return resolved?.id || key;
+    };
+
+    let deletedCount = 0;
+    let updatedCount = 0;
+    let statusUpdated = false;
+    let relationsUpdated = false;
+
+    if (Array.isArray(payload.delete)) {
+        for (const rawId of payload.delete) {
+            const realId = resolveRealFactId(rawId);
+            if (realId && typeof targetGraph.removeFact === 'function' && targetGraph.removeFact(realId)) {
+                deletedCount++;
+            }
+        }
+    }
+
+    if (Array.isArray(payload.update)) {
+        for (const item of payload.update) {
+            if (!item || typeof item !== 'object') continue;
+            const realId = resolveRealFactId(item.id);
+            if (!realId || typeof targetGraph.updateFact !== 'function') continue;
+            const patch = {};
+            for (const key of ['content', 'timestamp', 'location', 'isSecret', 'isCore', 'keywords']) {
+                if (Object.prototype.hasOwnProperty.call(item, key) && item[key] !== undefined) {
+                    patch[key] = item[key];
+                }
+            }
+            if (Object.keys(patch).length === 0) continue;
+            const res = targetGraph.updateFact(realId, patch);
+            if (res?.ok) {
+                updatedCount++;
+            }
+        }
+    }
+
+    if (payload.status && typeof payload.status === 'object' && !Array.isArray(payload.status)) {
+        const floor = Number.isFinite(Number(messageId)) ? Math.max(0, Math.floor(Number(messageId))) : null;
+        for (const [rawNpc, fields] of Object.entries(payload.status)) {
+            if (!fields || typeof fields !== 'object' || Array.isArray(fields)) continue;
+            const resolvedNpc = typeof targetGraph.resolveNpcId === 'function' ? targetGraph.resolveNpcId(rawNpc) : rawNpc;
+            if (!resolvedNpc || !targetGraph.npcs?.has(resolvedNpc)) continue;
+            const retconStatusFields = typeof STATUS_FIELDS !== 'undefined'
+                ? STATUS_FIELDS
+                : ['location', 'state', 'mood', 'outfit', 'goal'];
+            for (const field of retconStatusFields) {
+                if (Object.prototype.hasOwnProperty.call(fields, field) && typeof fields[field] === 'string') {
+                    if (typeof targetGraph.setManualStatusOverride === 'function') {
+                        const res = targetGraph.setManualStatusOverride(resolvedNpc, field, fields[field], floor);
+                        if (res?.ok) statusUpdated = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if (Array.isArray(payload.relations) && payload.relations.length > 0 && targetGraph.events instanceof Map) {
+        const validRelations = [];
+        for (const rel of payload.relations) {
+            if (!rel || typeof rel !== 'object') continue;
+            const rawFrom = typeof rel.from === 'string' ? rel.from.trim() : '';
+            const rawTo = typeof rel.to === 'string' ? rel.to.trim() : '';
+            if (!rawFrom || !rawTo) continue;
+            const from = typeof targetGraph.resolveNpcId === 'function' ? targetGraph.resolveNpcId(rawFrom) : rawFrom;
+            const to = typeof targetGraph.resolveNpcId === 'function' ? targetGraph.resolveNpcId(rawTo) : rawTo;
+            if (!from || !to || from === to) continue;
+            if (!targetGraph.npcs?.has(from) && !targetGraph.npcs?.has(to)) continue;
+            const label = rel.label == null ? '' : String(rel.label).trim().slice(0, 60);
+            validRelations.push({ from, to, label });
+        }
+        if (validRelations.length > 0) {
+            const numericFloor = Number.isFinite(Number(messageId)) ? Math.max(0, Math.floor(Number(messageId))) : 0;
+            let retconEvId = `evt_retcon_${numericFloor}`;
+            while (targetGraph.events.has(retconEvId)) {
+                retconEvId += '_r';
+            }
+            targetGraph.events.set(retconEvId, {
+                id: retconEvId,
+                messageId: numericFloor,
+                timestamp: `第${numericFloor}楼`,
+                location: '',
+                participants: [],
+                summary: '',
+                relationDelta: validRelations
+            });
+            relationsUpdated = true;
+        }
+    }
+
+    const applied = deletedCount > 0 || updatedCount > 0 || statusUpdated || relationsUpdated;
+    return { applied, deletedCount, updatedCount, statusUpdated, relationsUpdated };
 }
 
 function toast(msg, level = 'info') {
@@ -980,7 +1182,7 @@ function buildCleanQuery(chat, floors, npc, isSceneMode = false, storyFilter = n
     const lines = [];
     const filter = storyFilter || currentStoryFilter();
     for (let i = chat.length - 1; i >= 0 && lines.length < 2; i--) {
-        if (chat[i]?.is_system) continue;
+        if (chat[i]?.is_system || chat[i]?.extra?.[OOC_FLOOR_META_KEY] === true) continue;
         if (!isSceneMode && npc && isKnownAbsent(npc, floors[i])) continue;
         const resolved = extractQueryFloorText(chat[i], filter);
         const cleaned = resolved.text;
@@ -998,7 +1200,7 @@ export function buildStructuredQuery(chat, floors, npc, isSceneMode = false, sto
     let contextQuery = '';
     for (let i = chat.length - 1; i >= 0; i--) {
         const m = chat[i];
-        if (!m || m.is_system) continue;
+        if (!m || m.is_system || m.extra?.[OOC_FLOOR_META_KEY] === true) continue;
         const floor = Array.isArray(floors) ? floors[i] : i;
         if (!isSceneMode && npc && isKnownAbsent(npc, floor)) continue;
         if (m.is_user && !userQuery) {
@@ -1137,6 +1339,19 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
     const topK = Number(s.topK) || 8;
     const maxPromptChars = Number(s.maxPromptChars) || 3200;
 
+    const isOocReview = isTransAmOocReviewActive(context);
+    if (isOocReview) {
+        activeOocGenerationChats.add(startChatId);
+        const lastUserIdx = rawChat.findLastIndex(m => m && m.is_user && !m.is_system);
+        const targetUserMsg = lastUserIdx >= 0
+            ? rawChat[lastUserIdx]
+            : (chat[chat.length - 1]?.is_user ? chat[chat.length - 1] : null);
+        if (targetUserMsg && targetUserMsg.extra?.[OOC_FLOOR_META_KEY] !== true) {
+            targetUserMsg.extra = { ...(targetUserMsg.extra || {}), [OOC_FLOOR_META_KEY]: true };
+            Promise.resolve(context.saveChat?.()).catch(() => {});
+        }
+    }
+
     let scenePrompt = '';
     let activeFacts = [];
     let historicalFacts = [];
@@ -1200,7 +1415,11 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
     }
 
     if (type !== 'continue') {
-        const useSceneTurnTag = isSceneMode || !graph.npcs.has(resolvedNpc) || looksLikeCardTitleLabel(activeNpc);
+        if (isOocReview) {
+            graph._lastPromptedConsolidationKey = null;
+            setExtensionPrompt(BUILD_PROMPT_TAG, buildOocRetconProtocolPrompt(), extension_prompt_types.IN_CHAT, 1);
+        } else {
+            const useSceneTurnTag = isSceneMode || !graph.npcs.has(resolvedNpc) || looksLikeCardTitleLabel(activeNpc);
         const turnTag = useSceneTurnTag ? 'scene' : Array.from(resolvedNpc || activeNpc, char => /[A-Za-z0-9_-]/.test(char) ? char : `u${char.codePointAt(0).toString(16)}`).join('_');
         const anchor = graph.ensureBaselineTimeAnchor(rawChat);
         const timelineConstraint = `[当前剧情时间基准] 起始锚点：${anchor.baseLabel} | 最新已知时间：${anchor.currentLabel}（第${anchor.currentFloor}楼）。请延续该时间线在 storyTime 中写出本回合事件发生的具体时间。`;
@@ -1239,6 +1458,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
         }
         const protagonistProfile = resolveProtagonistProfile(context, rawChat);
         setExtensionPrompt(BUILD_PROMPT_TAG, `${buildGraphRulesText(s, protagonistProfile)}\n\n${timelineConstraint}\n\nAdditional constraints:\n${extraConstraints.join('\n')}${consolidateTagBlock}`, extension_prompt_types.IN_CHAT, 1);
+        }
     }
 
     if (isSceneMode) {
@@ -2786,6 +3006,36 @@ const wandActions = {
         refreshMemoryPanel();
         return res;
     },
+    async deleteNpc(npcId) {
+        const chatId = currentChatId();
+        if (!npcId || !chatId || chatId !== activeGraphChatId || backfillJob) {
+            throw Error('请先打开聊天并等待当前记忆任务结束');
+        }
+        const res = await enqueueGraphWrite(chatId, async () => {
+            if (currentChatId() !== chatId || activeGraphChatId !== chatId) return { cancelled: true };
+            const s = getSettings();
+            const curSpeaker = s.activeSpeaker ? String(s.activeSpeaker).trim() : '';
+            const resolvedSpeakerBefore = curSpeaker ? graph.resolveNpcId(curSpeaker) : '';
+            const result = typeof graph.deleteNpc === 'function' ? graph.deleteNpc(npcId) : null;
+            if (!result) return { ok: false, message: '角色不存在或无法删除' };
+            if (curSpeaker) {
+                if (
+                    curSpeaker.toLowerCase() === String(npcId).trim().toLowerCase() ||
+                    resolvedSpeakerBefore === result.deletedNpcId ||
+                    curSpeaker.toLowerCase() === result.deletedNpcId.toLowerCase()
+                ) {
+                    s.activeSpeaker = '';
+                    persistSettings();
+                }
+            }
+            await persistCurrentGraph(chatId);
+            updateStatus();
+            return { ok: true, chatId, ...result };
+        });
+        if (!res?.ok) throw Error(res?.cancelled ? '当前聊天已切换，删除角色已取消' : (res?.message || '删除角色失败'));
+        refreshMemoryPanel();
+        return res;
+    },
     async createNpc({ name = '', aliases = [], abilities = [] } = {}) {
         const chatId = currentChatId();
         const npcName = String(name || '').trim();
@@ -3805,9 +4055,10 @@ function updateStatus(extra) {
     const hasChat = Boolean(ctx?.chatId);
     const { userNames } = resolveProtagonistIdentity(ctx, ctx?.chat);
     const nonUserNpcsCount = Array.from(graph.npcs.keys()).filter(id => !isUserIdentity(id, userNames)).length;
-    const pillText = hasChat
+    const oocTag = isTransAmOocReviewActive(ctx) ? ' 🔥 拷打模式联动中' : '';
+    const pillText = (hasChat
         ? `${nonUserNpcsCount} 位角色 · ${graph.facts.size} 条记忆 · 已覆盖 ${graph.coveredFloors.size} 楼 · 小幽灵隐藏 ${pluginHidden} 楼`
-        : '未打开聊天';
+        : '未打开聊天') + oocTag;
     const syncLabel = backendSyncStatus === 'synced'
         ? `已同步后端(${Math.max(1, Math.round(backendSyncBytes / 1024))}KB)`
         : backendSyncStatus === 'too_large'
@@ -3934,6 +4185,37 @@ jQuery(async () => {
                     return;
                 }
                 const messageText = pickNonBlankMessageText(msg?.extra?.transam_history_window?.original, msg?.mes);
+                const isOocTurn = isTransAmOocReviewActive(ctx) || activeOocGenerationChats.has(chatId);
+                activeOocGenerationChats.delete(chatId);
+                if (isOocTurn) {
+                    if (msg && msg.extra?.[OOC_FLOOR_META_KEY] !== true) {
+                        msg.extra = { ...(msg.extra || {}), [OOC_FLOOR_META_KEY]: true };
+                    }
+                    if (Array.isArray(ctx?.chat)) {
+                        for (let idx = messageIndex - 1; idx >= 0; idx--) {
+                            const prev = ctx.chat[idx];
+                            if (!prev || prev.is_system) continue;
+                            if (prev.is_user && prev.extra?.[OOC_FLOOR_META_KEY] !== true) {
+                                prev.extra = { ...(prev.extra || {}), [OOC_FLOOR_META_KEY]: true };
+                            }
+                            break;
+                        }
+                    }
+                    Promise.resolve(ctx.saveChat?.()).catch(() => {});
+                    if (messageText) {
+                        await enqueueGraphWrite(chatId, async () => {
+                            const retconRes = parseAndApplyGraphRetcon(messageText, messageIndex, graph);
+                            if (retconRes.applied) {
+                                await persistCurrentGraph(chatId);
+                                toast(`🔥 拷打修订已同步：修改 ${retconRes.updatedCount} 条、删除 ${retconRes.deletedCount} 条记忆`, 'info');
+                            }
+                            if (mounted && currentChatId() === chatId) updateStatus();
+                        });
+                    } else if (mounted && currentChatId() === chatId) {
+                        updateStatus();
+                    }
+                    return;
+                }
                 if (!messageText) {
                     if (isEligibleAssistantFloor(msg)) {
                         recordRealtimeDeltaMiss(chatId, messageIndex, 'empty_message');
