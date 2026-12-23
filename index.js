@@ -16,6 +16,7 @@ import {
     planSources,
     nextBatch,
     decodeBatch,
+    isBackfillItemUsable,
     updateCoverage,
     extractionRules,
     buildBackfillExtractionRules,
@@ -1372,6 +1373,7 @@ async function startBackfill(mode = 'gap') {
     let replacementPlan;
     const bookSignature = sources => JSON.stringify(sources.filter(s => s.book).map(s => [s.key, s.stamp]));
     let skippedRefusedCount = 0;
+    let skippedUnusableCount = 0;
     const timeAnchor = graph.ensureBaselineTimeAnchor(getContext()?.chat || []);
     const protagonistProfile = resolveProtagonistProfile(ctx, ctx.chat);
     const backfillExtractionRules = buildBackfillExtractionRules({
@@ -1612,6 +1614,9 @@ async function startBackfill(mode = 'gap') {
                     } else {
                         setProgress(formatEmptySmartBackfillMessage({ tailReserve: lastTailReserve, diagnostics: lastBackfillDiagnostics }));
                     }
+                    if (!job.stop && active() && getSettings().autoHideCoveredFloors) {
+                        await syncGhostHiddenFloors(getContext());
+                    }
                     return;
                 }
                 break;
@@ -1623,9 +1628,15 @@ async function startBackfill(mode = 'gap') {
                     await waitWithAbort(RATE_LIMIT_BATCH_PACE_MS, controller?.signal);
                     if (!active()) break;
                 }
-                const savedCount = sources.filter(s => graph.events.get(s.key)?.backfill?.stamp === s.stamp).length;
+                const savedCount = sources.filter(s => {
+                    const receipt = graph.events.get(s.key)?.backfill;
+                    return receipt?.stamp === s.stamp && receipt.usable !== false;
+                }).length;
                 const skipSummary = formatBackfillSkipSummary(lastBackfillDiagnostics);
-                const skipSuffix = skipSummary ? ` · 已跳过: ${skipSummary}` : '';
+                const liveSkipParts = [];
+                if (skippedUnusableCount > 0) liveSkipParts.push(`已跳过 ${skippedUnusableCount} 条未通过校验的来源`);
+                if (skipSummary) liveSkipParts.push(skipSummary);
+                const skipSuffix = liveSkipParts.length ? ` · 已跳过: ${liveSkipParts.join('，')}` : '';
                 const batchTokensEst = estimateBatchTokens(batch, { overheadTokens, perSourceOverheadTokens: 32 });
                 setProgress(`提取中：已保存 ${savedCount}/${sources.length} 个来源；本批 ${batch.length} 条，约 ${batchTokensEst.toLocaleString('en-US')} tokens…${skipSuffix}`);
                 let activeBatch = batch;
@@ -1735,7 +1746,14 @@ async function startBackfill(mode = 'gap') {
                             g => !isProtagonistOrUserIdentity(g?.npcId, protagonistProfile.userNames, staged)
                         );
                     }
-                    item.event.backfill.usable = item.facts.length > 0;
+                    const usable = isBackfillItemUsable(item);
+                    item.event.backfill.usable = usable;
+                    if (usable && item.facts.length === 0 && !item.event.backfill.book) {
+                        item.event.backfill.emptyConfirmed = true;
+                    } else if (!usable) {
+                        skippedKeys.add(item.event.id);
+                        skippedUnusableCount++;
+                    }
                     await staged.ingestEvent(item);
                 }
                 staged.rebuildDerivedIndexes();
@@ -1758,15 +1776,21 @@ async function startBackfill(mode = 'gap') {
             replacementPlan = undefined;
             await syncGhostHiddenFloors(getContext());
         }
+        if (!job.stop && active() && getSettings().autoHideCoveredFloors) {
+            await syncGhostHiddenFloors(getContext());
+        }
         const finalSkipSummary = formatBackfillSkipSummary(lastBackfillDiagnostics);
-        const finalSkipSuffix = finalSkipSummary ? `（跳过：${finalSkipSummary}）` : '';
+        const skipParts = [];
+        if (skippedRefusedCount > 0) skipParts.push(`已跳过 ${skippedRefusedCount} 条拒答来源`);
+        if (skippedUnusableCount > 0) skipParts.push(`已跳过 ${skippedUnusableCount} 条未通过校验的来源`);
+        if (finalSkipSummary) skipParts.push(finalSkipSummary);
         if (job.stop) {
-            setProgress('已停止；已保存 ' + completed + ' 个来源，可恢复' + (finalSkipSummary ? ` · ${finalSkipSummary}` : ''));
+            setProgress('已停止；已保存 ' + completed + ' 个来源，可恢复' + (skipParts.length ? ` · ${skipParts.join('，')}` : ''));
             toast('已停止提取；已保存 ' + completed + ' 个来源，可恢复', 'info');
-        } else if (skippedRefusedCount > 0) {
-            setProgress(`回填完成；处理 ${completed} 个来源（已跳过 ${skippedRefusedCount} 条拒答来源${finalSkipSummary ? `，${finalSkipSummary}` : ''}）`);
+        } else if (skipParts.length > 0) {
+            setProgress(`回填完成；处理 ${completed} 个来源（${skipParts.join('，')}）`);
         } else {
-            setProgress('回填完成；处理 ' + completed + ' 个来源' + finalSkipSuffix);
+            setProgress('回填完成；处理 ' + completed + ' 个来源');
         }
     } catch (e) {
         if (job.stop && e?.name === 'AbortError') {
