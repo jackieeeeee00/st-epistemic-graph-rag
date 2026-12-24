@@ -184,7 +184,11 @@ function remapRefArray(arr, remapFn) {
     return out;
 }
 
-export const STATUS_FIELDS = ['location', 'state', 'mood', 'outfit', 'goal'];
+export const STATUS_FIELDS = ['location', 'state', 'mood', 'outfit', 'goal', 'items', 'personality'];
+
+export function statusFieldMaxLen(field) {
+    return (field === 'items' || field === 'personality') ? 120 : 60;
+}
 
 function cloneStatusOverrideFieldMap(fieldMap) {
     const out = {};
@@ -195,7 +199,7 @@ function cloneStatusOverrideFieldMap(fieldMap) {
         if (typeof ov.value !== 'string') continue;
         const floor = Number.isFinite(Number(ov.floor)) ? Math.max(0, Math.floor(Number(ov.floor))) : 0;
         out[field] = {
-            value: ov.value.trim().slice(0, 60),
+            value: ov.value.trim().slice(0, statusFieldMaxLen(field)),
             floor
         };
     }
@@ -263,7 +267,7 @@ function remapEventRecord(ev, remapFn) {
                 for (const f of STATUS_FIELDS) {
                     if (typeof fields[f] === 'string') {
                         if (!nextStatus[cleanKey]) nextStatus[cleanKey] = {};
-                        nextStatus[cleanKey][f] = fields[f].trim().slice(0, 60);
+                        nextStatus[cleanKey][f] = fields[f].trim().slice(0, statusFieldMaxLen(f));
                     }
                 }
             }
@@ -939,13 +943,77 @@ export class LongTermEpistemicGraph {
             }
         }
 
+        let knowersResult = null;
+        if (Array.isArray(safePatch.knowers)) {
+            knowersResult = this.updateFactKnowers(targetFactId, safePatch.knowers);
+        }
+
         this.rebuildDerivedIndexes();
         return {
             ok: true,
             fact,
             contentChanged,
             distortedChanged,
-            parentUpdated
+            parentUpdated,
+            ...(knowersResult ? { knowers: knowersResult.knowers } : {})
+        };
+    }
+
+    /**
+     * 直接增删修改单条记忆的知情人列表（knowers）
+     */
+    updateFactKnowers(factId, nextKnowerIds = []) {
+        const fact = this.facts.get(factId) || this.resolveFactRef(factId);
+        if (!fact) return null;
+        const targetFactId = fact.id;
+
+        const rawList = Array.isArray(nextKnowerIds) ? nextKnowerIds : [];
+        const nextSet = new Set();
+        for (const raw of rawList) {
+            if (typeof raw !== 'string') continue;
+            const trimmed = raw.trim();
+            if (!trimmed) continue;
+            const resolved = this.ensureNpc(this.resolveNpcId(trimmed));
+            if (resolved) nextSet.add(resolved);
+        }
+
+        const removed = [];
+        for (const [npcId, npcEdges] of this.knowledgeEdges) {
+            if (npcEdges.has(targetFactId) && !nextSet.has(npcId)) {
+                npcEdges.delete(targetFactId);
+                removed.push(npcId);
+            }
+        }
+
+        const added = [];
+        const learnedAtMsg = Number.isFinite(fact.messageId) ? fact.messageId : 0;
+        for (const npcId of nextSet) {
+            this.ensureNpc(npcId);
+            const npcEdges = this.knowledgeEdges.get(npcId);
+            if (!npcEdges.has(targetFactId)) {
+                npcEdges.set(targetFactId, {
+                    factId: targetFactId,
+                    sourceType: 'ACTOR',
+                    sourceNpc: null,
+                    learnedAtMsg,
+                    confidence: 1.0,
+                    distortedContent: null
+                });
+                added.push(npcId);
+            }
+        }
+
+        if (nextSet.size > 0 && fact.narratorBackground === true) {
+            fact.narratorBackground = false;
+        }
+        delete fact._termsCache;
+
+        this.rebuildDerivedIndexes();
+        return {
+            factId: targetFactId,
+            knowers: [...nextSet],
+            added,
+            removed
         };
     }
 
@@ -1250,7 +1318,7 @@ export class LongTermEpistemicGraph {
                 const existingFloor = existingOv && Number.isFinite(Number(existingOv.floor)) ? Number(existingOv.floor) : -Infinity;
                 if (!existingOv || srcFloor > existingFloor) {
                     targetFieldMap[field] = {
-                        value: srcOv.value.trim().slice(0, 60),
+                        value: srcOv.value.trim().slice(0, statusFieldMaxLen(field)),
                         floor: srcFloor
                     };
                 }
@@ -1687,7 +1755,7 @@ export class LongTermEpistemicGraph {
                         if (rawVal === null || rawVal === '') {
                             cleanVal = '';
                         } else if (typeof rawVal === 'string') {
-                            cleanVal = rawVal.trim().slice(0, 60);
+                            cleanVal = rawVal.trim().slice(0, statusFieldMaxLen(field));
                         } else {
                             continue;
                         }
@@ -1945,7 +2013,7 @@ export class LongTermEpistemicGraph {
         const effectiveFloor = (floor !== null && floor !== undefined && Number.isFinite(Number(floor)))
             ? Math.max(0, Math.floor(Number(floor)))
             : this._getMaxNonNegativeEventFloor();
-        const cleanValue = value == null ? '' : String(value).trim().slice(0, 60);
+        const cleanValue = value == null ? '' : String(value).trim().slice(0, statusFieldMaxLen(field));
 
         const existing = this.statusOverrides.get(resolvedNpc) || {};
         existing[field] = { value: cleanValue, floor: effectiveFloor };
@@ -2089,10 +2157,10 @@ export class LongTermEpistemicGraph {
 
         const ensureNpcState = (npcId) => {
             if (!statusByNpc.has(npcId)) {
-                statusByNpc.set(npcId, { location: '', state: '', mood: '', outfit: '', goal: '' });
+                statusByNpc.set(npcId, { location: '', state: '', mood: '', outfit: '', goal: '', items: '', personality: '' });
             }
             if (!fieldFloorByNpc.has(npcId)) {
-                fieldFloorByNpc.set(npcId, { location: -1, state: -1, mood: -1, outfit: -1, goal: -1 });
+                fieldFloorByNpc.set(npcId, { location: -1, state: -1, mood: -1, outfit: -1, goal: -1, items: -1, personality: -1 });
             }
         };
 
@@ -2258,6 +2326,8 @@ export class LongTermEpistemicGraph {
                 mood: st.mood || '',
                 outfit: st.outfit || '',
                 goal: st.goal || '',
+                items: st.items || '',
+                personality: st.personality || '',
                 overriddenFields,
                 coreFacts: npcCoreFacts,
                 lastSeenFloor: lastSeenByNpc.has(npcId) ? lastSeenByNpc.get(npcId) : null
@@ -2306,7 +2376,7 @@ export class LongTermEpistemicGraph {
             }
             const pName = pNameInput || (matchedProtagonistId !== '__USER__' ? matchedProtagonistId : '主角');
 
-            const st = { location: '', state: '', mood: '', outfit: '', goal: '' };
+            const st = { location: '', state: '', mood: '', outfit: '', goal: '', items: '', personality: '' };
             const overriddenFieldsSet = new Set();
 
             for (const field of STATUS_FIELDS) {
@@ -2386,7 +2456,7 @@ export class LongTermEpistemicGraph {
             }
 
             const hasStatusData = Boolean(
-                (st.location && !locationInherited) || st.state || st.mood || st.outfit || st.goal || overriddenFields.length > 0
+                (st.location && !locationInherited) || st.state || st.mood || st.outfit || st.goal || st.items || st.personality || overriddenFields.length > 0
             );
 
             let relationCount = 0;
@@ -2434,6 +2504,8 @@ export class LongTermEpistemicGraph {
                 mood: st.mood || '',
                 outfit: st.outfit || '',
                 goal: st.goal || '',
+                items: st.items || '',
+                personality: st.personality || '',
                 overriddenFields,
                 coreFacts: protagonistCoreFacts,
                 hasStatusData,
