@@ -99,6 +99,7 @@ const defaultSettings = {
     isolationMode: 'cache_friendly',
     steppedWindow: true,
     maxPromptChars: 3200,
+    maxUncoveredOldFloors: 24,
     hideUnresolvedLedger: false,
     autoSeed: false,
     debugLog: false,
@@ -133,6 +134,7 @@ let backfillJob = null;
 let lastBackfillDiagnostics = null;
 let memoryProgress = '可开始或继续当前聊天的回填';
 let lastProbeStatus = 'idle';
+let lastOverflowGuardInfo = null;
 const probedChatIds = new Set();
 const floorSwipeMap = new Map();
 let lastChatFloorStamps = [];
@@ -412,7 +414,7 @@ export function parseAndApplyGraphRetcon(messageText, messageId, targetGraph = g
             if (!resolvedNpc || !targetGraph.npcs?.has(resolvedNpc)) continue;
             const retconStatusFields = typeof STATUS_FIELDS !== 'undefined'
                 ? STATUS_FIELDS
-                : ['location', 'state', 'mood', 'outfit', 'goal'];
+                : ['location', 'state', 'mood', 'outfit', 'goal', 'items', 'personality'];
             for (const field of retconStatusFields) {
                 if (Object.prototype.hasOwnProperty.call(fields, field) && typeof fields[field] === 'string') {
                     if (typeof targetGraph.setManualStatusOverride === 'function') {
@@ -490,6 +492,12 @@ function resolveSummaryTimeoutMs(settings) {
     return sec === 0 ? 0 : sec * 1000;
 }
 
+function normalizeMaxUncoveredOldFloors(val) {
+    const num = Number(val);
+    if (!Number.isFinite(num)) return 24;
+    return Math.max(0, Math.min(200, Math.floor(num)));
+}
+
 function getSettings() {
     if (!extension_settings[EXTENSION_NAME]) extension_settings[EXTENSION_NAME] = { ...defaultSettings };
     for (const k of Object.keys(defaultSettings)) {
@@ -499,6 +507,7 @@ function getSettings() {
     }
     extension_settings[EXTENSION_NAME].backfillBatchTokens = normalizeBackfillBatchTokens(extension_settings[EXTENSION_NAME].backfillBatchTokens);
     extension_settings[EXTENSION_NAME].summaryTimeoutSec = normalizeSummaryTimeoutSec(extension_settings[EXTENSION_NAME].summaryTimeoutSec);
+    extension_settings[EXTENSION_NAME].maxUncoveredOldFloors = normalizeMaxUncoveredOldFloors(extension_settings[EXTENSION_NAME].maxUncoveredOldFloors);
     return extension_settings[EXTENSION_NAME];
 }
 
@@ -1252,6 +1261,80 @@ export function computeVisibleFullFloors(chat, precomputedFloors, rawChat, cutof
     return visibleFullFloors;
 }
 
+export function pruneUncoveredOverflowFloors(chat, precomputedFloors, rawChat, cutoff, targetGraph, maxUncoveredOldFloors = 24) {
+    const limit = Number.isFinite(Number(maxUncoveredOldFloors)) ? Math.max(0, Math.floor(Number(maxUncoveredOldFloors))) : 24;
+    if (!Array.isArray(chat) || chat.length === 0 || !Number.isFinite(cutoff) || cutoff <= 0 || limit <= 0) {
+        return { prunedCount: 0, uncoveredTotal: 0 };
+    }
+    const scanEnd = Math.min(Math.floor(cutoff), chat.length);
+    const uncoveredIndices = [];
+    for (let i = 0; i < scanEnd; i++) {
+        const m = chat[i];
+        if (!m || m.is_system) continue;
+        const floorIdx = Array.isArray(precomputedFloors) ? precomputedFloors[i] : i;
+        if (targetGraph?.isCoveredFloor?.(floorIdx, m, rawChat)) continue;
+        uncoveredIndices.push(i);
+    }
+    const uncoveredTotal = uncoveredIndices.length;
+    if (uncoveredTotal <= limit) {
+        return { prunedCount: 0, uncoveredTotal };
+    }
+    const excessCount = uncoveredTotal - limit;
+    for (let k = excessCount - 1; k >= 0; k--) {
+        chat.splice(uncoveredIndices[k], 1);
+    }
+    return { prunedCount: excessCount, uncoveredTotal };
+}
+
+export function buildConsolidateTaskPrompt(group, { maxTotalChars = 2400, maxFactChars = 180 } = {}) {
+    const facts = Array.isArray(group?.facts) ? group.facts : [];
+    if (facts.length === 0) return '';
+    const budget = Math.max(80, Math.floor(Number(maxTotalChars) || 2400));
+    const factCap = Math.max(20, Math.floor(Number(maxFactChars) || 180));
+    const knowersStr = Array.isArray(group?.knowers) ? group.knowers.join('、') : '';
+    const timeRangeStr = group?.timeRangeLabel || '';
+    const header = `<ta_consolidate_task>\n[可选记忆整理] 以下已离开近期窗口的同场景同知情组事实可合并为 1 条 120~180 字大事件总览（请保留时间、地点、核心起因与结果；不要包含任何 ⭐ 核心记忆）。如本回合方便，请在 <ta_graph_delta> JSON 中额外附带：\n"consolidations": [{ "childIds": [...], "summary": "...", "timeRange": "...", "location": "..." }]\n待整理事实（知情者：${knowersStr} | 建议范围：${timeRangeStr}）：\n`;
+    const footer = `\n</ta_consolidate_task>`;
+
+    const lines = [];
+    let currentLen = header.length + footer.length;
+    for (let i = 0; i < facts.length; i++) {
+        const f = facts[i] || {};
+        const cleanBody = String(f.content || '').replace(/\s+/g, ' ').trim();
+        const clippedBody = cleanBody.length > factCap
+            ? `${cleanBody.slice(0, Math.max(1, factCap - 1))}…`
+            : cleanBody;
+        let line = `- id=${f.shortId || f.id} [第${f.messageId}楼]: ${clippedBody}`;
+        const sep = lines.length > 0 ? 1 : 0;
+        if (currentLen + sep + line.length > budget) {
+            if (lines.length < 2) {
+                const avail = budget - currentLen - sep;
+                if (avail > 1) {
+                    line = `${line.slice(0, avail - 1)}…`;
+                } else if (avail === 1) {
+                    line = '…';
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        lines.push(line);
+        currentLen += sep + line.length;
+    }
+
+    let out = `${header}${lines.join('\n')}${footer}`;
+    if (out.length > budget) {
+        const openTag = '<ta_consolidate_task>\n';
+        const closeTag = '\n</ta_consolidate_task>';
+        const innerBudget = Math.max(0, budget - openTag.length - closeTag.length);
+        const body = `${header.slice(openTag.length)}${lines.join('\n')}`.slice(0, innerBudget);
+        out = `${openTag}${body}${closeTag}`;
+    }
+    return out;
+}
+
 function resolveSceneNpcs(rawChat, followState = null) {
     if (Array.isArray(followState?.targetNpcs)) return followState.targetNpcs.slice(0, 4);
     const picked = new Set();
@@ -1448,8 +1531,8 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
             if (eligible.length > 0) {
                 const firstGroup = eligible[0];
                 graph._lastPromptedConsolidationKey = firstGroup.key;
-                const childLines = firstGroup.facts.map(f => `- id=${f.shortId || f.id} [第${f.messageId}楼]: ${f.content}`).join('\n');
-                consolidateTagBlock = `\n\n<ta_consolidate_task>\n[可选记忆整理] 以下已离开近期窗口的同场景同知情组事实可合并为 1 条 120~180 字大事件总览（请保留时间、地点、核心起因与结果；不要包含任何 ⭐ 核心记忆）。如本回合方便，请在 <ta_graph_delta> JSON 中额外附带：\n"consolidations": [{ "childIds": [...], "summary": "...", "timeRange": "...", "location": "..." }]\n待整理事实（知情者：${firstGroup.knowers.join('、')} | 建议范围：${firstGroup.timeRangeLabel}）：\n${childLines}\n</ta_consolidate_task>`;
+                const builtBlock = buildConsolidateTaskPrompt(firstGroup);
+                consolidateTagBlock = builtBlock ? `\n\n${builtBlock}` : '';
             } else {
                 graph._lastPromptedConsolidationKey = null;
             }
@@ -1493,11 +1576,35 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
     }
 
     if (cutoff > 0) {
-        for (let i = Math.min(cutoff, chat.length) - 1; i >= 0; i--) {
-            if (graph.isCoveredFloor(precomputedFloors[i], chat[i], rawChat)) {
+        const remainingFloors = Array.isArray(precomputedFloors) ? [...precomputedFloors] : [];
+        let nextCutoff = Math.min(cutoff, chat.length);
+        for (let i = nextCutoff - 1; i >= 0; i--) {
+            if (graph.isCoveredFloor(remainingFloors[i], chat[i], rawChat)) {
                 chat.splice(i, 1);
+                if (remainingFloors.length > i) remainingFloors.splice(i, 1);
+                nextCutoff--;
             }
         }
+        const maxUncovered = normalizeMaxUncoveredOldFloors(s.maxUncoveredOldFloors);
+        const shouldRunOverflowGuard = totalMessages >= 200;
+        const overflowRes = shouldRunOverflowGuard
+            ? pruneUncoveredOverflowFloors(chat, remainingFloors, rawChat, nextCutoff, graph, maxUncovered)
+            : { prunedCount: 0, uncoveredTotal: 0 };
+        if (overflowRes.prunedCount > 0) {
+            lastOverflowGuardInfo = {
+                prunedCount: overflowRes.prunedCount,
+                uncoveredTotal: overflowRes.uncoveredTotal,
+                maxUncoveredOldFloors: maxUncovered,
+                timestamp: Date.now()
+            };
+            const guardMsg = `🛡️ 防爆保护：已临时截断 ${overflowRes.prunedCount} 楼超远未入库旧楼（未改动原聊天），建议打开记忆中心一键补缺`;
+            log(guardMsg);
+            console.warn(MODULE, guardMsg);
+        } else {
+            lastOverflowGuardInfo = null;
+        }
+    } else {
+        lastOverflowGuardInfo = null;
     }
 };
 
@@ -2376,7 +2483,7 @@ Rules:
 12. "location" must strictly match the current place explicitly stated in the prose; if no scene change occurred, keep the current scene location and never use a distant place merely mentioned in dialogue.`;
 
 const GRAPH_STATUS_BAR_ADDON = `Optional status-bar delta fields inside <ta_graph_delta> JSON (emit ONLY on real changes):
-- "status": {"<character_or_protagonist>":{"state":"...","mood":"...","outfit":"...","goal":"...","location":"..."}} (record state changes for both NPCs and the protagonist/player; only output keys that substantively changed this turn; fill "" to clear an old item; present characters inherit top-level "location" by default so do not repeat it)
+- "status": {"<character_or_protagonist>":{"state":"...","mood":"...","outfit":"...","goal":"...","location":"...","items":"...","personality":"..."}} (record state changes for both NPCs and the protagonist/player; include notable held/carried "items" changes and "personality"/temperament traits; only output keys that substantively changed this turn; fill "" to clear an old item; present characters inherit top-level "location" by default so do not repeat it)
 - "relations": [{"from":"<charA_or_protagonist>","to":"<charB_or_protagonist>","label":"<brief relationship/attitude>"}] (only output when a relationship changes; keep label concise)`;
 
 function buildProtagonistPromptBlock({ protagonistName = '', protagonistPersona = '' } = {}) {
@@ -2602,6 +2709,7 @@ function buildInspectorState() {
         backendSyncBytes,
         backendSyncError,
         probeStatus: lastProbeStatus,
+        overflowGuard: lastOverflowGuardInfo ? { ...lastOverflowGuardInfo } : null,
         timeAnchor: graph.timeAnchor ? { ...graph.timeAnchor } : null
     };
 }
@@ -2664,6 +2772,7 @@ const wandActions = {
                 autoHideCoveredFloors: Boolean(s.autoHideCoveredFloors),
                 backendSyncStatus: 'idle', backendSyncBytes: 0, backendSyncError: '',
                 probeStatus: lastProbeStatus,
+                overflowGuard: null,
                 skipSummary
             }
         };
@@ -2671,12 +2780,13 @@ const wandActions = {
     async saveConfig(patch = {}) {
         const s = getSettings();
         const wasAutoHide = Boolean(s.autoHideCoveredFloors);
-        const allowed = ['enabled', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'backfillBatchTokens', 'summaryTimeoutSec', 'hideUnresolvedLedger', 'autoHideCoveredFloors', 'showHaroFab', 'statusBarEnabled', 'skipRefusedSources', 'inlineConsolidateEnabled', 'includeTags', 'includeRegex', 'excludeTags', 'excludeRegex'];
+        const allowed = ['enabled', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'maxUncoveredOldFloors', 'backfillBatchTokens', 'summaryTimeoutSec', 'hideUnresolvedLedger', 'autoHideCoveredFloors', 'showHaroFab', 'statusBarEnabled', 'skipRefusedSources', 'inlineConsolidateEnabled', 'includeTags', 'includeRegex', 'excludeTags', 'excludeRegex'];
         for (const key of allowed) {
             if (patch[key] !== undefined) s[key] = patch[key];
         }
         s.backfillBatchTokens = normalizeBackfillBatchTokens(s.backfillBatchTokens);
         s.summaryTimeoutSec = normalizeSummaryTimeoutSec(s.summaryTimeoutSec);
+        s.maxUncoveredOldFloors = normalizeMaxUncoveredOldFloors(s.maxUncoveredOldFloors);
         if (typeof saveSettings === 'function') {
             try {
                 await saveSettings();
@@ -2875,6 +2985,21 @@ const wandActions = {
         const resolved = graph.resolveNpcId(target);
         const npcObj = graph.npcs.get(resolved);
         const edges = graph.knowledgeEdges.get(resolved) || new Map();
+        const knowersByFact = new Map();
+        for (const [kNpcId, kEdges] of graph.knowledgeEdges) {
+            if (isUserIdentity(kNpcId, userNames)) continue;
+            const kName = graph.npcs.get(kNpcId)?.name || kNpcId;
+            for (const [kFactId, kEdge] of kEdges) {
+                if (!knowersByFact.has(kFactId)) knowersByFact.set(kFactId, []);
+                knowersByFact.get(kFactId).push({
+                    id: kNpcId,
+                    name: kName,
+                    sourceType: kEdge.sourceType,
+                    ...(kEdge.distortedContent && { distortedContent: kEdge.distortedContent }),
+                    ...(kEdge.conflictRumor && { conflictRumor: kEdge.conflictRumor })
+                });
+            }
+        }
         const rawItems = [];
         const epById = new Map();
         for (const [fid, edge] of edges) {
@@ -2898,6 +3023,7 @@ const wandActions = {
                 ...(fact.consolidatedInto && { consolidatedInto: fact.consolidatedInto }),
                 ...(Array.isArray(fact.childFactIds) && { childFactIds: [...fact.childFactIds] }),
                 ...(fact.isEpisode && { childFacts: [] }),
+                knowers: knowersByFact.get(fact.id) || [],
                 sourceType: edge.sourceType,
                 sourceNpc: edge.sourceNpc || null,
                 learnedAtMsg: edge.learnedAtMsg,
@@ -2911,7 +3037,15 @@ const wandActions = {
         const items = [];
         for (const item of rawItems) {
             if (!item.isEpisode && item.consolidatedInto && epById.has(item.consolidatedInto)) {
-                epById.get(item.consolidatedInto).childFacts.push(item);
+                const ep = epById.get(item.consolidatedInto);
+                ep.childFacts.push(item);
+                const existingIds = new Set((ep.knowers || []).map(k => k.id));
+                for (const k of (item.knowers || [])) {
+                    if (!existingIds.has(k.id)) {
+                        ep.knowers.push(k);
+                        existingIds.add(k.id);
+                    }
+                }
             } else {
                 items.push(item);
             }
@@ -3228,7 +3362,35 @@ const wandActions = {
                 factId: res.fact?.id || factId,
                 contentChanged: res.contentChanged,
                 distortedChanged: res.distortedChanged,
-                parentUpdated: res.parentUpdated
+                parentUpdated: res.parentUpdated,
+                ...(res.knowers ? { knowers: res.knowers } : {})
+            };
+        });
+    },
+    async updateFactKnowers(chatIdOrFactId, factIdOrKnowers, maybeKnowers) {
+        let chatId = chatIdOrFactId;
+        let factId = factIdOrKnowers;
+        let knowers = maybeKnowers;
+        if (maybeKnowers === undefined && Array.isArray(factIdOrKnowers)) {
+            chatId = currentChatId();
+            factId = chatIdOrFactId;
+            knowers = factIdOrKnowers;
+        }
+        if (!chatId || chatId !== activeGraphChatId || backfillJob) {
+            return { ok: false, reason: backfillJob ? 'backfill_running' : 'invalid_chat' };
+        }
+        return enqueueGraphWrite(chatId, async () => {
+            if (!chatId || chatId !== activeGraphChatId || backfillJob) {
+                return { ok: false, reason: backfillJob ? 'backfill_running' : 'invalid_chat' };
+            }
+            const res = graph.updateFactKnowers(factId, knowers);
+            if (!res) return { ok: false, reason: 'not_found' };
+            await persistCurrentGraph(chatId);
+            updateStatus();
+            refreshMemoryPanel();
+            return {
+                ok: true,
+                ...res
             };
         });
     },
