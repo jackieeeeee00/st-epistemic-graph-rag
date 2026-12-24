@@ -15,8 +15,13 @@ let seedPreview = null;
 let mergeDraft = null;
 let mergePreview = null;
 let mergePreviewSeq = 0;
+const FACT_PAGE_SIZE = 40;
+const CORE_PAGE_SIZE = 30;
 let memorySearchQuery = '';
 let memoryFilter = 'all';
+let factRenderLimit = FACT_PAGE_SIZE;
+let coreRenderLimit = CORE_PAGE_SIZE;
+let lastFeedFilterKey = '';
 let editingFactId = '';
 let editingFactDraft = null;
 const expandedEpisodeIds = new Set();
@@ -311,7 +316,7 @@ function panelHtml(state = {}) {
     const pluginHiddenCount = Number(inspector.pluginHiddenCount) || 0;
     const timelineLabel = inspector.timeAnchor?.currentLabel ? ` · 时间轴：${escapeHtml(inspector.timeAnchor.currentLabel)}` : '';
     const chatLabel = inspector.chatId || state.chatName || (state.hasChat ? '当前聊天' : '未打开聊天');
-    const version = "v0.8.13-dev.5";
+    const version = "v0.8.13-dev.6";
     
     return `
   <div id="${ROOT_ID}" class="eg-panel-modal${mobileHeaderCollapsed ? ' is-mobile-header-collapsed' : ''}">
@@ -1272,24 +1277,72 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
         return haystack.includes(q);
     });
     
+    const feedFilterKey = `${inspector.chatId || ''}|${selectedNpcId}|${memorySearchQuery}|${memoryFilter}`;
+    if (feedFilterKey !== lastFeedFilterKey) {
+        lastFeedFilterKey = feedFilterKey;
+        factRenderLimit = FACT_PAGE_SIZE;
+        coreRenderLimit = CORE_PAGE_SIZE;
+    }
+
     if (!items.length) {
         listNode.innerHTML = '<div class="eg-empty-state">没有符合当前搜索或筛选条件的记忆。</div>';
         return;
     }
-    
+
     const cores = items.filter(m => m.isCore).sort((a,b)=>a.messageId - b.messageId);
     const others = items.filter(m => !m.isCore).sort((a,b)=>b.messageId - a.messageId);
-    
+
+    if (editingFactId) {
+        const matchesEditing = item => item.factId === editingFactId
+            || (Array.isArray(item.childFacts) && item.childFacts.some(c => c?.factId === editingFactId));
+        const coreIdx = cores.findIndex(matchesEditing);
+        if (coreIdx >= coreRenderLimit) {
+            coreRenderLimit = coreIdx + 1;
+        }
+        const otherIdx = others.findIndex(matchesEditing);
+        if (otherIdx >= factRenderLimit) {
+            factRenderLimit = otherIdx + 1;
+        }
+    }
+
+    const visibleCores = cores.slice(0, coreRenderLimit);
+    const visibleOthers = others.slice(0, factRenderLimit);
+
     let html = '';
-    if(cores.length) {
+    if (cores.length) {
       html += `<div class="eg-section-divider gold">⭐ 核心态度记忆（${cores.length}）</div>`;
-      html += cores.map(item => renderFactCard(item, { isAllView, isProtagonistView, allNpcs })).join('');
+      html += visibleCores.map(item => renderFactCard(item, { isAllView, isProtagonistView, allNpcs })).join('');
+      if (cores.length > visibleCores.length) {
+        const remainingCores = cores.length - visibleCores.length;
+        html += `<div class="eg-feed-load-more" data-wb="coreLoadMore">
+          <span class="eg-feed-load-more-status">已显示 ${visibleCores.length} / ${cores.length} 条核心记忆</span>
+          <div class="eg-feed-load-more-actions">
+            <button type="button" class="eg-btn eg-btn-ghost" data-action="loadMoreCores">展开剩余 ${remainingCores} 条核心记忆</button>
+          </div>
+        </div>`;
+      }
     }
-    if(others.length) {
+    if (others.length) {
       html += `<div class="eg-section-divider">🕒 大事件与记忆明细（${others.length}）</div>`;
-      html += others.map(item => renderFactCard(item, { isAllView, isProtagonistView, allNpcs })).join('');
+      html += visibleOthers.map(item => renderFactCard(item, { isAllView, isProtagonistView, allNpcs })).join('');
+      if (others.length > visibleOthers.length) {
+        const remaining = others.length - visibleOthers.length;
+        const nextBatch = Math.min(FACT_PAGE_SIZE, remaining);
+        const slowHint = remaining > 200 ? '（大列表可能较慢）' : '';
+        html += `<div class="eg-feed-load-more" data-wb="factLoadMore">
+          <span class="eg-feed-load-more-status">已显示 ${visibleOthers.length} / ${others.length} 条记忆</span>
+          <div class="eg-feed-load-more-actions">
+            <button type="button" class="eg-btn eg-btn-accent-soft" data-action="loadMoreFacts">再加载 ${nextBatch} 条</button>
+            <button type="button" class="eg-btn eg-btn-ghost" data-action="showAllFacts">显示全部（剩余 ${remaining} 条）${slowHint}</button>
+          </div>
+        </div>`;
+      }
     }
+    const prevScrollTop = listOnly && typeof listNode.scrollTop === 'number' ? listNode.scrollTop : 0;
     listNode.innerHTML = html;
+    if (listOnly && prevScrollTop > 0 && typeof listNode.scrollTop === 'number') {
+        listNode.scrollTop = prevScrollTop;
+    }
 }
 
 function renderFactTagsHtml(item) {
@@ -2103,10 +2156,28 @@ async function handleClick(event) {
             }
             return;
         }
+        if (action === 'loadMoreFacts') {
+            factRenderLimit += FACT_PAGE_SIZE;
+            renderWorkbench(actions?.getState?.(), { listOnly: true });
+            return;
+        }
+        if (action === 'showAllFacts') {
+            factRenderLimit = Infinity;
+            renderWorkbench(actions?.getState?.(), { listOnly: true });
+            return;
+        }
+        if (action === 'loadMoreCores') {
+            coreRenderLimit += CORE_PAGE_SIZE;
+            renderWorkbench(actions?.getState?.(), { listOnly: true });
+            return;
+        }
         if (action === 'selectNpc') {
             selectedNpcId = button.dataset.npcId || '';
             editingFactId = '';
             editingFactDraft = null;
+            factRenderLimit = FACT_PAGE_SIZE;
+            coreRenderLimit = CORE_PAGE_SIZE;
+            lastFeedFilterKey = '';
             panel?.querySelector('#mobileDrawer')?.classList.remove('open');
             renderWorkbench(actions?.getState?.());
             return;
@@ -2127,6 +2198,9 @@ async function handleClick(event) {
         if (action === 'cancelFactEditor') {
             editingFactId = '';
             editingFactDraft = null;
+            factRenderLimit = FACT_PAGE_SIZE;
+            coreRenderLimit = CORE_PAGE_SIZE;
+            lastFeedFilterKey = '';
             renderWorkbench(actions?.getState?.(), { listOnly: true });
             return;
         }
@@ -2471,6 +2545,36 @@ function bindPanel() {
     const panel = root();
     if (!panel) return;
     panel.addEventListener('click', handleClick);
+    const feedScroll = panel.querySelector?.('.eg-feed-scroll') || panel.querySelector?.('[data-wb="memoryList"]');
+    if (feedScroll && typeof feedScroll.addEventListener === 'function') {
+        let scrollRafPending = false;
+        let lastScrollLoadAt = 0;
+        feedScroll.addEventListener('scroll', () => {
+            if (scrollRafPending) return;
+            scrollRafPending = true;
+            const runCheck = () => {
+                scrollRafPending = false;
+                const now = Date.now();
+                if (now - lastScrollLoadAt < 120) return;
+                const scrollTop = Number(feedScroll.scrollTop) || 0;
+                const clientHeight = Number(feedScroll.clientHeight) || 0;
+                const scrollHeight = Number(feedScroll.scrollHeight) || 0;
+                if (scrollHeight <= 0 || clientHeight <= 0) return;
+                if (scrollTop + clientHeight >= scrollHeight - 240) {
+                    const loadMoreBtn = feedScroll.querySelector?.('[data-action="loadMoreFacts"]');
+                    if (!loadMoreBtn) return;
+                    lastScrollLoadAt = now;
+                    factRenderLimit += FACT_PAGE_SIZE;
+                    renderWorkbench(actions?.getState?.(), { listOnly: true });
+                }
+            };
+            if (typeof requestAnimationFrame === 'function') {
+                requestAnimationFrame(runCheck);
+            } else {
+                setTimeout(runCheck, 16);
+            }
+        });
+    }
     panel.querySelector('[data-wb="narratorBackground"]')?.addEventListener('toggle', () => {
         renderNarratorCandidates(panel, actions.getState());
     });
@@ -2504,6 +2608,9 @@ function bindPanel() {
             selectedNpcId = target.value;
             editingFactId = '';
             editingFactDraft = null;
+            factRenderLimit = FACT_PAGE_SIZE;
+            coreRenderLimit = CORE_PAGE_SIZE;
+            lastFeedFilterKey = '';
             renderWorkbench(actions?.getState?.());
             return;
         }
@@ -3009,6 +3116,9 @@ export function openMemoryCenter(initialTab = 'memories', options = {}) {
             selectedNpcId = targetNpcId;
             editingFactId = '';
             editingFactDraft = null;
+            factRenderLimit = FACT_PAGE_SIZE;
+            coreRenderLimit = CORE_PAGE_SIZE;
+            lastFeedFilterKey = '';
         }
         mobileHeaderCollapsed = getSavedMobileHeaderCollapsed();
         switchTab(activeTab);
@@ -3029,6 +3139,9 @@ export function openMemoryCenter(initialTab = 'memories', options = {}) {
     npcSortMode = 'active';
     memorySearchQuery = '';
     memoryFilter = 'all';
+    factRenderLimit = FACT_PAGE_SIZE;
+    coreRenderLimit = CORE_PAGE_SIZE;
+    lastFeedFilterKey = '';
     editingFactId = '';
     editingFactDraft = null;
     seedPreview = null;
@@ -3062,6 +3175,9 @@ export function openMemoryCenter(initialTab = 'memories', options = {}) {
             mergePreview = null;
             editingFactId = '';
             editingFactDraft = null;
+            factRenderLimit = FACT_PAGE_SIZE;
+            coreRenderLimit = CORE_PAGE_SIZE;
+            lastFeedFilterKey = '';
             mergePreviewSeq++;
             popup = null;
             activePopup = null;

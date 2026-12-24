@@ -29,7 +29,7 @@ function isTransientGatewayError(err) {
 function isToolCallDiscardError(err) {
     if (Number(err?.status) === 502) return true;
     const text = `${err?.message || ''} ${err?.rawMessage || ''}`;
-    return /\b502\b|bad gateway|没有工具调用|无工具调用|no tool[_\s-]?call|tool_choice|tool_calls|function_?call/i.test(text);
+    return /\b502\b|bad gateway|没有工具调用|无工具调用|no tool[_\s-]?call|tool_choice|tool_calls|function[\s_-]?call|thought[_\s-]?signature|upstream_error|流式传输状态异常/i.test(text);
 }
 
 function isNonRetryableError(err, signal) {
@@ -86,6 +86,16 @@ export async function requestWithBackoff(fn, {
         try {
             return await fn({ bypassTransAmFetch });
         } catch (err) {
+            if (signal?.aborted || err?.name === 'AbortError') throw err;
+
+            if (!bypassTransAmFetch && supportsTakeover502Fallback && isToolCallDiscardError(err) && extraRecoveryAttempt < maxExtraRecovery) {
+                extraRecoveryAttempt++;
+                bypassTransAmFetch = true;
+                justSwitchedToKernel = false;
+                await wait(gatewayDelayMs);
+                continue;
+            }
+
             if (isNonRetryableError(err, signal)) throw err;
 
             if (isRateLimitError(err)) {
@@ -118,14 +128,6 @@ export async function requestWithBackoff(fn, {
                     continue;
                 }
                 throw err;
-            }
-
-            if (!bypassTransAmFetch && supportsTakeover502Fallback && isToolCallDiscardError(err) && extraRecoveryAttempt < maxExtraRecovery) {
-                extraRecoveryAttempt++;
-                bypassTransAmFetch = true;
-                justSwitchedToKernel = false;
-                await wait(gatewayDelayMs);
-                continue;
             }
 
             if (isTransientGatewayError(err) && extraRecoveryAttempt < maxExtraRecovery) {
