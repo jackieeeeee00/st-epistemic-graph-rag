@@ -1764,7 +1764,7 @@ async function startBackfill(mode = 'gap') {
         isSplitableGatewayOrTimeoutError(err);
     const isToolCallDiscardError = err =>
         err?.status === 502 ||
-        /\b502\b|bad gateway|没有工具调用|无工具调用|no tool[_\s-]?call|tool_choice|tool_calls|function_?call/i.test(
+        /\b502\b|bad gateway|没有工具调用|无工具调用|no tool[_\s-]?call|tool_choice|tool_calls|function[\s_-]?call|thought[_\s-]?signature|upstream_error|流式传输状态异常/i.test(
             `${err?.message || ''} ${err?.rawMessage || ''}`
         );
     const takeoverSupported = typeof supportsHaroMemoryTakeover === 'function' && supportsHaroMemoryTakeover();
@@ -4384,16 +4384,64 @@ jQuery(async () => {
                     }
                     return;
                 }
+                const prevSwipeId = floorSwipeMap.get(messageIndex);
+                const nextSwipeId = msg?.swipe_id ?? 0;
                 initFloorSwipeMap(ctx.chat);
                 await enqueueGraphWrite(chatId, async () => {
-                    const changed = await parseAndApplyGraphMarkup(messageText, messageIndex, graph, { stamp: floorStamp(msg), rawChat: ctx.chat, cardTitle: activeCardTitleForFilter(ctx) });
+                    const hasExistingFloorData = Array.from(graph.events.values()).some(ev => !ev.backfill && ev.messageId === messageIndex)
+                        || Array.from(graph.facts.values()).some(f => !f.isEpisode && f.messageId === messageIndex);
+                    const affectedFloors = new Set([messageIndex]);
+                    for (const ev of graph.events.values()) {
+                        if (!ev.backfill && ev.messageId === messageIndex && Array.isArray(ev.coveredPairFloors)) {
+                            for (const pIdx of ev.coveredPairFloors) affectedFloors.add(pIdx);
+                        }
+                    }
+                    const currentStamp = floorStamp(msg);
+                    let didRollbackOrSwitch = false;
+                    let shouldParse = true;
+                    if (prevSwipeId !== undefined && prevSwipeId !== nextSwipeId) {
+                        const restoredFromBranch = graph.switchSwipeBranch(messageIndex, prevSwipeId, nextSwipeId);
+                        didRollbackOrSwitch = true;
+                        if (restoredFromBranch) {
+                            const restoredMatchesStamp = Array.from(graph.events.values()).some(
+                                ev => !ev.backfill && ev.messageId === messageIndex && ev.floorStamp && ev.floorStamp === currentStamp
+                            );
+                            if (restoredMatchesStamp) {
+                                shouldParse = false;
+                            } else {
+                                graph.rollbackFloor(messageIndex);
+                            }
+                        }
+                    } else if (hasExistingFloorData) {
+                        const existingMatchesStamp = Array.from(graph.events.values()).some(
+                            ev => !ev.backfill && ev.messageId === messageIndex && ev.floorStamp && ev.floorStamp === currentStamp
+                        );
+                        if (existingMatchesStamp) {
+                            shouldParse = false;
+                        } else {
+                            graph.rollbackFloor(messageIndex);
+                            didRollbackOrSwitch = true;
+                        }
+                    }
+
+                    const changed = shouldParse
+                        ? await parseAndApplyGraphMarkup(messageText, messageIndex, graph, { stamp: currentStamp, rawChat: ctx.chat, cardTitle: activeCardTitleForFilter(ctx) })
+                        : false;
+                    if (didRollbackOrSwitch) {
+                        await restoreUncoveredGhostFloors(ctx, [...affectedFloors]);
+                    }
                     if (changed) {
                         resetRealtimeDeltaMiss(chatId);
                         await persistCurrentGraph(chatId);
                         await syncGhostHiddenFloors(getContext());
-                    } else if (isEligibleAssistantFloor(msg)) {
-                        const missReason = /<ta_graph_delta\b/i.test(messageText) ? 'invalid_or_truncated_delta' : 'missing_delta';
-                        recordRealtimeDeltaMiss(chatId, messageIndex, missReason);
+                    } else {
+                        if (didRollbackOrSwitch) {
+                            await persistCurrentGraph(chatId);
+                        }
+                        if (shouldParse && isEligibleAssistantFloor(msg)) {
+                            const missReason = /<ta_graph_delta\b/i.test(messageText) ? 'invalid_or_truncated_delta' : 'missing_delta';
+                            recordRealtimeDeltaMiss(chatId, messageIndex, missReason);
+                        }
                     }
                     if (mounted && currentChatId() === chatId) updateStatus();
                 });
