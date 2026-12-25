@@ -7,6 +7,7 @@ const VALID_TABS = new Set(['memories', 'relations', 'backfill', 'settings']);
 const REL_PAGE_SIZE = 30;
 const STORAGE_KEY_STATUS_COLLAPSED = 'epistemic_graph_panel_status_collapsed';
 const STORAGE_KEY_REL_COLLAPSED = 'epistemic_graph_panel_rel_collapsed';
+const STORAGE_KEY_ALL_STATUS_COLLAPSED = 'epistemic_graph_panel_all_status_collapsed';
 const PANEL_STATUS_FIELDS = [
     { key: 'location', label: '地点', placeholder: '当前所在地点…', maxLength: 60 },
     { key: 'state', label: '状态', placeholder: '当前动作或状态…', maxLength: 60 },
@@ -71,6 +72,7 @@ function setSavedBoolFlag(key, val) {
 
 let panelStatusCollapsed = getSavedBoolFlag(STORAGE_KEY_STATUS_COLLAPSED, false);
 let panelRelCollapsed = getSavedBoolFlag(STORAGE_KEY_REL_COLLAPSED, true);
+let panelAllStatusCollapsed = getSavedBoolFlag(STORAGE_KEY_ALL_STATUS_COLLAPSED, false);
 
 const isApiDirty = () => Boolean(apiDirty.summary || apiDirty.vector);
 
@@ -359,7 +361,7 @@ function panelHtml(state = {}) {
     const pluginHiddenCount = Number(inspector.pluginHiddenCount) || 0;
     const timelineLabel = inspector.timeAnchor?.currentLabel ? ` · 时间轴：${escapeHtml(inspector.timeAnchor.currentLabel)}` : '';
     const chatLabel = inspector.chatId || state.chatName || (state.hasChat ? '当前聊天' : '未打开聊天');
-    const version = "v0.8.14-dev.1";
+    const version = "v0.8.14-dev.2";
     const snapRelCount = typeof actions?.getStatusSnapshot === 'function'
         ? (actions.getStatusSnapshot()?.relations?.length || 0)
         : 0;
@@ -1172,29 +1174,41 @@ function renderProfileCardHtml({ isAllView, isProtagonistView, selectedNpcId, cu
         const overviewItems = [];
         if (protagonist && protagonist.name) {
             const summary = [protagonist.location ? `📍${protagonist.location}` : '', protagonist.mood || protagonist.state || ''].filter(Boolean).join(' · ') || '主角状态';
-            overviewItems.push(`<button type="button" class="eg-all-status-chip is-protag" data-action="selectNpc" data-npc-id="__USER__"><span>🧑 ${escapeHtml(protagonist.name)}</span><span class="eg-all-status-sub">${escapeHtml(summary)}</span></button>`);
+            overviewItems.push(`<button type="button" class="eg-all-status-chip is-protag" data-action="selectNpc" data-npc-id="__USER__"><span class="eg-all-status-name">🧑 ${escapeHtml(protagonist.name)}</span><span class="eg-all-status-sub">${escapeHtml(summary)}</span></button>`);
         }
         const snapNpcs = Array.isArray(snap?.npcs) && snap.npcs.length > 0 ? snap.npcs : allNpcs.filter(n => !n.isArchived);
         for (const n of snapNpcs.slice(0, 10)) {
             if (!n?.id) continue;
             const isPres = typeof n.isPresent === 'boolean' ? n.isPresent : presentSet.has(n.id);
             const summary = [n.location && n.location !== snap?.location ? `📍${n.location}` : '', n.mood || n.state || ''].filter(Boolean).join(' · ');
-            overviewItems.push(`<button type="button" class="eg-all-status-chip ${isPres ? 'is-present' : 'is-absent'}" data-action="selectNpc" data-npc-id="${escapeHtml(n.id)}"><span>${isPres ? '🟢' : '⚪'} ${escapeHtml(n.name || n.id)}</span>${summary ? `<span class="eg-all-status-sub">${escapeHtml(summary)}</span>` : ''}</button>`);
+            overviewItems.push(`<button type="button" class="eg-all-status-chip ${isPres ? 'is-present' : 'is-absent'}" data-action="selectNpc" data-npc-id="${escapeHtml(n.id)}"><span class="eg-all-status-name">${isPres ? '🟢' : '⚪'} ${escapeHtml(n.name || n.id)}</span>${summary ? `<span class="eg-all-status-sub">${escapeHtml(summary)}</span>` : ''}</button>`);
         }
         if (overviewItems.length === 0 && allRelations.length === 0) return '';
+        const totalCount = overviewItems.length;
+        const collapsedMeta = [snap?.location ? `📍 ${snap.location}` : '', snap?.storyTime ? `🕒 ${snap.storyTime}` : ''].filter(Boolean).join(' · ');
         return `
         <section class="eg-profile-card eg-profile-card--all" data-wb="allStatusOverview">
-          <div class="eg-profile-head">
-            <div class="eg-profile-title-wrap">
-              <span class="eg-fold-title">📋 全员当前状态速览</span>
-              ${snap?.storyTime ? `<span class="eg-tag">🕒 ${escapeHtml(snap.storyTime)}</span>` : ''}
-              ${snap?.location ? `<span class="eg-tag">📍 ${escapeHtml(snap.location)}</span>` : ''}
+          <div class="eg-fold-sec" data-wb="allStatusFoldSec">
+            <div class="eg-fold-head" data-action="toggleAllStatusFold" role="button" tabindex="0" aria-expanded="${!panelAllStatusCollapsed ? 'true' : 'false'}">
+              <div class="eg-fold-left">
+                <span class="eg-fold-title">📋 全员当前状态速览（${totalCount} 人）</span>
+                ${panelAllStatusCollapsed && collapsedMeta ? `<span class="eg-fold-summary">${escapeHtml(collapsedMeta)}</span>` : ''}
+              </div>
+              <div class="eg-fold-right">
+                <button type="button" class="eg-btn eg-btn-ghost eg-btn-sm" data-action="gotoRelations">查看人物关系网 (${allRelations.length}) →</button>
+                <span class="eg-fold-caret">${!panelAllStatusCollapsed ? '收起 ▴' : '展开 ▾'}</span>
+              </div>
             </div>
-            <div class="eg-btn-row">
-              <button type="button" class="eg-btn eg-btn-ghost eg-btn-sm" data-action="gotoRelations">查看人物关系网 (${allRelations.length}) →</button>
-            </div>
+            ${!panelAllStatusCollapsed ? `
+              ${(snap?.storyTime || snap?.location) ? `
+                <div class="eg-profile-title-wrap">
+                  ${snap?.storyTime ? `<span class="eg-tag">🕒 ${escapeHtml(snap.storyTime)}</span>` : ''}
+                  ${snap?.location ? `<span class="eg-tag">📍 ${escapeHtml(snap.location)}</span>` : ''}
+                </div>
+              ` : ''}
+              ${overviewItems.length > 0 ? `<div class="eg-all-status-strip">${overviewItems.join('')}</div>` : ''}
+            ` : ''}
           </div>
-          ${overviewItems.length > 0 ? `<div class="eg-all-status-strip">${overviewItems.join('')}</div>` : ''}
         </section>`;
     }
 
@@ -2546,6 +2560,12 @@ async function handleClick(event) {
     }
     const action = button.dataset.action;
     try {
+        if (action === 'toggleAllStatusFold') {
+            panelAllStatusCollapsed = !panelAllStatusCollapsed;
+            setSavedBoolFlag(STORAGE_KEY_ALL_STATUS_COLLAPSED, panelAllStatusCollapsed);
+            renderWorkbench(actions?.getState?.(), { listOnly: false });
+            return;
+        }
         if (action === 'togglePanelStatusFold') {
             panelStatusCollapsed = !panelStatusCollapsed;
             setSavedBoolFlag(STORAGE_KEY_STATUS_COLLAPSED, panelStatusCollapsed);
@@ -3340,35 +3360,40 @@ function bindPanel() {
     const panel = root();
     if (!panel) return;
     panel.addEventListener('click', handleClick);
+    const workbenchEl = panel.querySelector?.('.eg-memory-workbench');
     const feedScroll = panel.querySelector?.('.eg-feed-scroll') || panel.querySelector?.('[data-wb="memoryList"]');
-    if (feedScroll && typeof feedScroll.addEventListener === 'function') {
-        let scrollRafPending = false;
-        let lastScrollLoadAt = 0;
-        feedScroll.addEventListener('scroll', () => {
-            if (scrollRafPending) return;
-            scrollRafPending = true;
-            const runCheck = () => {
-                scrollRafPending = false;
-                const now = Date.now();
-                if (now - lastScrollLoadAt < 120) return;
-                const scrollTop = Number(feedScroll.scrollTop) || 0;
-                const clientHeight = Number(feedScroll.clientHeight) || 0;
-                const scrollHeight = Number(feedScroll.scrollHeight) || 0;
-                if (scrollHeight <= 0 || clientHeight <= 0) return;
-                if (scrollTop + clientHeight >= scrollHeight - 240) {
-                    const loadMoreBtn = feedScroll.querySelector?.('[data-action="loadMoreFacts"]');
-                    if (!loadMoreBtn) return;
-                    lastScrollLoadAt = now;
-                    factRenderLimit += FACT_PAGE_SIZE;
-                    renderWorkbench(actions?.getState?.(), { listOnly: true });
-                }
-            };
-            if (typeof requestAnimationFrame === 'function') {
-                requestAnimationFrame(runCheck);
-            } else {
-                setTimeout(runCheck, 16);
+    let scrollRafPending = false;
+    let lastScrollLoadAt = 0;
+    const handleFeedScroll = (scroller) => {
+        if (!scroller || scrollRafPending) return;
+        scrollRafPending = true;
+        const runCheck = () => {
+            scrollRafPending = false;
+            const now = Date.now();
+            if (now - lastScrollLoadAt < 120) return;
+            const scrollTop = Number(scroller.scrollTop) || 0;
+            const clientHeight = Number(scroller.clientHeight) || 0;
+            const scrollHeight = Number(scroller.scrollHeight) || 0;
+            if (scrollHeight <= 0 || clientHeight <= 0) return;
+            if (scrollTop + clientHeight >= scrollHeight - 240) {
+                const loadMoreBtn = (feedScroll || scroller).querySelector?.('[data-action="loadMoreFacts"]');
+                if (!loadMoreBtn) return;
+                lastScrollLoadAt = now;
+                factRenderLimit += FACT_PAGE_SIZE;
+                renderWorkbench(actions?.getState?.(), { listOnly: true });
             }
-        });
+        };
+        if (typeof requestAnimationFrame === 'function') {
+            requestAnimationFrame(runCheck);
+        } else {
+            setTimeout(runCheck, 16);
+        }
+    };
+    if (workbenchEl && typeof workbenchEl.addEventListener === 'function') {
+        workbenchEl.addEventListener('scroll', () => handleFeedScroll(workbenchEl));
+    }
+    if (feedScroll && feedScroll !== workbenchEl && typeof feedScroll.addEventListener === 'function') {
+        feedScroll.addEventListener('scroll', () => handleFeedScroll(feedScroll));
     }
     panel.querySelector('[data-wb="narratorBackground"]')?.addEventListener('toggle', () => {
         renderNarratorCandidates(panel, actions.getState());

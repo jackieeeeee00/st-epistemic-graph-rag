@@ -686,8 +686,146 @@ function parseHtmlFragment(html) {
     assert.match(styleCss, /safe-area-inset-/, 'style.css 必须包含 safe-area-inset 安全区适配');
     assert.match(styleCss, /#eg-memory-panel input[\s\S]*?font-size:\s*16px\s*!important/, '移动端必须强制输入框 >= 16px 防止 iOS 自动缩放');
     assert.match(styleCss, /\.eg-rel-chip strong\s*\{[\s\S]*?white-space:\s*nowrap/, '.eg-rel-chip strong 必须设置 white-space: nowrap 防止人名折断');
+    assert.match(styleCss, /\.eg-memory-workbench\s*\{[^}]*overflow-y:\s*auto;[^}]*-webkit-overflow-scrolling:\s*touch;/s, '.eg-memory-workbench 必须启用一体化竖向滚动（overflow-y: auto + -webkit-overflow-scrolling: touch）');
+    assert.match(styleCss, /\.eg-memory-workbench\s*>\s*\.eg-feed-scroll\s*\{[^}]*overflow-y:\s*visible;/s, '.eg-memory-workbench > .eg-feed-scroll 必须设为 overflow-y: visible 防止挤压死锁');
+    assert.match(styleCss, /\.eg-all-status-chip\s*\{[^}]*text-align:\s*left;/s, '.eg-all-status-chip 必须左对齐防止居中错位');
+    assert.match(styleCss, /\.eg-all-status-name\s*\{[^}]*white-space:\s*nowrap;/s, '.eg-all-status-name 必须禁止换行防止圆点与名字拆行');
 
     console.log('[PASS] 3. style.css 跨端兼容硬指标与语法完整性');
+}
+
+// ===========================================================================
+// 4. 移动端一体化滚动分页 + 全员当前状态速览一键折叠
+// ===========================================================================
+{
+    const vmSrc = memoryPanelJs
+        .replace(/^import[\s\S]*?;\r?\n/gm, '')
+        .replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)/g, '');
+
+    const menu = new MiniElement('div', { id: 'extensionsMenu' });
+    const fakeDoc = {
+        activeElement: null,
+        documentElement: new MiniElement('html'),
+        body: new MiniElement('body'),
+        getElementById: id => (id === 'extensionsMenu' ? menu : menu.querySelector(`#${id}`)),
+        querySelector: sel => (sel === '#extensionsMenu' ? menu : null),
+        createElement: tag => new MiniElement(tag)
+    };
+
+    const storageMap = new Map();
+    const fakeLocalStorage = {
+        getItem: k => (storageMap.has(k) ? storageMap.get(k) : null),
+        setItem: (k, v) => { storageMap.set(k, String(v)); }
+    };
+
+    let lastPopup = null;
+    class MockPopup {
+        constructor(html, _type, _input, opts = {}) {
+            this.dlg = new MiniElement('div');
+            this.dlg.innerHTML = html;
+            this.opts = opts;
+            lastPopup = this;
+        }
+        show() { this.opts.onOpen?.(); }
+        complete() { this.opts.onClose?.(); }
+        completeCancelled() { this.opts.onClose?.(); }
+    }
+
+    const sandbox = {
+        Popup: MockPopup,
+        POPUP_TYPE: { DISPLAY: 1 },
+        HARO_CLOSED_DATA_URL,
+        HARO_OPEN_DATA_URL,
+        document: fakeDoc,
+        localStorage: fakeLocalStorage,
+        console, URL, Map, Set, JSON, Math, Number, Array, String, Boolean, Promise, RegExp, Object, Error, Blob,
+        requestAnimationFrame: fn => fn(),
+        setTimeout: fn => { if (typeof fn === 'function') fn(); return 0; },
+        clearTimeout: () => {}
+    };
+    vm.createContext(sandbox);
+    vm.runInContext(vmSrc, sandbox, { filename: 'memory_panel.js' });
+
+    const manyFacts = Array.from({ length: 65 }, (_, i) => ({
+        id: `fact-${i + 1}`,
+        npcId: 'Eileen',
+        npcName: '艾琳',
+        text: `第 ${i + 1} 条测试记忆`,
+        floor: i + 1,
+        messageId: i + 1,
+        timestamp: 1000 + i
+    }));
+
+    const state = {
+        hasChat: true,
+        running: false,
+        mode: 'gap',
+        progress: '就绪',
+        profiles: [],
+        summaryApi: { mode: 'tavern' },
+        vectorApi: { mode: 'disabled' },
+        settings: { recentWindowSize: 16, topK: 8, maxPromptChars: 3200, showHaroFab: true, statusBarEnabled: true },
+        inspector: {
+            chatId: 'panel-mobile-scroll-chat',
+            sceneParticipation: { floor: 65, present: ['Eileen'], heardPlayer: [] },
+            protagonist: { id: '__USER__', name: '陈默', factCount: 0, coreCount: 0, soloCount: 0 },
+            npcs: [{ id: 'Eileen', name: '艾琳', aliases: [], abilities: [], factCount: 65, coreCount: 0 }],
+            archivedNpcs: [],
+            factCount: 65,
+            coveredFloorCount: 65,
+            pluginHiddenCount: 0
+        }
+    };
+
+    const actions = {
+        getState: () => state,
+        inspectAllFacts: () => ({ items: manyFacts }),
+        inspectProtagonist: () => ({ items: [] }),
+        inspectNpc: () => ({ items: manyFacts }),
+        listNarratorCandidates: () => [],
+        getStatusSnapshot: () => ({
+            storyTime: '第3天·黄昏',
+            location: '旧港区仓库',
+            protagonist: { id: '__USER__', name: '陈默', location: '旧港区仓库', state: '警戒', mood: '冷静', overriddenFields: [] },
+            npcs: [{ id: 'Eileen', name: '艾琳', isPresent: true, location: '二层', state: '架起望远镜', mood: '紧张', overriddenFields: [] }],
+            presentNpcIds: ['Eileen'],
+            relations: [{ from: 'Eileen', to: '__USER__', label: '搭档', fromName: '艾琳', toName: '陈默' }]
+        }),
+        onPanelStateChange() {}
+    };
+
+    assert.equal(sandbox.mountMemoryWand(actions), true);
+    assert.equal(sandbox.openMemoryCenter('memories', { npcId: '__ALL__' }), true);
+    const panel = lastPopup.dlg.querySelector('#eg-memory-panel');
+
+    // 4a. 全员当前状态速览芯片结构与一键折叠持久化
+    const overview = panel.querySelector('[data-wb="allStatusOverview"]');
+    assert.ok(overview, '全部角色视图应渲染全员当前状态速览');
+    assert.ok(overview.querySelector('.eg-all-status-chip .eg-all-status-name'), '芯片必须包含 .eg-all-status-name 防止圆点与名字拆行');
+    assert.ok(overview.querySelector('.eg-all-status-strip'), '默认应展开全员状态芯片条');
+
+    await panel.dispatch('click', overview.querySelector('[data-action="toggleAllStatusFold"]'));
+    assert.equal(fakeLocalStorage.getItem('epistemic_graph_panel_all_status_collapsed'), '1', '点击折叠后应持久化到 localStorage');
+    const overviewCollapsed = panel.querySelector('[data-wb="allStatusOverview"]');
+    assert.equal(overviewCollapsed.querySelector('.eg-all-status-strip'), null, '折叠后应隐藏全员状态芯片条');
+    assert.match(overviewCollapsed.textContent, /展开 ▾/);
+
+    await panel.dispatch('click', overviewCollapsed.querySelector('[data-action="toggleAllStatusFold"]'));
+    assert.equal(fakeLocalStorage.getItem('epistemic_graph_panel_all_status_collapsed'), '0', '再次点击应恢复展开并更新 localStorage');
+    assert.ok(panel.querySelector('[data-wb="allStatusOverview"] .eg-all-status-strip'), '展开后应恢复渲染全员状态芯片条');
+
+    // 4b. .eg-memory-workbench 触发 scroll 也能自动触发分页追载
+    const initialCards = panel.querySelectorAll('.eg-memory-card').length;
+    assert.equal(initialCards, 40, `首屏应渲染 40 张卡片，实际=${initialCards}`);
+    const workbenchEl = panel.querySelector('.eg-memory-workbench');
+    workbenchEl.scrollTop = 1800;
+    workbenchEl.clientHeight = 600;
+    workbenchEl.scrollHeight = 2500;
+    await workbenchEl.dispatch('scroll', workbenchEl);
+    const loadedCards = panel.querySelectorAll('.eg-memory-card').length;
+    assert.equal(loadedCards, 65, `.eg-memory-workbench 触底滚动后应追载至全部 65 张卡片，实际=${loadedCards}`);
+
+    console.log('[PASS] 4. 移动端一体化滚动分页 + 全员当前状态速览一键折叠与芯片防错位');
 }
 
 console.log('=== Stage B 前端与验收全部测试通过 🚀 ===');
