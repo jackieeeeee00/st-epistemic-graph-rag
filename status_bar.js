@@ -41,6 +41,16 @@ function normalizeUiState(uiState = {}) {
     const editingNpcId = typeof uiState?.editingNpcId === 'string' && uiState.editingNpcId.trim()
         ? uiState.editingNpcId.trim()
         : null;
+    const inlineEdit = uiState?.inlineEdit && typeof uiState.inlineEdit === 'object'
+        && typeof uiState.inlineEdit.npcId === 'string' && uiState.inlineEdit.npcId.trim()
+        && typeof uiState.inlineEdit.field === 'string' && uiState.inlineEdit.field.trim()
+        ? { npcId: uiState.inlineEdit.npcId.trim(), field: uiState.inlineEdit.field.trim() }
+        : null;
+    const inlineRelEdit = uiState?.inlineRelEdit && typeof uiState.inlineRelEdit === 'object'
+        && typeof uiState.inlineRelEdit.from === 'string' && uiState.inlineRelEdit.from.trim()
+        && typeof uiState.inlineRelEdit.to === 'string' && uiState.inlineRelEdit.to.trim()
+        ? { from: uiState.inlineRelEdit.from.trim(), to: uiState.inlineRelEdit.to.trim() }
+        : null;
     const rawExpandedCores = uiState?.expandedCoreIds;
     const expandedCoreIds = new Set();
     if (rawExpandedCores instanceof Set || Array.isArray(rawExpandedCores)) {
@@ -53,6 +63,8 @@ function normalizeUiState(uiState = {}) {
         activeTab,
         showAllNpcs,
         editingNpcId,
+        inlineEdit,
+        inlineRelEdit,
         expandedCoreIds
     };
 }
@@ -213,6 +225,14 @@ export function renderStatusBarHtml(viewModel = {}, uiState = {}) {
     const displayTime = vm.storyTime || '时间未定';
     const displayLocation = vm.location || '地点未明';
 
+    const renderInlineEditor = (cardNpcId, fieldKey, currentVal, isOverridden, placeholder, maxLength) => `
+      <div class="eg-sbar-inline-edit" data-sbar-inline-editor="1" data-npc-id="${escapeHtml(cardNpcId)}" data-sbar-field="${escapeHtml(fieldKey)}">
+        <input type="text" class="eg-sbar-input eg-sbar-inline-input" data-sbar-inline-input="${escapeHtml(fieldKey)}" data-sbar-field="${escapeHtml(fieldKey)}" data-npc-id="${escapeHtml(cardNpcId)}" value="${escapeHtml(currentVal)}" placeholder="${escapeHtml(placeholder || '')}" maxlength="${maxLength || 60}" />
+        <button type="button" class="eg-sbar-mini-btn eg-sbar-save-btn" data-sbar-action="save-inline-override" data-npc-id="${escapeHtml(cardNpcId)}" data-sbar-field="${escapeHtml(fieldKey)}" title="保存">✓</button>
+        <button type="button" class="eg-sbar-mini-btn" data-sbar-action="cancel-inline-edit" data-npc-id="${escapeHtml(cardNpcId)}" data-sbar-field="${escapeHtml(fieldKey)}" title="取消">✕</button>
+        ${isOverridden ? `<button type="button" class="eg-sbar-mini-btn eg-sbar-clear-btn" data-sbar-action="clear-override" data-npc-id="${escapeHtml(cardNpcId)}" data-sbar-field="${escapeHtml(fieldKey)}" title="清空手工覆写并恢复随剧情自动追踪">恢复</button>` : ''}
+      </div>`;
+
     // Tab 1: 主角状态卡（独立置顶）+ 在场角色 / 全部角色
     let protagonistCardHtml = '';
     if (showProtagonist) {
@@ -223,12 +243,17 @@ export function renderStatusBarHtml(viewModel = {}, uiState = {}) {
         const isEditingProtagonist = ui.editingNpcId === pId;
         const pCores = Array.isArray(p.coreFacts) ? p.coreFacts : [];
 
-        const pFieldRows = STATUS_BAR_FIELDS.map(({ key, label }) => {
+        const pFieldRows = STATUS_BAR_FIELDS.map(({ key, label, placeholder, maxLength }) => {
             const rawVal = typeof p[key] === 'string' ? p[key].trim() : '';
             const isOverridden = pOverriddenSet.has(key);
-            if (!rawVal && !isOverridden) return '';
+            const isInlineHere = Boolean(ui.inlineEdit && ui.inlineEdit.npcId === pId && ui.inlineEdit.field === key);
+            if (!rawVal && !isOverridden && !isInlineHere) return '';
             const isInheritedLoc = key === 'location' && Boolean(p.locationInherited) && !isOverridden;
-            return `<div class="eg-sbar-field-row" data-field="${key}"><span class="eg-sbar-field-label">${escapeHtml(label)}</span><span class="eg-sbar-field-value">${escapeHtml(rawVal || '（已清空）')}</span>${isInheritedLoc ? '<span class="eg-sbar-field-tag eg-sbar-field-tag--inherited">同步场景</span>' : ''}${isOverridden ? '<span class="eg-sbar-override-tag">手改</span>' : ''}</div>`;
+            const editVal = isInheritedLoc ? '' : (typeof p[key] === 'string' ? p[key] : '');
+            if (isInlineHere) {
+                return `<div class="eg-sbar-field-row is-inline-editing" data-field="${key}"><span class="eg-sbar-field-label">${escapeHtml(label)}</span>${renderInlineEditor(pId, key, editVal, isOverridden, placeholder, maxLength)}</div>`;
+            }
+            return `<div class="eg-sbar-field-row eg-sbar-field-editable" data-field="${key}" data-sbar-action="start-inline-edit" data-npc-id="${escapeHtml(pId)}" data-sbar-field="${key}" role="button" tabindex="0" title="点击原地修改${escapeHtml(label)}"><span class="eg-sbar-field-label">${escapeHtml(label)}</span><span class="eg-sbar-field-value">${escapeHtml(rawVal || '（已清空）')}</span>${isInheritedLoc ? '<span class="eg-sbar-field-tag eg-sbar-field-tag--inherited">同步场景</span>' : ''}${isOverridden ? '<span class="eg-sbar-override-tag">手改</span>' : ''}</div>`;
         }).filter(Boolean);
 
         const pEditFormRows = STATUS_BAR_FIELDS.map(({ key, label, placeholder, maxLength }) => {
@@ -241,7 +266,7 @@ export function renderStatusBarHtml(viewModel = {}, uiState = {}) {
                 <span>${escapeHtml(label)}</span>
                 ${isOverridden ? '<span class="eg-sbar-override-tag">手改</span>' : ''}
               </label>
-              <input type="text" class="eg-sbar-input" data-sbar-input="${key}" data-sbar-field="${key}" data-npc-id="${escapeHtml(pId)}" value="${escapeHtml(currentVal)}" placeholder="${escapeHtml(placeholder)}" maxlength="${maxLength || 60}" />
+              <input type="text" class="eg-sbar-input" data-sbar-input="${key}" data-sbar-field="${key}" data-npc-id="${escapeHtml(pId)}" data-initial-value="${escapeHtml(currentVal)}" value="${escapeHtml(currentVal)}" placeholder="${escapeHtml(placeholder)}" maxlength="${maxLength || 60}" />
               <div class="eg-sbar-edit-actions">
                 <button type="button" class="eg-sbar-mini-btn eg-sbar-save-btn" data-sbar-action="save-override" data-npc-id="${escapeHtml(pId)}" data-sbar-field="${key}">保存</button>
                 <button type="button" class="eg-sbar-mini-btn eg-sbar-clear-btn" data-sbar-action="clear-override" data-npc-id="${escapeHtml(pId)}" data-sbar-field="${key}" title="清空手工覆写并恢复随剧情自动追踪">恢复</button>
@@ -263,9 +288,12 @@ export function renderStatusBarHtml(viewModel = {}, uiState = {}) {
           </header>
           <div class="eg-sbar-edit-form" data-npc-edit-form="${escapeHtml(pId)}" ${isEditingProtagonist ? '' : 'hidden'}>
             ${pEditFormRows}
+            <div class="eg-sbar-batch-actions">
+              <button type="button" class="eg-sbar-mini-btn eg-sbar-save-btn eg-sbar-batch-save-btn" data-sbar-action="save-overrides-batch" data-npc-id="${escapeHtml(pId)}">💾 保存全部修改</button>
+            </div>
           </div>
           ${!isEditingProtagonist && pFieldRows.length > 0 ? `<div class="eg-sbar-fields">${pFieldRows.join('')}</div>` : ''}
-          ${!isEditingProtagonist && !p.hasStatusData ? '<div class="eg-sbar-card-muted eg-sbar-muted eg-sbar-protagonist-hint">后续剧情将自动记录主角状态，也可点「改状态」手动补充</div>' : ''}
+          ${!isEditingProtagonist && !p.hasStatusData && pFieldRows.length === 0 ? '<div class="eg-sbar-card-muted eg-sbar-muted eg-sbar-protagonist-hint">后续剧情将自动记录主角状态，也可点「改状态」手动补充</div>' : ''}
           ${pCores.length > 0 ? `<div class="eg-sbar-npc-cores eg-sbar-core-list">${pCores.map((cf, idx) => {
               const coreKey = `protagonist:${pId}:${cf.factId || cf.shortId || idx}`;
               const isCoreExpanded = ui.expandedCoreIds.has(coreKey);
@@ -286,9 +314,11 @@ export function renderStatusBarHtml(viewModel = {}, uiState = {}) {
             const overriddenSet = new Set(Array.isArray(npc.overriddenFields) ? npc.overriddenFields : []);
             const isEditing = ui.editingNpcId === npcId;
             const npcLoc = typeof npc.location === 'string' ? npc.location.trim() : '';
-            const showSeparateLoc = Boolean(npcLoc && (npcLoc !== vm.location || overriddenSet.has('location')));
+            const showSeparateLoc = Boolean(!isEditing && npcLoc && (npcLoc !== vm.location || overriddenSet.has('location')));
             const abilities = Array.isArray(npc.abilities) ? npc.abilities.filter(Boolean) : [];
             const npcCores = Array.isArray(npc.coreFacts) ? npc.coreFacts.slice(0, 2) : [];
+            const fieldMetaMap = Object.fromEntries(STATUS_BAR_FIELDS.map(f => [f.key, f]));
+            const inlineFieldHere = ui.inlineEdit && ui.inlineEdit.npcId === npcId ? ui.inlineEdit.field : null;
 
             const presenceBadges = [];
             if (present) {
@@ -303,36 +333,48 @@ export function renderStatusBarHtml(viewModel = {}, uiState = {}) {
 
             const statusBadges = [];
             if (npc.state || overriddenSet.has('state')) {
-                statusBadges.push(
-                    `<span class="eg-sbar-badge eg-sbar-badge-state" data-field="state">状态：${escapeHtml(npc.state || '（已清空）')}${overriddenSet.has('state') ? '<span class="eg-sbar-override-tag">手改</span>' : ''}</span>`
-                );
+                if (inlineFieldHere === 'state') {
+                    statusBadges.push(
+                        `<div class="eg-sbar-badge eg-sbar-badge-state is-inline-editing" data-field="state"><span>状态：</span>${renderInlineEditor(npcId, 'state', typeof npc.state === 'string' ? npc.state : '', overriddenSet.has('state'), fieldMetaMap.state?.placeholder, fieldMetaMap.state?.maxLength)}</div>`
+                    );
+                } else {
+                    statusBadges.push(
+                        `<span class="eg-sbar-badge eg-sbar-badge-state eg-sbar-field-editable" data-field="state" data-sbar-action="start-inline-edit" data-npc-id="${escapeHtml(npcId)}" data-sbar-field="state" role="button" tabindex="0" title="点击原地修改状态">状态：${escapeHtml(npc.state || '（已清空）')}${overriddenSet.has('state') ? '<span class="eg-sbar-override-tag">手改</span>' : ''}</span>`
+                    );
+                }
             }
             if (npc.mood || overriddenSet.has('mood')) {
-                statusBadges.push(
-                    `<span class="eg-sbar-badge eg-sbar-badge-mood" data-field="mood">情绪：${escapeHtml(npc.mood || '（已清空）')}${overriddenSet.has('mood') ? '<span class="eg-sbar-override-tag">手改</span>' : ''}</span>`
-                );
+                if (inlineFieldHere === 'mood') {
+                    statusBadges.push(
+                        `<div class="eg-sbar-badge eg-sbar-badge-mood is-inline-editing" data-field="mood"><span>情绪：</span>${renderInlineEditor(npcId, 'mood', typeof npc.mood === 'string' ? npc.mood : '', overriddenSet.has('mood'), fieldMetaMap.mood?.placeholder, fieldMetaMap.mood?.maxLength)}</div>`
+                    );
+                } else {
+                    statusBadges.push(
+                        `<span class="eg-sbar-badge eg-sbar-badge-mood eg-sbar-field-editable" data-field="mood" data-sbar-action="start-inline-edit" data-npc-id="${escapeHtml(npcId)}" data-sbar-field="mood" role="button" tabindex="0" title="点击原地修改情绪">情绪：${escapeHtml(npc.mood || '（已清空）')}${overriddenSet.has('mood') ? '<span class="eg-sbar-override-tag">手改</span>' : ''}</span>`
+                    );
+                }
             }
 
             const detailLines = [];
-            if (npc.outfit || overriddenSet.has('outfit')) {
+            if (inlineFieldHere === 'location') {
                 detailLines.push(
-                    `<div class="eg-sbar-field-row" data-field="outfit"><span class="eg-sbar-field-label">衣着</span><span class="eg-sbar-field-value">${escapeHtml(npc.outfit || '（已清空）')}</span>${overriddenSet.has('outfit') ? '<span class="eg-sbar-override-tag">手改</span>' : ''}</div>`
+                    `<div class="eg-sbar-field-row is-inline-editing" data-field="location"><span class="eg-sbar-field-label">地点</span>${renderInlineEditor(npcId, 'location', npcLoc, overriddenSet.has('location'), fieldMetaMap.location?.placeholder, fieldMetaMap.location?.maxLength)}</div>`
                 );
             }
-            if (npc.goal || overriddenSet.has('goal')) {
-                detailLines.push(
-                    `<div class="eg-sbar-field-row" data-field="goal"><span class="eg-sbar-field-label">目标</span><span class="eg-sbar-field-value">${escapeHtml(npc.goal || '（已清空）')}</span>${overriddenSet.has('goal') ? '<span class="eg-sbar-override-tag">手改</span>' : ''}</div>`
-                );
-            }
-            if (npc.items || overriddenSet.has('items')) {
-                detailLines.push(
-                    `<div class="eg-sbar-field-row" data-field="items"><span class="eg-sbar-field-label">持有物品</span><span class="eg-sbar-field-value">${escapeHtml(npc.items || '（已清空）')}</span>${overriddenSet.has('items') ? '<span class="eg-sbar-override-tag">手改</span>' : ''}</div>`
-                );
-            }
-            if (npc.personality || overriddenSet.has('personality')) {
-                detailLines.push(
-                    `<div class="eg-sbar-field-row" data-field="personality"><span class="eg-sbar-field-label">人物性格</span><span class="eg-sbar-field-value">${escapeHtml(npc.personality || '（已清空）')}</span>${overriddenSet.has('personality') ? '<span class="eg-sbar-override-tag">手改</span>' : ''}</div>`
-                );
+            for (const key of ['outfit', 'goal', 'items', 'personality']) {
+                const meta = fieldMetaMap[key];
+                const isOverridden = overriddenSet.has(key);
+                const val = typeof npc[key] === 'string' ? npc[key] : '';
+                if (!val && !isOverridden && inlineFieldHere !== key) continue;
+                if (inlineFieldHere === key) {
+                    detailLines.push(
+                        `<div class="eg-sbar-field-row is-inline-editing" data-field="${key}"><span class="eg-sbar-field-label">${escapeHtml(meta.label)}</span>${renderInlineEditor(npcId, key, val, isOverridden, meta.placeholder, meta.maxLength)}</div>`
+                    );
+                } else {
+                    detailLines.push(
+                        `<div class="eg-sbar-field-row eg-sbar-field-editable" data-field="${key}" data-sbar-action="start-inline-edit" data-npc-id="${escapeHtml(npcId)}" data-sbar-field="${key}" role="button" tabindex="0" title="点击原地修改${escapeHtml(meta.label)}"><span class="eg-sbar-field-label">${escapeHtml(meta.label)}</span><span class="eg-sbar-field-value">${escapeHtml(val || '（已清空）')}</span>${isOverridden ? '<span class="eg-sbar-override-tag">手改</span>' : ''}</div>`
+                    );
+                }
             }
 
             const editFormRows = STATUS_BAR_FIELDS.map(({ key, label, placeholder, maxLength }) => {
@@ -344,7 +386,7 @@ export function renderStatusBarHtml(viewModel = {}, uiState = {}) {
                     <span>${escapeHtml(label)}</span>
                     ${isOverridden ? '<span class="eg-sbar-override-tag">手改</span>' : ''}
                   </label>
-                  <input type="text" class="eg-sbar-input" data-sbar-input="${key}" data-sbar-field="${key}" data-npc-id="${escapeHtml(npcId)}" value="${escapeHtml(currentVal)}" placeholder="${escapeHtml(placeholder)}" maxlength="${maxLength || 60}" />
+                  <input type="text" class="eg-sbar-input" data-sbar-input="${key}" data-sbar-field="${key}" data-npc-id="${escapeHtml(npcId)}" data-initial-value="${escapeHtml(currentVal)}" value="${escapeHtml(currentVal)}" placeholder="${escapeHtml(placeholder)}" maxlength="${maxLength || 60}" />
                   <div class="eg-sbar-edit-actions">
                     <button type="button" class="eg-sbar-mini-btn eg-sbar-save-btn" data-sbar-action="save-override" data-npc-id="${escapeHtml(npcId)}" data-sbar-field="${key}">保存</button>
                     <button type="button" class="eg-sbar-mini-btn eg-sbar-clear-btn" data-sbar-action="clear-override" data-npc-id="${escapeHtml(npcId)}" data-sbar-field="${key}" title="清空手工覆写并恢复随剧情自动追踪">恢复</button>
@@ -358,7 +400,7 @@ export function renderStatusBarHtml(viewModel = {}, uiState = {}) {
                 <div class="eg-sbar-card-title-wrap">
                   <strong class="eg-sbar-npc-name">${escapeHtml(npcName)}</strong>
                   ${presenceBadges.join('')}
-                  ${showSeparateLoc ? `<span class="eg-sbar-npc-loc" data-field="location">📍 ${escapeHtml(npcLoc)}${overriddenSet.has('location') ? '<span class="eg-sbar-override-tag">手改</span>' : ''}</span>` : ''}
+                  ${showSeparateLoc && inlineFieldHere !== 'location' ? `<span class="eg-sbar-npc-loc eg-sbar-field-editable" data-field="location" data-sbar-action="start-inline-edit" data-npc-id="${escapeHtml(npcId)}" data-sbar-field="location" role="button" tabindex="0" title="点击原地修改地点">📍 ${escapeHtml(npcLoc)}${overriddenSet.has('location') ? '<span class="eg-sbar-override-tag">手改</span>' : ''}</span>` : ''}
                 </div>
                 <div class="eg-sbar-card-actions">
                   <button type="button" class="eg-sbar-card-btn eg-sbar-edit-toggle ${isEditing ? 'is-active' : ''}" data-sbar-action="toggle-edit" data-npc-id="${escapeHtml(npcId)}" aria-expanded="${isEditing ? 'true' : 'false'}">${isEditing ? '✓ 收起编辑' : '✏️ 改状态'}</button>
@@ -367,6 +409,9 @@ export function renderStatusBarHtml(viewModel = {}, uiState = {}) {
               </header>
               <div class="eg-sbar-edit-form" data-npc-edit-form="${escapeHtml(npcId)}" ${isEditing ? '' : 'hidden'}>
                 ${editFormRows}
+                <div class="eg-sbar-batch-actions">
+                  <button type="button" class="eg-sbar-mini-btn eg-sbar-save-btn eg-sbar-batch-save-btn" data-sbar-action="save-overrides-batch" data-npc-id="${escapeHtml(npcId)}">💾 保存全部修改</button>
+                </div>
               </div>
               ${!isEditing && statusBadges.length > 0 ? `<div class="eg-sbar-badges">${statusBadges.join('')}</div>` : ''}
               ${!isEditing && detailLines.length > 0 ? `<div class="eg-sbar-fields">${detailLines.join('')}</div>` : ''}
@@ -387,7 +432,7 @@ export function renderStatusBarHtml(viewModel = {}, uiState = {}) {
                     : '等待首轮剧情同步角色状态'
             }</div>`);
 
-    // Tab 2: 人物关系
+    // Tab 2: 人物关系（成对合并 + 原位编辑/删除 + 全界面入口）
     const npcNameMap = new Map();
     if (vm.protagonist) {
         const pDisplayName = vm.protagonist.name || vm.protagonist.id || '';
@@ -397,14 +442,41 @@ export function renderStatusBarHtml(viewModel = {}, uiState = {}) {
     for (const n of vm.npcs) {
         if (n && n.id) npcNameMap.set(n.id, n.name || n.id);
     }
-    const relationsHtml = vm.relations.length > 0
-        ? `<ul class="eg-sbar-relation-list">${vm.relations.map(rel => {
-            const fromName = npcNameMap.get(rel.from) || rel.from || '';
-            const toName = npcNameMap.get(rel.to) || rel.to || '';
-            const label = rel.label || '';
-            return `<li class="eg-sbar-relation-item"><span class="eg-sbar-rel-from">${escapeHtml(fromName)}</span><span class="eg-sbar-rel-arrow">→</span><span class="eg-sbar-rel-to">${escapeHtml(toName)}</span><span class="eg-sbar-rel-colon">：</span><span class="eg-sbar-rel-label">${escapeHtml(label)}</span></li>`;
-        }).join('')}</ul>`
+    const pairMap = new Map();
+    for (const rel of vm.relations) {
+        if (!rel || !rel.from || !rel.to || rel.from === rel.to) continue;
+        const a = String(rel.from);
+        const b = String(rel.to);
+        const pairKey = [a, b].sort().join('\u0000');
+        if (!pairMap.has(pairKey)) {
+            pairMap.set(pairKey, { a, b, items: [] });
+        }
+        pairMap.get(pairKey).items.push(rel);
+    }
+    const pairListHtml = pairMap.size > 0
+        ? `<div class="eg-sbar-rel-pair-list">${[...pairMap.values()].map(pair => {
+            const nameA = npcNameMap.get(pair.a) || pair.a;
+            const nameB = npcNameMap.get(pair.b) || pair.b;
+            const isBi = pair.items.length >= 2;
+            const rowsHtml = pair.items.map(rel => {
+                const fromName = npcNameMap.get(rel.from) || rel.from || '';
+                const toName = npcNameMap.get(rel.to) || rel.to || '';
+                const label = rel.label || '';
+                const isEditingRel = Boolean(ui.inlineRelEdit && ui.inlineRelEdit.from === rel.from && ui.inlineRelEdit.to === rel.to);
+                return `<li class="eg-sbar-relation-item${isEditingRel ? ' is-inline-editing' : ' eg-sbar-rel-editable'}" ${isEditingRel ? '' : `data-sbar-action="start-inline-rel-edit" data-rel-from="${escapeHtml(rel.from)}" data-rel-to="${escapeHtml(rel.to)}" title="点击修改关系"`} data-rel-from="${escapeHtml(rel.from)}" data-rel-to="${escapeHtml(rel.to)}"><span class="eg-sbar-rel-from">${escapeHtml(fromName)}</span><span class="eg-sbar-rel-arrow">→</span><span class="eg-sbar-rel-to">${escapeHtml(toName)}</span><span class="eg-sbar-rel-colon">：</span>${isEditingRel
+                    ? `<span class="eg-sbar-inline-edit"><input type="text" class="eg-sbar-input eg-sbar-rel-input" data-sbar-rel-input="1" data-rel-from="${escapeHtml(rel.from)}" data-rel-to="${escapeHtml(rel.to)}" value="${escapeHtml(label)}" maxlength="80" /><button type="button" class="eg-sbar-mini-btn eg-sbar-save-btn" data-sbar-action="save-inline-rel" data-rel-from="${escapeHtml(rel.from)}" data-rel-to="${escapeHtml(rel.to)}" title="保存">✓</button><button type="button" class="eg-sbar-mini-btn" data-sbar-action="cancel-inline-rel" title="取消">✕</button></span>`
+                    : `<span class="eg-sbar-rel-label">${escapeHtml(label)}</span><button type="button" class="eg-sbar-mini-btn eg-sbar-rel-del-btn" data-sbar-action="delete-rel" data-rel-from="${escapeHtml(rel.from)}" data-rel-to="${escapeHtml(rel.to)}" title="删除关系">🗑</button>`
+                }</li>`;
+            }).join('');
+            return `<div class="eg-sbar-rel-pair-card" data-rel-pair="${escapeHtml(pair.a)}::${escapeHtml(pair.b)}">
+              <div class="eg-sbar-rel-pair-head">
+                <span class="eg-sbar-rel-pair-title">${escapeHtml(nameA)} ${isBi ? '⇄' : '→'} ${escapeHtml(nameB)}</span>
+              </div>
+              <ul class="eg-sbar-relation-list">${rowsHtml}</ul>
+            </div>`;
+        }).join('')}</div>`
         : '<div class="eg-sbar-empty-panel">暂未记录角色间关系变化</div>';
+    const relationsHtml = `${pairListHtml}<div class="eg-sbar-rel-footer"><button type="button" class="eg-sbar-card-btn eg-sbar-open-rel-center" data-sbar-action="open-relations-center">在全界面管理全部 →</button></div>`;
 
     // Tab 3: 剧情与运行
     const coreFactsHtml = vm.coreFacts.length > 0
@@ -574,7 +646,10 @@ export function createStatusBarController(options = {}) {
     const {
         onOpenMemoryPanel,
         onSaveOverride,
+        onSaveOverridesBatch,
         onClearOverride,
+        onUpsertRelation,
+        onDeleteRelation,
         onToggleEnabled
     } = options || {};
 
@@ -590,8 +665,80 @@ export function createStatusBarController(options = {}) {
         activeTab: 'npcs',
         showAllNpcs: false,
         editingNpcId: null,
+        inlineEdit: null,
+        inlineRelEdit: null,
         expandedCoreIds: new Set()
     };
+
+    function collectBatchPatch(npcId) {
+        if (!rootEl || !npcId) return {};
+        const checkList = [];
+        if (typeof rootEl.querySelectorAll === 'function') {
+            try {
+                for (const item of rootEl.querySelectorAll('input[data-sbar-input]')) checkList.push(item);
+            } catch { /* ignore */ }
+        }
+        if (checkList.length === 0 && Array.isArray(rootEl.children)) {
+            const walk = (node) => {
+                if (!node) return;
+                if (node.tagName === 'INPUT' && readAttr(node, 'sbarInput', 'data-sbar-input')) checkList.push(node);
+                if (Array.isArray(node.children)) {
+                    for (const c of node.children) walk(c);
+                }
+            };
+            walk(rootEl);
+        }
+        const patch = {};
+        const fallbackPatch = {};
+        for (const inp of checkList) {
+            const iNpc = readAttr(inp, 'npcId', 'data-npc-id');
+            const iField = readAttr(inp, 'sbarField', 'data-sbar-field') || readAttr(inp, 'sbarInput', 'data-sbar-input');
+            if (iNpc !== npcId || !iField) continue;
+            const val = typeof inp.value === 'string' ? inp.value : String(inp.value ?? '');
+            const initVal = readAttr(inp, 'initialValue', 'data-initial-value');
+            fallbackPatch[iField] = val;
+            if (val !== initVal) {
+                patch[iField] = val;
+            }
+        }
+        return Object.keys(patch).length > 0 ? patch : fallbackPatch;
+    }
+
+    function findInlineInputValue(npcId, field) {
+        if (!rootEl) return '';
+        const checkList = [];
+        if (typeof rootEl.querySelectorAll === 'function') {
+            try {
+                for (const item of rootEl.querySelectorAll('input[data-sbar-inline-input]')) checkList.push(item);
+            } catch { /* ignore */ }
+        }
+        for (const inp of checkList) {
+            const iNpc = readAttr(inp, 'npcId', 'data-npc-id');
+            const iField = readAttr(inp, 'sbarField', 'data-sbar-field') || readAttr(inp, 'sbarInlineInput', 'data-sbar-inline-input');
+            if (iNpc === npcId && iField === field) {
+                return typeof inp.value === 'string' ? inp.value : String(inp.value ?? '');
+            }
+        }
+        return '';
+    }
+
+    function findInlineRelInputValue(from, to) {
+        if (!rootEl) return '';
+        const checkList = [];
+        if (typeof rootEl.querySelectorAll === 'function') {
+            try {
+                for (const item of rootEl.querySelectorAll('input[data-sbar-rel-input]')) checkList.push(item);
+            } catch { /* ignore */ }
+        }
+        for (const inp of checkList) {
+            const iFrom = readAttr(inp, 'relFrom', 'data-rel-from');
+            const iTo = readAttr(inp, 'relTo', 'data-rel-to');
+            if (iFrom === from && iTo === to) {
+                return typeof inp.value === 'string' ? inp.value : String(inp.value ?? '');
+            }
+        }
+        return '';
+    }
 
     function syncVisibilityAndRender() {
         if (!rootEl) return;
@@ -600,6 +747,8 @@ export function createStatusBarController(options = {}) {
         if (!visible) {
             uiState.expanded = false;
             uiState.editingNpcId = null;
+            uiState.inlineEdit = null;
+            uiState.inlineRelEdit = null;
         }
         rootEl.hidden = !visible;
         if (typeof rootEl.setAttribute === 'function' && typeof rootEl.removeAttribute === 'function') {
@@ -620,7 +769,11 @@ export function createStatusBarController(options = {}) {
 
         if (action === 'toggle-expand') {
             uiState.expanded = !uiState.expanded;
-            if (!uiState.expanded) uiState.editingNpcId = null;
+            if (!uiState.expanded) {
+                uiState.editingNpcId = null;
+                uiState.inlineEdit = null;
+                uiState.inlineRelEdit = null;
+            }
             syncVisibilityAndRender();
             return;
         }
@@ -647,10 +800,19 @@ export function createStatusBarController(options = {}) {
             return;
         }
 
+        if (action === 'open-relations-center') {
+            if (typeof onOpenMemoryPanel === 'function') {
+                await onOpenMemoryPanel('', 'relations');
+            }
+            return;
+        }
+
         if (action === 'switch-tab') {
             const nextTab = readAttr(actionEl, 'sbarTab', 'data-sbar-tab');
             if (VALID_TABS.has(nextTab)) {
                 uiState.activeTab = nextTab;
+                uiState.inlineEdit = null;
+                uiState.inlineRelEdit = null;
                 syncVisibilityAndRender();
             }
             return;
@@ -666,8 +828,43 @@ export function createStatusBarController(options = {}) {
         if (action === 'toggle-edit') {
             const npcId = readAttr(actionEl, 'npcId', 'data-npc-id');
             if (!npcId) return;
+            uiState.inlineEdit = null;
             uiState.editingNpcId = uiState.editingNpcId === npcId ? null : npcId;
             syncVisibilityAndRender();
+            return;
+        }
+
+        if (action === 'start-inline-edit') {
+            const npcId = readAttr(actionEl, 'npcId', 'data-npc-id');
+            const field = readAttr(actionEl, 'sbarField', 'data-sbar-field');
+            if (!npcId || !field) return;
+            uiState.editingNpcId = null;
+            uiState.inlineEdit = { npcId, field };
+            syncVisibilityAndRender();
+            return;
+        }
+
+        if (action === 'cancel-inline-edit') {
+            uiState.inlineEdit = null;
+            syncVisibilityAndRender();
+            return;
+        }
+
+        if (action === 'save-inline-override') {
+            const npcId = readAttr(actionEl, 'npcId', 'data-npc-id');
+            const field = readAttr(actionEl, 'sbarField', 'data-sbar-field');
+            if (!npcId || !field) return;
+            const val = findInlineInputValue(npcId, field);
+            if (typeof onSaveOverride === 'function') {
+                const res = await onSaveOverride(npcId, field, val);
+                if (res?.ok !== false) {
+                    uiState.inlineEdit = null;
+                    syncVisibilityAndRender();
+                }
+            } else {
+                uiState.inlineEdit = null;
+                syncVisibilityAndRender();
+            }
             return;
         }
 
@@ -686,6 +883,31 @@ export function createStatusBarController(options = {}) {
             return;
         }
 
+        if (action === 'save-overrides-batch') {
+            const npcId = readAttr(actionEl, 'npcId', 'data-npc-id');
+            if (!npcId) return;
+            const patch = collectBatchPatch(npcId);
+            if (Object.keys(patch).length === 0) {
+                uiState.editingNpcId = null;
+                syncVisibilityAndRender();
+                return;
+            }
+            let res = { ok: true };
+            if (typeof onSaveOverridesBatch === 'function') {
+                res = await onSaveOverridesBatch(npcId, patch);
+            } else if (typeof onSaveOverride === 'function') {
+                for (const [field, val] of Object.entries(patch)) {
+                    const step = await onSaveOverride(npcId, field, val);
+                    if (step?.ok === false) res = step;
+                }
+            }
+            if (res?.ok !== false) {
+                uiState.editingNpcId = null;
+                syncVisibilityAndRender();
+            }
+            return;
+        }
+
         if (action === 'clear-override') {
             const npcId = readAttr(actionEl, 'npcId', 'data-npc-id');
             const field = readAttr(actionEl, 'sbarField', 'data-sbar-field');
@@ -694,6 +916,55 @@ export function createStatusBarController(options = {}) {
                 const res = await onClearOverride(npcId, field);
                 if (res?.ok !== false) {
                     uiState.editingNpcId = null;
+                    uiState.inlineEdit = null;
+                    syncVisibilityAndRender();
+                }
+            }
+            return;
+        }
+
+        if (action === 'start-inline-rel-edit') {
+            const from = readAttr(actionEl, 'relFrom', 'data-rel-from');
+            const to = readAttr(actionEl, 'relTo', 'data-rel-to');
+            if (!from || !to) return;
+            uiState.inlineRelEdit = { from, to };
+            syncVisibilityAndRender();
+            return;
+        }
+
+        if (action === 'cancel-inline-rel') {
+            uiState.inlineRelEdit = null;
+            syncVisibilityAndRender();
+            return;
+        }
+
+        if (action === 'save-inline-rel') {
+            const from = readAttr(actionEl, 'relFrom', 'data-rel-from');
+            const to = readAttr(actionEl, 'relTo', 'data-rel-to');
+            if (!from || !to) return;
+            const label = findInlineRelInputValue(from, to).trim();
+            if (!label) return;
+            if (typeof onUpsertRelation === 'function') {
+                const res = await onUpsertRelation(from, to, label);
+                if (res?.ok !== false) {
+                    uiState.inlineRelEdit = null;
+                    syncVisibilityAndRender();
+                }
+            } else {
+                uiState.inlineRelEdit = null;
+                syncVisibilityAndRender();
+            }
+            return;
+        }
+
+        if (action === 'delete-rel') {
+            const from = readAttr(actionEl, 'relFrom', 'data-rel-from');
+            const to = readAttr(actionEl, 'relTo', 'data-rel-to');
+            if (!from || !to) return;
+            if (typeof onDeleteRelation === 'function') {
+                const res = await onDeleteRelation(from, to);
+                if (res?.ok !== false) {
+                    uiState.inlineRelEdit = null;
                     syncVisibilityAndRender();
                 }
             }
@@ -716,6 +987,8 @@ export function createStatusBarController(options = {}) {
         if (action === 'disable-status-bar') {
             uiState.expanded = false;
             uiState.editingNpcId = null;
+            uiState.inlineEdit = null;
+            uiState.inlineRelEdit = null;
             if (typeof onToggleEnabled === 'function') {
                 await onToggleEnabled(false);
             }
@@ -725,25 +998,65 @@ export function createStatusBarController(options = {}) {
 
     function handleRootKeydown(ev) {
         if (!ev) return;
+        if (ev.key === 'Escape' && (uiState.inlineEdit || uiState.inlineRelEdit)) {
+            ev.preventDefault?.();
+            ev.stopPropagation?.();
+            uiState.inlineEdit = null;
+            uiState.inlineRelEdit = null;
+            syncVisibilityAndRender();
+            return;
+        }
         if (ev.key === 'Enter' && ev.target) {
-            const inputField = readAttr(ev.target, 'sbarField', 'data-sbar-field') || readAttr(ev.target, 'sbarInput', 'data-sbar-input');
+            const isRelInput = Boolean(readAttr(ev.target, 'sbarRelInput', 'data-sbar-rel-input'));
+            if (isRelInput) {
+                const from = readAttr(ev.target, 'relFrom', 'data-rel-from');
+                const to = readAttr(ev.target, 'relTo', 'data-rel-to');
+                const label = (typeof ev.target.value === 'string' ? ev.target.value : '').trim();
+                if (from && to && label && typeof onUpsertRelation === 'function') {
+                    ev.preventDefault?.();
+                    void Promise.resolve(onUpsertRelation(from, to, label)).then(res => {
+                        if (res?.ok !== false) {
+                            uiState.inlineRelEdit = null;
+                            syncVisibilityAndRender();
+                        }
+                    });
+                }
+                return;
+            }
+            const isInlineInput = Boolean(readAttr(ev.target, 'sbarInlineInput', 'data-sbar-inline-input'));
+            const inputField = readAttr(ev.target, 'sbarField', 'data-sbar-field') || readAttr(ev.target, 'sbarInput', 'data-sbar-input') || readAttr(ev.target, 'sbarInlineInput', 'data-sbar-inline-input');
             const npcId = readAttr(ev.target, 'npcId', 'data-npc-id');
             if (inputField && npcId && typeof onSaveOverride === 'function') {
                 ev.preventDefault?.();
                 const val = typeof ev.target.value === 'string' ? ev.target.value : '';
-                void onSaveOverride(npcId, inputField, val);
+                void Promise.resolve(onSaveOverride(npcId, inputField, val)).then(res => {
+                    if (isInlineInput && res?.ok !== false) {
+                        uiState.inlineEdit = null;
+                        syncVisibilityAndRender();
+                    }
+                });
                 return;
             }
         }
         if ((ev.key === 'Enter' || ev.key === ' ') && ev.target && rootEl) {
             const actionEl = findActionNode(ev.target, rootEl);
-            if (actionEl && readAttr(actionEl, 'sbarAction', 'data-sbar-action') === 'toggle-core-expand') {
+            const actionName = actionEl ? readAttr(actionEl, 'sbarAction', 'data-sbar-action') : '';
+            if (actionName === 'toggle-core-expand') {
                 ev.preventDefault?.();
                 ev.stopPropagation?.();
                 const coreKey = readAttr(actionEl, 'coreKey', 'data-core-key') || readAttr(actionEl, 'factId', 'data-fact-id');
                 if (coreKey) {
                     if (uiState.expandedCoreIds.has(coreKey)) uiState.expandedCoreIds.delete(coreKey);
                     else uiState.expandedCoreIds.add(coreKey);
+                    syncVisibilityAndRender();
+                }
+            } else if (actionName === 'start-inline-edit' && ev.key === 'Enter') {
+                ev.preventDefault?.();
+                const npcId = readAttr(actionEl, 'npcId', 'data-npc-id');
+                const field = readAttr(actionEl, 'sbarField', 'data-sbar-field');
+                if (npcId && field) {
+                    uiState.editingNpcId = null;
+                    uiState.inlineEdit = { npcId, field };
                     syncVisibilityAndRender();
                 }
             }
@@ -757,6 +1070,8 @@ export function createStatusBarController(options = {}) {
         if (!containsNode(rootEl, target)) {
             uiState.expanded = false;
             uiState.editingNpcId = null;
+            uiState.inlineEdit = null;
+            uiState.inlineRelEdit = null;
             syncVisibilityAndRender();
         }
     }
@@ -764,6 +1079,12 @@ export function createStatusBarController(options = {}) {
     function handleDocumentKeydown(ev) {
         if (!uiState.expanded || !rootEl || rootEl.hidden) return;
         if (ev?.key === 'Escape') {
+            if (uiState.inlineEdit || uiState.inlineRelEdit) {
+                uiState.inlineEdit = null;
+                uiState.inlineRelEdit = null;
+                syncVisibilityAndRender();
+                return;
+            }
             uiState.expanded = false;
             uiState.editingNpcId = null;
             syncVisibilityAndRender();
@@ -833,6 +1154,8 @@ export function createStatusBarController(options = {}) {
             if (lastChatId !== '') {
                 uiState.expanded = false;
                 uiState.editingNpcId = null;
+                uiState.inlineEdit = null;
+                uiState.inlineRelEdit = null;
                 uiState.expandedCoreIds.clear();
             }
             lastChatId = nextChatId;
@@ -846,9 +1169,11 @@ export function createStatusBarController(options = {}) {
     }
 
     function collapse() {
-        if (uiState.expanded || uiState.editingNpcId) {
+        if (uiState.expanded || uiState.editingNpcId || uiState.inlineEdit || uiState.inlineRelEdit) {
             uiState.expanded = false;
             uiState.editingNpcId = null;
+            uiState.inlineEdit = null;
+            uiState.inlineRelEdit = null;
             syncVisibilityAndRender();
         }
     }
@@ -875,6 +1200,8 @@ export function createStatusBarController(options = {}) {
         rootEl = null;
         uiState.expanded = false;
         uiState.editingNpcId = null;
+        uiState.inlineEdit = null;
+        uiState.inlineRelEdit = null;
         uiState.expandedCoreIds.clear();
     }
 

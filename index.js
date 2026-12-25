@@ -46,21 +46,25 @@ import { createStatusBarController } from './status_bar.js';
 
 const statusBarController = typeof createStatusBarController === 'function'
     ? createStatusBarController({
-        onOpenMemoryPanel: (npcId) => {
+        onOpenMemoryPanel: (npcId, tab = 'memories') => {
             statusBarController?.collapse?.();
             if (typeof openMemoryCenter === 'function') {
+                const targetTab = (typeof tab === 'string' && tab.trim()) ? tab.trim() : 'memories';
                 const { userNames } = typeof resolveProtagonistIdentity === 'function' && typeof getContext === 'function'
                     ? resolveProtagonistIdentity(getContext(), getContext()?.chat)
                     : { userNames: new Set() };
                 if (npcId === '__USER__' || (typeof isUserIdentity === 'function' && isUserIdentity(npcId, userNames))) {
-                    openMemoryCenter('memories', { npcId: '__USER__' });
+                    openMemoryCenter(targetTab, { npcId: '__USER__' });
                 } else {
-                    openMemoryCenter('memories', npcId ? { npcId } : undefined);
+                    openMemoryCenter(targetTab, npcId ? { npcId } : undefined);
                 }
             }
         },
         onSaveOverride: (npcId, field, val) => wandActions.setStatusOverride(npcId, field, val),
+        onSaveOverridesBatch: (npcId, patch) => wandActions.setStatusOverridesBatch(npcId, patch),
         onClearOverride: (npcId, field) => wandActions.clearStatusOverride(npcId, field),
+        onUpsertRelation: (from, to, label) => wandActions.upsertRelation(from, to, label),
+        onDeleteRelation: (from, to) => wandActions.deleteRelation(from, to),
         onToggleEnabled: (enabled) => wandActions.setStatusBarEnabled(enabled)
     })
     : null;
@@ -3429,7 +3433,7 @@ const wandActions = {
         let chatId = arg1;
         let npcId = arg2;
         let field = arg3;
-        if (arguments.length === 2 && ['location', 'state', 'mood', 'outfit', 'goal'].includes(arg2) && arg1 !== activeGraphChatId) {
+        if (arguments.length === 2 && STATUS_FIELDS.includes(arg2) && arg1 !== activeGraphChatId) {
             chatId = currentChatId();
             npcId = arg1;
             field = arg2;
@@ -3466,6 +3470,164 @@ const wandActions = {
                 updateStatus();
             }
             return { ok: Boolean(cleared), npcId: graph.resolveNpcId(npcId), field: field || null };
+        });
+    },
+    async setStatusOverridesBatch(chatIdOrNpcId, npcIdOrPatch, maybePatch) {
+        let chatId = chatIdOrNpcId;
+        let npcId = npcIdOrPatch;
+        let patch = maybePatch;
+        if (arguments.length === 2) {
+            chatId = currentChatId();
+            npcId = chatIdOrNpcId;
+            patch = npcIdOrPatch;
+        }
+        if (!chatId || chatId !== activeGraphChatId || backfillJob) {
+            return { ok: false, reason: backfillJob ? 'backfill_running' : 'invalid_chat' };
+        }
+        return enqueueGraphWrite(chatId, async () => {
+            if (!chatId || chatId !== activeGraphChatId || backfillJob) {
+                return { ok: false, reason: backfillJob ? 'backfill_running' : 'invalid_chat' };
+            }
+            const res = graph.setManualStatusOverridesBatch(npcId, patch);
+            if (!res?.ok) return res;
+            if (mounted && currentChatId() === chatId) {
+                renderStatusBar();
+                updateStatus();
+            }
+            await persistCurrentGraph(chatId);
+            if (mounted && currentChatId() === chatId) {
+                updateStatus();
+            }
+            return res;
+        });
+    },
+    getStatusSnapshot() {
+        const ctx = getContext();
+        const scenePart = getSceneParticipation(ctx?.chat);
+        const { userNames, protagonistName, protagonistId } = resolveProtagonistIdentity(ctx, ctx?.chat);
+        const snap = typeof graph.getEffectiveStatusSnapshot === 'function'
+            ? graph.getEffectiveStatusSnapshot({
+                sceneParticipation: scenePart?.present,
+                protagonistName,
+                userNames
+            })
+            : null;
+        const normalizedProtagonistName = protagonistName || snap?.protagonist?.name || '主角';
+        const protagonist = snap?.protagonist
+            ? {
+                ...snap.protagonist,
+                id: snap.protagonist.id || protagonistId || '__USER__',
+                name: normalizedProtagonistName
+            }
+            : {
+                id: protagonistId || '__USER__',
+                name: normalizedProtagonistName,
+                isProtagonist: true,
+                location: snap?.location || '',
+                locationInherited: Boolean(snap?.location),
+                state: '',
+                mood: '',
+                outfit: '',
+                goal: '',
+                items: '',
+                personality: '',
+                overriddenFields: [],
+                coreFacts: [],
+                hasStatusData: false,
+                relationCount: 0
+            };
+        const isProtagonistRef = (id) => (
+            id === '__USER__' ||
+            isProtagonistOrUserIdentity(id, userNames, graph)
+        );
+        const resolveDisplayName = (id) => {
+            if (isProtagonistRef(id)) return normalizedProtagonistName;
+            const resolved = graph.resolveNpcId(id);
+            return graph.npcs.get(resolved)?.name || resolved || id;
+        };
+        const relations = Array.isArray(snap?.relations)
+            ? snap.relations.map(rel => ({
+                ...rel,
+                fromName: resolveDisplayName(rel.from),
+                toName: resolveDisplayName(rel.to)
+            }))
+            : [];
+        return {
+            storyTime: snap?.storyTime || graph.timeAnchor?.currentLabel || '',
+            location: snap?.location || '',
+            maxFloor: snap?.maxFloor ?? 0,
+            protagonist,
+            npcs: Array.isArray(snap?.npcs) ? snap.npcs : [],
+            presentNpcIds: Array.isArray(snap?.presentNpcIds) ? snap.presentNpcIds : (scenePart?.present || []),
+            relations,
+            coreFacts: Array.isArray(snap?.coreFacts) ? snap.coreFacts : []
+        };
+    },
+    async upsertRelation(from, to, label) {
+        const chatId = currentChatId();
+        if (!chatId || chatId !== activeGraphChatId || backfillJob) {
+            return { ok: false, reason: backfillJob ? 'backfill_running' : 'invalid_chat' };
+        }
+        return enqueueGraphWrite(chatId, async () => {
+            if (!chatId || chatId !== activeGraphChatId || backfillJob) {
+                return { ok: false, reason: backfillJob ? 'backfill_running' : 'invalid_chat' };
+            }
+            const res = graph.upsertManualRelation(from, to, label);
+            if (!res?.ok) return res;
+            if (mounted && currentChatId() === chatId) {
+                renderStatusBar();
+                updateStatus();
+            }
+            await persistCurrentGraph(chatId);
+            if (mounted && currentChatId() === chatId) {
+                updateStatus();
+            }
+            return res;
+        });
+    },
+    async deleteRelation(from, to) {
+        const chatId = currentChatId();
+        if (!chatId || chatId !== activeGraphChatId || backfillJob) {
+            return { ok: false, reason: backfillJob ? 'backfill_running' : 'invalid_chat' };
+        }
+        return enqueueGraphWrite(chatId, async () => {
+            if (!chatId || chatId !== activeGraphChatId || backfillJob) {
+                return { ok: false, reason: backfillJob ? 'backfill_running' : 'invalid_chat' };
+            }
+            const res = graph.deleteManualRelation(from, to);
+            if (!res?.ok) return res;
+            if (mounted && currentChatId() === chatId) {
+                renderStatusBar();
+                updateStatus();
+            }
+            await persistCurrentGraph(chatId);
+            if (mounted && currentChatId() === chatId) {
+                updateStatus();
+            }
+            return res;
+        });
+    },
+    async clearRelationOverride(from, to) {
+        const chatId = currentChatId();
+        if (!chatId || chatId !== activeGraphChatId || backfillJob) {
+            return { ok: false, reason: backfillJob ? 'backfill_running' : 'invalid_chat' };
+        }
+        return enqueueGraphWrite(chatId, async () => {
+            if (!chatId || chatId !== activeGraphChatId || backfillJob) {
+                return { ok: false, reason: backfillJob ? 'backfill_running' : 'invalid_chat' };
+            }
+            const cleared = graph.clearManualRelationOverride(from, to);
+            if (cleared) {
+                if (mounted && currentChatId() === chatId) {
+                    renderStatusBar();
+                    updateStatus();
+                }
+                await persistCurrentGraph(chatId);
+            }
+            if (mounted && currentChatId() === chatId) {
+                updateStatus();
+            }
+            return { ok: Boolean(cleared), from: graph.resolveNpcId(from), to: graph.resolveNpcId(to) };
         });
     },
     async setStatusBarEnabled(enabled) {

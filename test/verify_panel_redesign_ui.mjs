@@ -1,0 +1,693 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import assert from 'node:assert/strict';
+import vm from 'node:vm';
+import { fileURLToPath } from 'node:url';
+import { renderStatusBarHtml, createStatusBarController } from '../status_bar.js';
+import { HARO_CLOSED_DATA_URL, HARO_OPEN_DATA_URL } from '../haro_assets.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const styleCss = fs.readFileSync(path.join(__dirname, '../style.css'), 'utf8');
+const memoryPanelJs = fs.readFileSync(path.join(__dirname, '../memory_panel.js'), 'utf8');
+
+console.log('=== 验证 Stage B 前端：状态栏原地编辑/批量保存 + 记忆中心档案卡折叠 + 独立人物关系页签 + 跨端样式 ===');
+
+// ---------------------------------------------------------------------------
+// Minimal DOM stub for offline VM testing
+// ---------------------------------------------------------------------------
+const VOID_TAGS = new Set(['input', 'img', 'br', 'hr', 'meta', 'link']);
+
+function decodeEntities(str) {
+    return String(str || '')
+        .replace(/&quot;/g, '"')
+        .replace(/&#39;/g, "'")
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&amp;/g, '&');
+}
+
+class MiniElement {
+    constructor(tagName, attrs = {}) {
+        this.tagName = tagName.toUpperCase();
+        this.attrs = {};
+        this.children = [];
+        this.parentElement = null;
+        this.listeners = new Map();
+        this._text = '';
+        this.isConnected = true;
+        this.disabled = false;
+        this.checked = false;
+        this.hidden = false;
+        this.open = false;
+        this._value = undefined;
+        this.title = '';
+        this.placeholder = '';
+        this.tabIndex = 0;
+        this.style = {};
+
+        this.dataset = new Proxy({}, {
+            get: (_, prop) => {
+                const attrName = 'data-' + String(prop).replace(/[A-Z]/g, m => '-' + m.toLowerCase());
+                return this.attrs[attrName];
+            },
+            set: (_, prop, val) => {
+                const attrName = 'data-' + String(prop).replace(/[A-Z]/g, m => '-' + m.toLowerCase());
+                this.attrs[attrName] = String(val);
+                return true;
+            }
+        });
+
+        this.classList = {
+            _list: () => (this.attrs.class || '').split(/\s+/).filter(Boolean),
+            add: (...cls) => {
+                const set = new Set(this.classList._list());
+                cls.forEach(c => set.add(c));
+                this.attrs.class = [...set].join(' ');
+            },
+            remove: (...cls) => {
+                const set = new Set(this.classList._list());
+                cls.forEach(c => set.delete(c));
+                this.attrs.class = [...set].join(' ');
+            },
+            toggle: (c, force) => {
+                const has = this.classList._list().includes(c);
+                const want = force === undefined ? !has : Boolean(force);
+                if (want) this.classList.add(c);
+                else this.classList.remove(c);
+                return want;
+            },
+            contains: c => this.classList._list().includes(c)
+        };
+
+        for (const [k, v] of Object.entries(attrs)) {
+            this.setAttribute(k, v);
+        }
+    }
+
+    get id() { return this.attrs.id || ''; }
+    set id(v) { this.attrs.id = String(v); }
+    get className() { return this.attrs.class || ''; }
+    set className(v) { this.attrs.class = String(v); }
+
+    get value() {
+        if (this.tagName === 'SELECT') {
+            if (this._value !== undefined) return this._value;
+            const opts = this.querySelectorAll('option');
+            const sel = opts.find(o => o.attrs.selected !== undefined) || opts[0];
+            return sel ? sel.value : '';
+        }
+        if (this._value !== undefined) return this._value;
+        return this.attrs.value ?? '';
+    }
+
+    set value(v) {
+        this._value = String(v ?? '');
+        this.attrs.value = this._value;
+    }
+
+    get textContent() {
+        if (!this.children.length) return this._text;
+        return this._text + this.children.map(c => c.textContent).join('');
+    }
+
+    set textContent(v) {
+        this.children = [];
+        this._text = String(v ?? '');
+    }
+
+    get innerHTML() {
+        return this._rawHtml || this.textContent;
+    }
+
+    set innerHTML(html) {
+        this._rawHtml = String(html || '');
+        this._text = '';
+        this.children = [];
+        this._value = undefined;
+        const parsed = parseHtmlFragment(this._rawHtml);
+        for (const child of parsed) this.appendChild(child);
+    }
+
+    setAttribute(name, value) {
+        const key = name.toLowerCase();
+        const val = value === undefined ? '' : String(value);
+        this.attrs[key] = val;
+        if (key === 'hidden') this.hidden = true;
+        if (key === 'disabled') this.disabled = true;
+        if (key === 'checked') this.checked = true;
+        if (key === 'open') this.open = true;
+        if (key === 'value') this._value = val;
+        if (key === 'placeholder') this.placeholder = val;
+        if (key === 'title') this.title = val;
+    }
+
+    removeAttribute(name) {
+        const key = name.toLowerCase();
+        delete this.attrs[key];
+        if (key === 'hidden') this.hidden = false;
+        if (key === 'disabled') this.disabled = false;
+        if (key === 'checked') this.checked = false;
+        if (key === 'open') this.open = false;
+    }
+
+    getAttribute(name) {
+        const key = name.toLowerCase();
+        return key in this.attrs ? this.attrs[key] : null;
+    }
+
+    hasAttribute(name) {
+        return name.toLowerCase() in this.attrs;
+    }
+
+    appendChild(child) {
+        child.parentElement = this;
+        this.children.push(child);
+        return child;
+    }
+
+    insertBefore(child, refNode) {
+        child.parentElement = this;
+        const idx = this.children.indexOf(refNode);
+        if (idx >= 0) this.children.splice(idx, 0, child);
+        else this.children.push(child);
+        return child;
+    }
+
+    append(...nodes) {
+        for (const n of nodes) this.appendChild(n);
+    }
+
+    remove() {
+        this.isConnected = false;
+        if (this.parentElement) {
+            this.parentElement.children = this.parentElement.children.filter(c => c !== this);
+            this.parentElement = null;
+        }
+    }
+
+    focus() {}
+    click() { return this.dispatch('click', this); }
+
+    addEventListener(type, fn) {
+        if (!this.listeners.has(type)) this.listeners.set(type, []);
+        this.listeners.get(type).push(fn);
+    }
+
+    removeEventListener(type, fn) {
+        if (!this.listeners.has(type)) return;
+        this.listeners.set(type, this.listeners.get(type).filter(f => f !== fn));
+    }
+
+    async dispatch(type, target = this, extra = {}) {
+        const event = { type, target, preventDefault() {}, stopPropagation() {}, ...extra };
+        let cur = target;
+        const chain = [];
+        while (cur) {
+            chain.push(cur);
+            cur = cur.parentElement;
+        }
+        for (const node of chain) {
+            const fns = node.listeners.get(type) || [];
+            for (const fn of fns) {
+                await fn(event);
+            }
+        }
+    }
+
+    matches(selector) {
+        return selector.split(',').some(part => matchSelectorPath(this, part.trim()));
+    }
+
+    closest(selector) {
+        let cur = this;
+        while (cur) {
+            if (cur.matches(selector)) return cur;
+            cur = cur.parentElement;
+        }
+        return null;
+    }
+
+    querySelectorAll(selector) {
+        const results = [];
+        const parts = selector.split(',').map(s => s.trim());
+        const walk = node => {
+            for (const child of node.children) {
+                if (parts.some(p => matchSelectorPath(child, p))) results.push(child);
+                walk(child);
+            }
+        };
+        walk(this);
+        return results;
+    }
+
+    querySelector(selector) {
+        return this.querySelectorAll(selector)[0] || null;
+    }
+}
+
+function matchSimple(el, sel) {
+    if (!sel) return false;
+    let rest = sel;
+    const tagMatch = rest.match(/^[a-zA-Z0-9_-]+/);
+    if (tagMatch) {
+        if (el.tagName !== tagMatch[0].toUpperCase()) return false;
+        rest = rest.slice(tagMatch[0].length);
+    }
+    while (rest) {
+        if (rest.startsWith('#')) {
+            const m = rest.match(/^#([a-zA-Z0-9_-]+)/);
+            if (!m || el.id !== m[1]) return false;
+            rest = rest.slice(m[0].length);
+        } else if (rest.startsWith('.')) {
+            const m = rest.match(/^\.([a-zA-Z0-9_-]+)/);
+            if (!m || !el.classList.contains(m[1])) return false;
+            rest = rest.slice(m[0].length);
+        } else if (rest.startsWith('[')) {
+            const m = rest.match(/^\[([a-zA-Z0-9_-]+)(?:="([^"]*)")?\]/);
+            if (!m) return false;
+            const attrVal = el.getAttribute(m[1]);
+            if (m[2] !== undefined) {
+                if (attrVal !== m[2]) return false;
+            } else if (attrVal === null) {
+                return false;
+            }
+            rest = rest.slice(m[0].length);
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+function matchSelectorPath(el, selector) {
+    const tokens = selector.trim().split(/\s+/);
+    if (!matchSimple(el, tokens[tokens.length - 1])) return false;
+    let cur = el.parentElement;
+    for (let i = tokens.length - 2; i >= 0; i--) {
+        while (cur && !matchSimple(cur, tokens[i])) cur = cur.parentElement;
+        if (!cur) return false;
+        cur = cur.parentElement;
+    }
+    return true;
+}
+
+function parseHtmlFragment(html) {
+    const root = new MiniElement('div');
+    const stack = [root];
+    const tokenRe = /<!--[\s\S]*?-->|<\/([a-zA-Z0-9_-]+)>|<([a-zA-Z0-9_-]+)([^>]*?)(\/?)>|([^<]+)/g;
+    let m;
+    while ((m = tokenRe.exec(html)) !== null) {
+        if (m[0].startsWith('<!--')) continue;
+        if (m[1]) {
+            const tag = m[1].toUpperCase();
+            while (stack.length > 1 && stack[stack.length - 1].tagName !== tag) stack.pop();
+            if (stack.length > 1) stack.pop();
+        } else if (m[2]) {
+            const tag = m[2].toLowerCase();
+            const attrs = {};
+            const attrRe = /([a-zA-Z0-9_:-]+)(?:="([^"]*)")?/g;
+            let am;
+            while ((am = attrRe.exec(m[3])) !== null) {
+                attrs[am[1]] = am[2] !== undefined ? decodeEntities(am[2]) : '';
+            }
+            const el = new MiniElement(tag, attrs);
+            stack[stack.length - 1].appendChild(el);
+            if (!m[4] && !VOID_TAGS.has(tag)) stack.push(el);
+        } else if (m[5]) {
+            const text = decodeEntities(m[5]);
+            if (text && stack[stack.length - 1]) {
+                const parent = stack[stack.length - 1];
+                parent._text += text;
+            }
+        }
+    }
+    return root.children;
+}
+
+// ===========================================================================
+// 1. status_bar.js: 顶栏保留、真正原地编辑、批量保存零丢字、小框关系成对合并
+// ===========================================================================
+{
+    const vmData = {
+        enabled: true,
+        hasActiveChat: true,
+        chatId: 'sbar-redesign-1',
+        storyTime: '第3天·黄昏 17:40',
+        location: '旧港区仓库',
+        protagonist: {
+            id: '__USER__',
+            name: '陈默',
+            location: '旧港区仓库',
+            locationInherited: true,
+            state: '警戒观察',
+            mood: '冷静',
+            outfit: '黑色风衣',
+            goal: '接应线人',
+            items: '加密终端',
+            personality: '谨慎',
+            overriddenFields: [],
+            hasStatusData: true
+        },
+        npcs: [
+            {
+                id: 'Eileen',
+                name: '艾琳',
+                isPresent: true,
+                location: '旧港区仓库二层',
+                state: '架起望远镜',
+                mood: '紧张',
+                outfit: '深灰风衣',
+                goal: '确认接头信号',
+                items: '信号枪',
+                personality: '敏锐',
+                overriddenFields: []
+            },
+            {
+                id: 'Captain',
+                name: '老船长',
+                isPresent: true,
+                location: '旧港区仓库',
+                state: '抽烟斗',
+                mood: '沉默',
+                overriddenFields: []
+            }
+        ],
+        presentNpcIds: ['Eileen', 'Captain'],
+        relations: [
+            { from: 'Eileen', to: 'Captain', label: '昔日搭档，如今互相试探' },
+            { from: 'Captain', to: 'Eileen', label: '暗中保护但嘴上不承认' }
+        ]
+    };
+
+    const sheld = new MiniElement('div', { id: 'sheld' });
+    const chatEl = new MiniElement('div', { id: 'chat' });
+    sheld.appendChild(chatEl);
+    const prevDoc = globalThis.document;
+    globalThis.document = {
+        querySelector: sel => (sel === '#chat' ? chatEl : (sel === '#sheld' ? sheld : null)),
+        getElementById: id => (id === 'eg-status-bar' ? sheld.querySelector('#eg-status-bar') : null),
+        createElement: tag => new MiniElement(tag),
+        addEventListener: () => {},
+        removeEventListener: () => {}
+    };
+
+    const inlineCalls = [];
+    const batchCalls = [];
+    const relUpserts = [];
+    const relDeletes = [];
+    const openCalls = [];
+
+    try {
+        const controller = createStatusBarController({
+            onOpenMemoryPanel: (npcId, tab) => openCalls.push({ npcId, tab }),
+            onSaveOverride: async (npcId, field, value) => {
+                inlineCalls.push({ npcId, field, value });
+                return { ok: true };
+            },
+            onSaveOverridesBatch: async (npcId, patch) => {
+                batchCalls.push({ npcId, patch });
+                return { ok: true };
+            },
+            onUpsertRelation: async (from, to, label) => {
+                relUpserts.push({ from, to, label });
+                return { ok: true };
+            },
+            onDeleteRelation: async (from, to) => {
+                relDeletes.push({ from, to });
+                return { ok: true };
+            }
+        });
+        controller.mount();
+        controller.update(vmData);
+        controller.expand('npcs');
+        const rootEl = controller.getRootElement();
+
+        // 1a. 顶栏保留剧情时间与场景地点
+        assert.match(rootEl.querySelector('.eg-sbar-time-text').textContent, /第3天·黄昏 17:40/);
+        assert.match(rootEl.querySelector('.eg-sbar-location-text').textContent, /旧港区仓库/);
+
+        // 1b. 非批量态点击单字段进入原地编辑并保存
+        const outfitRow = rootEl.querySelector('article[data-npc-id="Eileen"] [data-sbar-action="start-inline-edit"][data-sbar-field="outfit"]');
+        assert.ok(outfitRow, '应能点击衣着字段触发原地编辑');
+        await rootEl.dispatch('click', outfitRow);
+        const inlineInp = rootEl.querySelector('input[data-sbar-inline-input="outfit"][data-npc-id="Eileen"]');
+        assert.ok(inlineInp, '应原位渲染单行输入框');
+        inlineInp.value = '战术风衣';
+        await rootEl.dispatch('click', rootEl.querySelector('[data-sbar-action="save-inline-override"][data-npc-id="Eileen"][data-sbar-field="outfit"]'));
+        assert.deepEqual(inlineCalls[0], { npcId: 'Eileen', field: 'outfit', value: '战术风衣' });
+        assert.equal(controller.getUiState().inlineEdit, null, '保存后应退出原地编辑态');
+
+        // 1c. 批量编辑一次性修改 3 个字段，点保存全部修改零丢字
+        await rootEl.dispatch('click', rootEl.querySelector('article[data-npc-id="Eileen"] [data-sbar-action="toggle-edit"]'));
+        const eileenCard = rootEl.querySelector('article[data-npc-id="Eileen"]');
+        assert.equal(eileenCard.querySelector('.eg-sbar-npc-loc'), null, '批量编辑态下卡片头部不应重复显示地点胶囊');
+        eileenCard.querySelector('input[data-sbar-input="state"]').value = '蹲伏隐蔽';
+        eileenCard.querySelector('input[data-sbar-input="mood"]').value = '警觉';
+        eileenCard.querySelector('input[data-sbar-input="goal"]').value = '撤离码头';
+        await rootEl.dispatch('click', eileenCard.querySelector('[data-sbar-action="save-overrides-batch"]'));
+        assert.equal(batchCalls.length, 1);
+        assert.deepEqual(batchCalls[0], {
+            npcId: 'Eileen',
+            patch: { state: '蹲伏隐蔽', mood: '警觉', goal: '撤离码头' }
+        });
+
+        // 1d. 小框关系页签成对合并 + 原位改关系 + 删除 + 打开全界面
+        await rootEl.dispatch('click', rootEl.querySelector('[data-sbar-action="switch-tab"][data-sbar-tab="relations"]'));
+        const pairCards = rootEl.querySelectorAll('.eg-sbar-rel-pair-card');
+        assert.equal(pairCards.length, 1, '双向关系应合并为 1 张成对卡片');
+        assert.match(pairCards[0].querySelector('.eg-sbar-rel-pair-title').textContent, /⇄/);
+        await rootEl.dispatch('click', pairCards[0].querySelector('[data-sbar-action="start-inline-rel-edit"][data-rel-from="Eileen"][data-rel-to="Captain"]'));
+        const relInput = rootEl.querySelector('input[data-sbar-rel-input="1"]');
+        assert.ok(relInput);
+        relInput.value = '信任的战友';
+        await rootEl.dispatch('click', rootEl.querySelector('[data-sbar-action="save-inline-rel"]'));
+        assert.deepEqual(relUpserts[0], { from: 'Eileen', to: 'Captain', label: '信任的战友' });
+
+        await rootEl.dispatch('click', rootEl.querySelector('[data-sbar-action="delete-rel"][data-rel-from="Captain"][data-rel-to="Eileen"]'));
+        assert.deepEqual(relDeletes[0], { from: 'Captain', to: 'Eileen' });
+
+        await rootEl.dispatch('click', rootEl.querySelector('[data-sbar-action="open-relations-center"]'));
+        assert.deepEqual(openCalls[0], { npcId: '', tab: 'relations' });
+
+        controller.unmount();
+    } finally {
+        globalThis.document = prevDoc;
+    }
+
+    console.log('[PASS] 1. status_bar.js 原地单字段编辑、批量多字段零丢字保存与关系成对合并');
+}
+
+// ===========================================================================
+// 2. memory_panel.js: 4 页签 + 档案卡独立折叠 + 手机端防叠字 + 人物关系页签
+// ===========================================================================
+{
+    const vmSrc = memoryPanelJs
+        .replace(/^import[\s\S]*?;\r?\n/gm, '')
+        .replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)/g, '');
+
+    const menu = new MiniElement('div', { id: 'extensionsMenu' });
+    const fakeDoc = {
+        activeElement: null,
+        documentElement: new MiniElement('html'),
+        body: new MiniElement('body'),
+        getElementById: id => (id === 'extensionsMenu' ? menu : menu.querySelector(`#${id}`)),
+        querySelector: sel => (sel === '#extensionsMenu' ? menu : null),
+        createElement: tag => new MiniElement(tag)
+    };
+
+    const storageMap = new Map();
+    const fakeLocalStorage = {
+        getItem: k => (storageMap.has(k) ? storageMap.get(k) : null),
+        setItem: (k, v) => { storageMap.set(k, String(v)); }
+    };
+
+    let lastPopup = null;
+    class MockPopup {
+        constructor(html, _type, _input, opts = {}) {
+            this.dlg = new MiniElement('div');
+            this.dlg.innerHTML = html;
+            this.opts = opts;
+            lastPopup = this;
+        }
+        show() { this.opts.onOpen?.(); }
+        complete() { this.opts.onClose?.(); }
+        completeCancelled() { this.opts.onClose?.(); }
+    }
+
+    const sandbox = {
+        Popup: MockPopup,
+        POPUP_TYPE: { DISPLAY: 1 },
+        HARO_CLOSED_DATA_URL,
+        HARO_OPEN_DATA_URL,
+        document: fakeDoc,
+        localStorage: fakeLocalStorage,
+        console, URL, Map, Set, JSON, Math, Number, Array, String, Boolean, Promise, RegExp, Object, Error, Blob,
+        setTimeout: () => 0,
+        clearTimeout: () => {}
+    };
+    vm.createContext(sandbox);
+    vm.runInContext(vmSrc, sandbox, { filename: 'memory_panel.js' });
+
+    // 构造 35 组在场关系（测试 30 组分页）+ 1 组离场关系（测试全部模式离场折叠）
+    const extraNpcs = [];
+    const manyRelations = [
+        { from: 'Eileen', to: '__USER__', label: '暗中观察并协助', fromName: '艾琳', toName: '陈默' },
+        { from: 'OffA', to: 'OffB', label: '旧日仇敌', fromName: '离场甲', toName: '离场乙' }
+    ];
+    const presentIds = ['Eileen'];
+    for (let i = 1; i <= 32; i++) {
+        const id = `Pres${i}`;
+        extraNpcs.push({ id, name: `在场角色${i}`, isPresent: true, state: '待命', mood: '平静', overriddenFields: [] });
+        presentIds.push(id);
+        manyRelations.push({ from: '__USER__', to: id, label: `同行关系${i}`, fromName: '陈默', toName: `在场角色${i}` });
+    }
+
+    const state = {
+        hasChat: true,
+        running: false,
+        mode: 'gap',
+        progress: '就绪',
+        profiles: [],
+        summaryApi: { mode: 'tavern' },
+        vectorApi: { mode: 'disabled' },
+        settings: { recentWindowSize: 16, topK: 8, maxPromptChars: 3200, showHaroFab: true, statusBarEnabled: true },
+        inspector: {
+            chatId: 'panel-redesign-chat',
+            sceneParticipation: { floor: 10, present: presentIds, heardPlayer: [] },
+            protagonist: { id: '__USER__', name: '陈默', factCount: 2, coreCount: 0, soloCount: 1 },
+            npcs: [
+                { id: 'Eileen', name: '艾琳', aliases: ['小艾'], abilities: ['侦察'], factCount: 1, coreCount: 0 },
+                ...extraNpcs.map(n => ({ id: n.id, name: n.name, aliases: [], abilities: [], factCount: 0, coreCount: 0 })),
+                { id: 'OffA', name: '离场甲', aliases: [], abilities: [], factCount: 0, coreCount: 0 },
+                { id: 'OffB', name: '离场乙', aliases: [], abilities: [], factCount: 0, coreCount: 0 }
+            ],
+            archivedNpcs: [],
+            factCount: 3,
+            coveredFloorCount: 10,
+            pluginHiddenCount: 0
+        }
+    };
+
+    const statusBatchCalls = [];
+    const upsertCalls = [];
+    const actions = {
+        getState: () => state,
+        inspectAllFacts: () => ({ items: [] }),
+        inspectProtagonist: () => ({ items: [] }),
+        inspectNpc: () => ({ items: [] }),
+        listNarratorCandidates: () => [],
+        getStatusSnapshot: () => ({
+            storyTime: '第3天·黄昏',
+            location: '旧港区仓库',
+            protagonist: { id: '__USER__', name: '陈默', location: '旧港区仓库', state: '警戒', mood: '冷静', overriddenFields: [] },
+            npcs: [
+                { id: 'Eileen', name: '艾琳', isPresent: true, location: '二层', state: '架起望远镜', mood: '紧张', outfit: '深灰风衣', goal: '接头', items: '信号枪', personality: '敏锐', overriddenFields: [] },
+                ...extraNpcs,
+                { id: 'OffA', name: '离场甲', isPresent: false, overriddenFields: [] },
+                { id: 'OffB', name: '离场乙', isPresent: false, overriddenFields: [] }
+            ],
+            presentNpcIds: presentIds,
+            relations: manyRelations
+        }),
+        async setStatusOverridesBatch(npcId, patch) {
+            statusBatchCalls.push({ npcId, patch });
+            return { ok: true };
+        },
+        async upsertRelation(from, to, label) {
+            upsertCalls.push({ from, to, label });
+            manyRelations.push({ from, to, label, fromName: from, toName: to });
+            return { ok: true };
+        },
+        async deleteRelation() { return { ok: true }; },
+        onPanelStateChange() {}
+    };
+
+    assert.equal(sandbox.mountMemoryWand(actions), true);
+    assert.equal(sandbox.openMemoryCenter('memories', { npcId: 'Eileen' }), true);
+    const panel = lastPopup.dlg.querySelector('#eg-memory-panel');
+
+    // 2a. 4 个页签与窄屏短文案
+    const tabBtns = panel.querySelectorAll('.eg-main-tabs [role="tab"]');
+    assert.deepEqual(tabBtns.map(b => b.dataset.tab), ['memories', 'relations', 'backfill', 'settings']);
+    assert.equal(tabBtns.every(b => b.querySelector('.eg-tab-long') && b.querySelector('.eg-tab-short')), true, '4 个页签均应同时包含桌面长文案与窄屏短文案');
+
+    // 2b. 手机端快捷切换条无首字重复
+    const quickStrip = panel.querySelector('[data-wb="mobileQuickStrip"]');
+    assert.equal(quickStrip.textContent.includes('艾 艾琳'), false, '手机端角色切换条严禁出现首字重复（如 艾 艾琳）');
+    assert.match(quickStrip.textContent, /🟢 艾琳/);
+
+    // 2c. 角色档案卡：标题无状态/情绪堆砌；状态默认展开、关系默认折叠；批量保存同步
+    const profileCard = panel.querySelector('[data-wb="profileCard"]');
+    assert.ok(profileCard, '单角色视图应渲染角色档案卡');
+    const titleWrapText = profileCard.querySelector('.eg-profile-head .eg-profile-title-wrap').textContent;
+    assert.equal(titleWrapText.includes('紧张'), false, '档案卡标题行不应重复堆叠情绪标签');
+    assert.ok(profileCard.querySelector('[data-wb="profileStatusSec"] .eg-status-grid'), '当前状态默认展开');
+    assert.equal(profileCard.querySelector('[data-wb="profileRelSec"] .eg-rel-chips'), null, '人际关系默认折叠');
+
+    // 展开人际关系并折叠当前状态
+    await panel.dispatch('click', profileCard.querySelector('[data-action="togglePanelRelFold"]'));
+    assert.ok(panel.querySelector('[data-wb="profileRelSec"] .eg-rel-chips'), '点击后应展开人际关系芯片');
+    assert.equal(fakeLocalStorage.getItem('epistemic_graph_panel_rel_collapsed'), '0');
+
+    await panel.dispatch('click', panel.querySelector('[data-action="togglePanelStatusFold"]'));
+    assert.equal(panel.querySelector('[data-wb="profileStatusSec"] .eg-status-grid'), null, '点击后应折叠当前状态');
+    assert.equal(fakeLocalStorage.getItem('epistemic_graph_panel_status_collapsed'), '1');
+
+    // 点批量编辑并保存多字段
+    await panel.dispatch('click', panel.querySelector('[data-action="togglePanelBatchStatus"]'));
+    const batchForm = panel.querySelector('[data-panel-batch-form="Eileen"]');
+    assert.ok(batchForm, '点批量编辑应展开批量表单');
+    batchForm.querySelector('input[data-panel-batch-input="mood"]').value = '专注';
+    batchForm.querySelector('input[data-panel-batch-input="items"]').value = '加密电台';
+    await panel.dispatch('click', batchForm.querySelector('[data-action="savePanelBatchStatus"]'));
+    assert.deepEqual(JSON.parse(JSON.stringify(statusBatchCalls[0])), { npcId: 'Eileen', patch: { mood: '专注', items: '加密电台' } });
+
+    // 2d. 切换到「人物关系」页签：30 组分页、单向补写反向、全部模式离场折叠
+    await panel.dispatch('click', panel.querySelector('[role="tab"][data-tab="relations"]'));
+    const relBoard = panel.querySelector('[data-wb="relationsBoard"]');
+    assert.equal(relBoard.querySelectorAll('.eg-rel-pair-card').length, 30, '在场关系超过 30 组时首屏应分页展示 30 组');
+    assert.ok(relBoard.querySelector('[data-wb="relLoadMore"]'), '应渲染加载更多分页条');
+
+    // 点加载更多显示全部 33 组在场关系
+    await panel.dispatch('click', relBoard.querySelector('[data-action="loadMoreRels"]'));
+    assert.equal(relBoard.querySelectorAll('.eg-rel-pair-card').length, 33);
+
+    // 聚焦艾琳并补写反向关系
+    await panel.dispatch('click', relBoard.querySelector('[data-action="focusRelNpc"][data-npc-id="Eileen"]'));
+    assert.equal(relBoard.querySelectorAll('.eg-rel-pair-card').length, 1);
+    await panel.dispatch('click', relBoard.querySelector('[data-action="startRelReverseAdd"]'));
+    const revInput = relBoard.querySelector('input[data-rel="reverseInput"]');
+    revInput.value = '默契配合';
+    await panel.dispatch('click', relBoard.querySelector('[data-action="saveRelReverseAdd"]'));
+    assert.deepEqual(JSON.parse(JSON.stringify(upsertCalls[0])), { from: '__USER__', to: 'Eileen', label: '默契配合' });
+
+    // 取消聚焦并切到「全部」模式 -> 仅离场角色关系默认收纳进 <details data-wb="absentRelGroup">
+    await panel.dispatch('click', relBoard.querySelector('[data-action="focusRelNpc"][data-npc-id="Eileen"]'));
+    await panel.dispatch('click', relBoard.querySelector('[data-action="setRelScope"][data-rel-scope="all"]'));
+    const absentGroup = relBoard.querySelector('details[data-wb="absentRelGroup"]');
+    assert.ok(absentGroup, '全部模式且无搜索/聚焦时应渲染离场角色折叠分组');
+    assert.equal(absentGroup.open, false, '离场角色关系分组默认折叠');
+
+    console.log('[PASS] 2. memory_panel.js 4 页签、档案卡独立折叠、手机端防叠字与人物关系页签');
+}
+
+// ===========================================================================
+// 3. style.css: 跨端兼容指标与大括号配对检查
+// ===========================================================================
+{
+    let depth = 0;
+    for (const ch of styleCss) {
+        if (ch === '{') depth++;
+        else if (ch === '}') depth--;
+        assert.ok(depth >= 0, 'style.css 不应存在多余的闭合大括号');
+    }
+    assert.equal(depth, 0, 'style.css 大括号必须完全配对');
+    assert.match(styleCss, /100dvh/, 'style.css 必须包含 100dvh 动态视口支持');
+    assert.match(styleCss, /safe-area-inset-/, 'style.css 必须包含 safe-area-inset 安全区适配');
+    assert.match(styleCss, /#eg-memory-panel input[\s\S]*?font-size:\s*16px\s*!important/, '移动端必须强制输入框 >= 16px 防止 iOS 自动缩放');
+    assert.match(styleCss, /\.eg-rel-chip strong\s*\{[\s\S]*?white-space:\s*nowrap/, '.eg-rel-chip strong 必须设置 white-space: nowrap 防止人名折断');
+
+    console.log('[PASS] 3. style.css 跨端兼容硬指标与语法完整性');
+}
+
+console.log('=== Stage B 前端与验收全部测试通过 🚀 ===');

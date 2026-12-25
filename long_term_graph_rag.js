@@ -615,6 +615,7 @@ export class LongTermEpistemicGraph {
         this.swipeBranches = new Map();    // Map<floorIndex, Map<swipeId, Snapshot>> (最多保留最近 3 个楼层)
         this.timeAnchor = null;            // { baseLabel, baseFloor, currentLabel, currentFloor, autoCreated }
         this.statusOverrides = new Map();  // npcId -> { [field]: { value: string, floor: number } }
+        this.relationOverrides = new Map(); // "${fromId}\u0000${toId}" -> { from, to, label, deleted: boolean, floor: number }
         this.consolidationCooldownKeys = new Set();
         this.consolidationAttempts = new Map();
     }
@@ -1328,6 +1329,28 @@ export class LongTermEpistemicGraph {
             }
         }
 
+        // 3c. 迁移手工人物关系覆写表 relationOverrides（冲突时保留 floor 更高者，避免自环）
+        for (const [key, ov] of [...this.relationOverrides.entries()]) {
+            if (!ov || (!isSourceRef(ov.from) && !isSourceRef(ov.to))) continue;
+            this.relationOverrides.delete(key);
+            const nextFrom = this._normalizeRelationEndpoint(remapRef(ov.from));
+            const nextTo = this._normalizeRelationEndpoint(remapRef(ov.to));
+            if (!nextFrom || !nextTo || nextFrom === nextTo) continue;
+            const nextKey = `${nextFrom}\u0000${nextTo}`;
+            const srcFloor = Number.isFinite(Number(ov.floor)) ? Number(ov.floor) : 0;
+            const existingOv = this.relationOverrides.get(nextKey);
+            const existingFloor = existingOv && Number.isFinite(Number(existingOv.floor)) ? Number(existingOv.floor) : -Infinity;
+            if (!existingOv || srcFloor > existingFloor) {
+                this.relationOverrides.set(nextKey, {
+                    from: nextFrom,
+                    to: nextTo,
+                    label: ov.deleted ? '' : (typeof ov.label === 'string' ? ov.label.trim().slice(0, 120) : ''),
+                    deleted: Boolean(ov.deleted),
+                    floor: srcFloor
+                });
+            }
+        }
+
         // 4. 迁移事实实体并清理词项缓存（随后统一重建实体索引）
         for (const [fid, fact] of this.facts) {
             const { _termsCache, ...rest } = fact;
@@ -1474,6 +1497,13 @@ export class LongTermEpistemicGraph {
         for (const key of [...this.statusOverrides.keys()]) {
             if (isTargetRef(key)) {
                 this.statusOverrides.delete(key);
+            }
+        }
+
+        // 3b. 清理手工人物关系覆写表 relationOverrides
+        for (const [key, ov] of [...this.relationOverrides.entries()]) {
+            if (!ov || isTargetRef(ov.from) || isTargetRef(ov.to)) {
+                this.relationOverrides.delete(key);
             }
         }
 
@@ -2028,6 +2058,117 @@ export class LongTermEpistemicGraph {
         };
     }
 
+    setManualStatusOverridesBatch(npcId, patch = {}, floor = null) {
+        const rawNpc = typeof npcId === 'string' ? npcId.trim() : '';
+        if (!rawNpc) {
+            return { ok: false, reason: 'invalid_npc' };
+        }
+        if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+            return { ok: false, reason: 'invalid_patch' };
+        }
+        const fieldsToUpdate = STATUS_FIELDS.filter(field => Object.prototype.hasOwnProperty.call(patch, field));
+        if (fieldsToUpdate.length === 0) {
+            return { ok: false, reason: 'no_valid_fields' };
+        }
+        const effectiveFloor = (floor !== null && floor !== undefined && Number.isFinite(Number(floor)))
+            ? Math.max(0, Math.floor(Number(floor)))
+            : this._getMaxNonNegativeEventFloor();
+        let resolvedNpc = '';
+        const updatedFields = [];
+        for (const field of fieldsToUpdate) {
+            const res = this.setManualStatusOverride(rawNpc, field, patch[field], effectiveFloor);
+            if (res?.ok) {
+                resolvedNpc = res.npcId;
+                updatedFields.push(field);
+            }
+        }
+        if (updatedFields.length === 0) {
+            return { ok: false, reason: 'no_valid_fields' };
+        }
+        return {
+            ok: true,
+            npcId: resolvedNpc,
+            updatedFields,
+            floor: effectiveFloor
+        };
+    }
+
+    _normalizeRelationEndpoint(rawId) {
+        if (typeof rawId !== 'string') return '';
+        const trimmed = rawId.trim();
+        if (!trimmed) return '';
+        if (trimmed === '__USER__') return '__USER__';
+        return this.resolveNpcId(trimmed);
+    }
+
+    upsertManualRelation(fromId, toId, label, floor = null) {
+        const from = this._normalizeRelationEndpoint(fromId);
+        const to = this._normalizeRelationEndpoint(toId);
+        if (!from || !to) {
+            return { ok: false, reason: 'invalid_endpoint' };
+        }
+        if (from === to) {
+            return { ok: false, reason: 'self_relation' };
+        }
+        const cleanLabel = typeof label === 'string' ? label.trim().slice(0, 120) : '';
+        if (!cleanLabel) {
+            return { ok: false, reason: 'empty_label' };
+        }
+        const effectiveFloor = (floor !== null && floor !== undefined && Number.isFinite(Number(floor)))
+            ? Math.max(0, Math.floor(Number(floor)))
+            : this._getMaxNonNegativeEventFloor();
+        const key = `${from}\u0000${to}`;
+        this.relationOverrides.set(key, {
+            from,
+            to,
+            label: cleanLabel,
+            deleted: false,
+            floor: effectiveFloor
+        });
+        return {
+            ok: true,
+            from,
+            to,
+            label: cleanLabel,
+            floor: effectiveFloor
+        };
+    }
+
+    deleteManualRelation(fromId, toId, floor = null) {
+        const from = this._normalizeRelationEndpoint(fromId);
+        const to = this._normalizeRelationEndpoint(toId);
+        if (!from || !to) {
+            return { ok: false, reason: 'invalid_endpoint' };
+        }
+        if (from === to) {
+            return { ok: false, reason: 'self_relation' };
+        }
+        const effectiveFloor = (floor !== null && floor !== undefined && Number.isFinite(Number(floor)))
+            ? Math.max(0, Math.floor(Number(floor)))
+            : this._getMaxNonNegativeEventFloor();
+        const key = `${from}\u0000${to}`;
+        this.relationOverrides.set(key, {
+            from,
+            to,
+            label: '',
+            deleted: true,
+            floor: effectiveFloor
+        });
+        return {
+            ok: true,
+            from,
+            to,
+            floor: effectiveFloor
+        };
+    }
+
+    clearManualRelationOverride(fromId, toId) {
+        const from = this._normalizeRelationEndpoint(fromId);
+        const to = this._normalizeRelationEndpoint(toId);
+        if (!from || !to) return false;
+        return this.relationOverrides.delete(`${from}\u0000${to}`);
+    }
+
     clearManualStatusOverride(npcId, field = null) {
         const rawNpc = typeof npcId === 'string' ? npcId.trim() : '';
         if (!rawNpc) return false;
@@ -2252,6 +2393,31 @@ export class LongTermEpistemicGraph {
                     st[field] = ov.value;
                     if (!overriddenByNpc.has(npcId)) overriddenByNpc.set(npcId, new Set());
                     overriddenByNpc.get(npcId).add(field);
+                }
+            }
+        }
+
+        for (const ov of this.relationOverrides.values()) {
+            if (!ov || typeof ov !== 'object') continue;
+            const from = this._normalizeRelationEndpoint(ov.from);
+            const to = this._normalizeRelationEndpoint(ov.to);
+            if (!from || !to || from === to) continue;
+            const ovFloor = Number.isFinite(Number(ov.floor)) ? Math.max(0, Math.floor(Number(ov.floor))) : 0;
+            if (ovFloor > upToFloor) continue;
+            const key = `${from}\u0000${to}`;
+            const existing = relationsMap.get(key);
+            const existingFloor = existing && Number.isFinite(Number(existing.floor)) ? Number(existing.floor) : -1;
+            if (!existing || ovFloor >= existingFloor) {
+                if (ov.deleted || !ov.label) {
+                    relationsMap.delete(key);
+                } else {
+                    relationsMap.set(key, {
+                        from,
+                        to,
+                        label: String(ov.label).trim().slice(0, 120),
+                        floor: ovFloor,
+                        overridden: true
+                    });
                 }
             }
         }
@@ -5347,6 +5513,19 @@ export class LongTermEpistemicGraph {
         const serializedOverrides = Array.from(this.statusOverrides.entries())
             .map(([npcId, fieldMap]) => [npcId, cloneStatusOverrideFieldMap(fieldMap)])
             .filter(([, fieldMap]) => Object.keys(fieldMap).length > 0);
+        const serializedRelationOverrides = Array.from(this.relationOverrides.entries())
+            .map(([, ov]) => {
+                if (!ov || typeof ov !== 'object') return null;
+                const from = this._normalizeRelationEndpoint(ov.from);
+                const to = this._normalizeRelationEndpoint(ov.to);
+                if (!from || !to || from === to) return null;
+                const deleted = Boolean(ov.deleted);
+                const label = deleted ? '' : (typeof ov.label === 'string' ? ov.label.trim().slice(0, 120) : '');
+                if (!deleted && !label) return null;
+                const floor = Number.isFinite(Number(ov.floor)) ? Math.max(0, Math.floor(Number(ov.floor))) : 0;
+                return [`${from}\u0000${to}`, { from, to, label, deleted, floor }];
+            })
+            .filter(Boolean);
         return {
             factSeq: this.factSeq,
             npcs: Array.from(this.npcs.entries()),
@@ -5365,6 +5544,7 @@ export class LongTermEpistemicGraph {
             coveredFloors: Array.from(this.coveredFloors.entries()),
             ...(this.timeAnchor ? { timeAnchor: { ...this.timeAnchor } } : {}),
             ...(serializedOverrides.length > 0 ? { statusOverrides: serializedOverrides } : {}),
+            ...(serializedRelationOverrides.length > 0 ? { relationOverrides: serializedRelationOverrides } : {}),
             swipeBranches: Array.from(this.swipeBranches.entries()).map(([floor, branchMap]) => [
                 floor,
                 Array.from(branchMap.entries()).map(([swipeId, snap]) => [
@@ -5484,6 +5664,25 @@ export class LongTermEpistemicGraph {
             if (resolvedNpc && Object.keys(clonedMap).length > 0) {
                 this.statusOverrides.set(resolvedNpc, clonedMap);
             }
+        }
+        this.relationOverrides = new Map();
+        const rawRelationOverrides = Array.isArray(data.relationOverrides)
+            ? data.relationOverrides
+            : (data.relationOverrides && typeof data.relationOverrides === 'object'
+                ? Object.entries(data.relationOverrides)
+                : []);
+        for (const entry of rawRelationOverrides) {
+            if (!Array.isArray(entry) || entry.length < 2) continue;
+            const [, ov] = entry;
+            if (!ov || typeof ov !== 'object') continue;
+            const from = this._normalizeRelationEndpoint(ov.from);
+            const to = this._normalizeRelationEndpoint(ov.to);
+            if (!from || !to || from === to) continue;
+            const deleted = Boolean(ov.deleted);
+            const label = deleted ? '' : (typeof ov.label === 'string' ? ov.label.trim().slice(0, 120) : '');
+            if (!deleted && !label) continue;
+            const floor = Number.isFinite(Number(ov.floor)) ? Math.max(0, Math.floor(Number(ov.floor))) : 0;
+            this.relationOverrides.set(`${from}\u0000${to}`, { from, to, label, deleted, floor });
         }
         this.swipeBranches = new Map((data.swipeBranches || []).map(([floor, branches]) => [
             Number(floor),
