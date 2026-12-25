@@ -3,7 +3,19 @@ import { HARO_CLOSED_DATA_URL, HARO_OPEN_DATA_URL } from './haro_assets.js';
 
 const MENU_ID = 'eg-memory-wand-entry';
 const ROOT_ID = 'eg-memory-panel';
-const VALID_TABS = new Set(['memories', 'backfill', 'settings']);
+const VALID_TABS = new Set(['memories', 'relations', 'backfill', 'settings']);
+const REL_PAGE_SIZE = 30;
+const STORAGE_KEY_STATUS_COLLAPSED = 'epistemic_graph_panel_status_collapsed';
+const STORAGE_KEY_REL_COLLAPSED = 'epistemic_graph_panel_rel_collapsed';
+const PANEL_STATUS_FIELDS = [
+    { key: 'location', label: '地点', placeholder: '当前所在地点…', maxLength: 60 },
+    { key: 'state', label: '状态', placeholder: '当前动作或状态…', maxLength: 60 },
+    { key: 'mood', label: '情绪', placeholder: '当前情绪或态度…', maxLength: 60 },
+    { key: 'outfit', label: '衣着', placeholder: '当前穿着打扮…', maxLength: 60 },
+    { key: 'goal', label: '目标', placeholder: '当前意图或目标…', maxLength: 60 },
+    { key: 'items', label: '持有物品', placeholder: '如：青铜钥匙、旧信封', maxLength: 120, wide: true },
+    { key: 'personality', label: '人物性格', placeholder: '如：冷静克制、嘴硬心软', maxLength: 120, wide: true }
+];
 
 let actions = null;
 let popup = null;
@@ -28,6 +40,37 @@ const expandedEpisodeIds = new Set();
 let clearConfirmArmed = false;
 let clearConfirmTimer = null;
 let noticeTimer = null;
+let panelBatchEditingNpcId = '';
+let panelInlineStatus = null;
+let relScope = 'present';
+let relFocusNpcId = '';
+let relSearchQuery = '';
+let relRenderLimit = REL_PAGE_SIZE;
+let relAddOpen = false;
+let relEditingKey = '';
+let relReverseAddingKey = '';
+
+function getSavedBoolFlag(key, defaultVal) {
+    try {
+        if (typeof localStorage !== 'undefined' && localStorage?.getItem) {
+            const raw = localStorage.getItem(key);
+            if (raw === '1') return true;
+            if (raw === '0') return false;
+        }
+    } catch { /* ignore */ }
+    return defaultVal;
+}
+
+function setSavedBoolFlag(key, val) {
+    try {
+        if (typeof localStorage !== 'undefined' && localStorage?.setItem) {
+            localStorage.setItem(key, val ? '1' : '0');
+        }
+    } catch { /* ignore */ }
+}
+
+let panelStatusCollapsed = getSavedBoolFlag(STORAGE_KEY_STATUS_COLLAPSED, false);
+let panelRelCollapsed = getSavedBoolFlag(STORAGE_KEY_REL_COLLAPSED, true);
 
 const isApiDirty = () => Boolean(apiDirty.summary || apiDirty.vector);
 
@@ -316,7 +359,10 @@ function panelHtml(state = {}) {
     const pluginHiddenCount = Number(inspector.pluginHiddenCount) || 0;
     const timelineLabel = inspector.timeAnchor?.currentLabel ? ` · 时间轴：${escapeHtml(inspector.timeAnchor.currentLabel)}` : '';
     const chatLabel = inspector.chatId || state.chatName || (state.hasChat ? '当前聊天' : '未打开聊天');
-    const version = "v0.8.13";
+    const version = "v0.8.14-dev.1";
+    const snapRelCount = typeof actions?.getStatusSnapshot === 'function'
+        ? (actions.getStatusSnapshot()?.relations?.length || 0)
+        : 0;
     
     return `
   <div id="${ROOT_ID}" class="eg-panel-modal${mobileHeaderCollapsed ? ' is-mobile-header-collapsed' : ''}">
@@ -345,9 +391,10 @@ function panelHtml(state = {}) {
 
       <div class="eg-header-right">
         <nav class="eg-main-tabs" role="tablist">
-          <button class="eg-main-tab active is-active" role="tab" data-tab="memories" aria-selected="true">角色记忆</button>
-          <button class="eg-main-tab" role="tab" data-tab="backfill" aria-selected="false">提取与整理 <span class="eg-badge eg-badge-ep" data-state="pendingBadge" style="display:none;margin-left:4px;">0</span></button>
-          <button class="eg-main-tab" role="tab" data-tab="settings" aria-selected="false">接口与备份</button>
+          <button class="eg-main-tab active is-active" role="tab" data-tab="memories" aria-selected="true"><span class="eg-tab-long">角色档案与记忆</span><span class="eg-tab-short">档案记忆</span></button>
+          <button class="eg-main-tab" role="tab" data-tab="relations" aria-selected="false"><span class="eg-tab-long">人物关系</span><span class="eg-tab-short">关系</span> <span class="eg-tab-badge" data-state="relationsBadge">${snapRelCount}</span></button>
+          <button class="eg-main-tab" role="tab" data-tab="backfill" aria-selected="false"><span class="eg-tab-long">提取与整理</span><span class="eg-tab-short">整理</span> <span class="eg-badge eg-badge-ep" data-state="pendingBadge" style="display:none;margin-left:4px;">0</span></button>
+          <button class="eg-main-tab" role="tab" data-tab="settings" aria-selected="false"><span class="eg-tab-long">接口与备份</span><span class="eg-tab-short">设置</span></button>
         </nav>
         <button type="button" class="eg-close-x" aria-label="关闭">×</button>
       </div>
@@ -357,10 +404,13 @@ function panelHtml(state = {}) {
     <!-- TAB 1: Memories -->
     ${memoriesTabHtml(state)}
 
-    <!-- TAB 2: Ops / Backfill -->
+    <!-- TAB 2: Relations -->
+    ${relationsTabHtml(state)}
+
+    <!-- TAB 3: Ops / Backfill -->
     ${backfillTabHtml(state)}
 
-    <!-- TAB 3: Settings -->
+    <!-- TAB 4: Settings -->
     ${settingsTabHtml(state)}
   </div>`;
 }
@@ -427,6 +477,8 @@ function memoriesTabHtml(state = {}) {
                 <button class="eg-btn eg-btn-ghost" type="button" data-action="archiveNpc">移入背景</button>
               </div>
             </div>
+
+            <div data-wb="profileCardHolder"></div>
             
             <div class="eg-wb-filter-row">
               <div class="eg-search-box" style="flex:1;">
@@ -494,6 +546,12 @@ function memoriesTabHtml(state = {}) {
           </div>
         </div>
       </div>
+    </div>`;
+}
+function relationsTabHtml() {
+    return `
+    <div class="eg-tab-body" data-tabpanel="relations" role="tabpanel">
+      <div class="eg-rel-board" data-wb="relationsBoard"></div>
     </div>`;
 }
 function backfillTabHtml(state = {}) {
@@ -1045,8 +1103,8 @@ function renderNpcLists(panel, state, npcs, inspector) {
     if (q || npcSortMode !== 'active') {
       html += renderGroup(q ? '搜索匹配角色' : '角色列表', list, false);
     } else {
-      html += renderGroup('本场参与', list.filter(n => n.group === 'active'), false);
-      html += renderGroup('主要角色', list.filter(n => n.group === 'major'), false);
+      html += renderGroup('🟢 当前在场 · 本场参与', list.filter(n => n.group === 'active'), false);
+      html += renderGroup('⚪ 离场角色', list.filter(n => n.group === 'major'), false);
       html += renderGroup('背景与路人', list.filter(n => n.group === 'background'), true);
     }
     
@@ -1055,16 +1113,21 @@ function renderNpcLists(panel, state, npcs, inspector) {
     const mobileList = panel.querySelector('[data-wb="mobileNpcList"]');
     if (mobileList) mobileList.innerHTML = html || '<div class="eg-empty-state">没有找到匹配的角色</div>';
     
-    // Quick strip for mobile
+    // Quick strip for mobile: present first, then absent; NO duplicate first-char prefix
     const quickStrip = panel.querySelector('[data-wb="mobileQuickStrip"]');
     if (quickStrip) {
-      const activeNpcs = list.filter(n => n.group === 'active').slice(0,5);
+      const quickPresent = list.filter(n => n.group === 'active');
+      const quickAbsent = list.filter(n => n.group === 'major');
+      const quickCandidates = [...quickPresent, ...quickAbsent].slice(0, 6);
       const protagonistQuickChip = protagonist
         ? `<button type="button" class="eg-quick-chip eg-quick-chip--protagonist ${selectedNpcId === '__USER__' ? 'active' : ''}" data-action="selectNpc" data-npc-id="__USER__">🧑 ${escapeHtml(protagonist.name.trim())} (${Number(protagonist.factCount) || 0})</button>`
         : '';
       quickStrip.innerHTML = `
         <button type="button" class="eg-quick-chip ${selectedNpcId === '__ALL__' ? 'active' : ''}" data-action="selectNpc" data-npc-id="__ALL__">🧭 全部</button>
-      ` + protagonistQuickChip + activeNpcs.map(n => `<button type="button" class="eg-quick-chip ${selectedNpcId === n.id ? 'active' : ''}" data-action="selectNpc" data-npc-id="${escapeHtml(n.id)}">${escapeHtml(n.name)} (${n.count})</button>`).join('');
+      ` + protagonistQuickChip + quickCandidates.map(n => {
+        const dot = n.group === 'active' ? '🟢 ' : '⚪ ';
+        return `<button type="button" class="eg-quick-chip ${selectedNpcId === n.id ? 'active' : ''}" data-action="selectNpc" data-npc-id="${escapeHtml(n.id)}">${dot}${escapeHtml(n.name)} (${n.count})</button>`;
+      }).join('');
     }
     
     // Labels
@@ -1079,6 +1142,485 @@ function renderNpcLists(panel, state, npcs, inspector) {
         if(curr) mLabel.textContent = `👤 ${curr.name}（${curr.count}条记忆）`;
       }
     }
+}
+
+function getPanelStatusSnapshot(state = {}) {
+    if (typeof actions?.getStatusSnapshot === 'function') {
+        try {
+            const snap = actions.getStatusSnapshot();
+            if (snap && typeof snap === 'object') return snap;
+        } catch { /* ignore */ }
+    }
+    const inspector = state.inspector || {};
+    return {
+        storyTime: inspector.timeAnchor?.currentLabel || '',
+        location: '',
+        protagonist: inspector.protagonist || null,
+        npcs: Array.isArray(inspector.npcs) ? inspector.npcs : [],
+        presentNpcIds: Array.isArray(inspector.sceneParticipation?.present) ? inspector.sceneParticipation.present : [],
+        relations: [],
+        coreFacts: []
+    };
+}
+
+function renderProfileCardHtml({ isAllView, isProtagonistView, selectedNpcId, curNpc, snap, allNpcs }) {
+    const protagonist = snap?.protagonist || null;
+    const presentSet = new Set(Array.isArray(snap?.presentNpcIds) ? snap.presentNpcIds : []);
+    const allRelations = Array.isArray(snap?.relations) ? snap.relations : [];
+
+    if (isAllView) {
+        const overviewItems = [];
+        if (protagonist && protagonist.name) {
+            const summary = [protagonist.location ? `📍${protagonist.location}` : '', protagonist.mood || protagonist.state || ''].filter(Boolean).join(' · ') || '主角状态';
+            overviewItems.push(`<button type="button" class="eg-all-status-chip is-protag" data-action="selectNpc" data-npc-id="__USER__"><span>🧑 ${escapeHtml(protagonist.name)}</span><span class="eg-all-status-sub">${escapeHtml(summary)}</span></button>`);
+        }
+        const snapNpcs = Array.isArray(snap?.npcs) && snap.npcs.length > 0 ? snap.npcs : allNpcs.filter(n => !n.isArchived);
+        for (const n of snapNpcs.slice(0, 10)) {
+            if (!n?.id) continue;
+            const isPres = typeof n.isPresent === 'boolean' ? n.isPresent : presentSet.has(n.id);
+            const summary = [n.location && n.location !== snap?.location ? `📍${n.location}` : '', n.mood || n.state || ''].filter(Boolean).join(' · ');
+            overviewItems.push(`<button type="button" class="eg-all-status-chip ${isPres ? 'is-present' : 'is-absent'}" data-action="selectNpc" data-npc-id="${escapeHtml(n.id)}"><span>${isPres ? '🟢' : '⚪'} ${escapeHtml(n.name || n.id)}</span>${summary ? `<span class="eg-all-status-sub">${escapeHtml(summary)}</span>` : ''}</button>`);
+        }
+        if (overviewItems.length === 0 && allRelations.length === 0) return '';
+        return `
+        <section class="eg-profile-card eg-profile-card--all" data-wb="allStatusOverview">
+          <div class="eg-profile-head">
+            <div class="eg-profile-title-wrap">
+              <span class="eg-fold-title">📋 全员当前状态速览</span>
+              ${snap?.storyTime ? `<span class="eg-tag">🕒 ${escapeHtml(snap.storyTime)}</span>` : ''}
+              ${snap?.location ? `<span class="eg-tag">📍 ${escapeHtml(snap.location)}</span>` : ''}
+            </div>
+            <div class="eg-btn-row">
+              <button type="button" class="eg-btn eg-btn-ghost eg-btn-sm" data-action="gotoRelations">查看人物关系网 (${allRelations.length}) →</button>
+            </div>
+          </div>
+          ${overviewItems.length > 0 ? `<div class="eg-all-status-strip">${overviewItems.join('')}</div>` : ''}
+        </section>`;
+    }
+
+    const targetId = isProtagonistView ? '__USER__' : selectedNpcId;
+    const snapNpc = isProtagonistView
+        ? protagonist
+        : (Array.isArray(snap?.npcs) ? snap.npcs.find(n => n && n.id === selectedNpcId) : null);
+    const charObj = snapNpc || curNpc || {};
+    const displayName = isProtagonistView
+        ? (protagonist?.name || '主角')
+        : (charObj.name || curNpc?.name || selectedNpcId);
+    const isArchived = Boolean(!isProtagonistView && curNpc?.isArchived);
+    const isPresent = isProtagonistView
+        ? true
+        : (typeof charObj.isPresent === 'boolean' ? charObj.isPresent : presentSet.has(selectedNpcId));
+    const overriddenSet = new Set(Array.isArray(charObj.overriddenFields) ? charObj.overriddenFields : []);
+    const abilities = Array.isArray(charObj.abilities) ? charObj.abilities.filter(Boolean) : (Array.isArray(curNpc?.abilities) ? curNpc.abilities.filter(Boolean) : []);
+    const isBatchEditing = panelBatchEditingNpcId === targetId;
+
+    const statusSummaryParts = [
+        charObj.location ? `📍 ${charObj.location}` : (snap?.location ? `📍 ${snap.location}` : ''),
+        charObj.mood || charObj.state || ''
+    ].filter(Boolean);
+    const statusSummary = statusSummaryParts.join(' · ') || '暂无状态记录';
+
+    let statusBodyHtml = '';
+    if (!panelStatusCollapsed || isBatchEditing) {
+        if (isBatchEditing) {
+            const batchInputs = PANEL_STATUS_FIELDS.map(f => {
+                const isOverridden = overriddenSet.has(f.key);
+                const isInheritedLoc = isProtagonistView && f.key === 'location' && Boolean(charObj.locationInherited) && !isOverridden;
+                const val = isInheritedLoc ? '' : (typeof charObj[f.key] === 'string' ? charObj[f.key] : '');
+                return `
+                <div class="eg-status-cell ${f.wide ? 'is-wide' : ''} is-inline-editing" data-field="${f.key}">
+                  <span class="eg-cell-label">${escapeHtml(f.label)}${isOverridden ? ' <span class="eg-tag is-hand">手改</span>' : ''}</span>
+                  <div class="eg-inline-box">
+                    <input type="text" class="eg-input" data-panel-batch-input="${f.key}" data-npc-id="${escapeHtml(targetId)}" data-initial-value="${escapeHtml(val)}" value="${escapeHtml(val)}" placeholder="${escapeHtml(f.placeholder)}" maxlength="${f.maxLength || 60}" />
+                  </div>
+                </div>`;
+            }).join('');
+            statusBodyHtml = `
+            <div class="eg-panel-batch-form" data-panel-batch-form="${escapeHtml(targetId)}">
+              <div class="eg-status-grid">${batchInputs}</div>
+              <div class="eg-batch-bar">
+                <span>修改任意字段后点右侧按钮一次性保存（同步状态栏小框）</span>
+                <div class="eg-btn-row">
+                  <button type="button" class="eg-btn eg-btn-ghost eg-btn-sm" data-action="cancelPanelBatchStatus">取消</button>
+                  <button type="button" class="eg-btn eg-btn-accent eg-btn-sm" data-action="savePanelBatchStatus" data-npc-id="${escapeHtml(targetId)}">💾 保存全部修改</button>
+                </div>
+              </div>
+            </div>`;
+        } else {
+            const cellsHtml = PANEL_STATUS_FIELDS.map(f => {
+                const isOverridden = overriddenSet.has(f.key);
+                const isInheritedLoc = isProtagonistView && f.key === 'location' && Boolean(charObj.locationInherited) && !isOverridden;
+                const rawVal = typeof charObj[f.key] === 'string' ? charObj[f.key].trim() : '';
+                const editVal = isInheritedLoc ? '' : (typeof charObj[f.key] === 'string' ? charObj[f.key] : '');
+                const isInlineHere = Boolean(panelInlineStatus && panelInlineStatus.npcId === targetId && panelInlineStatus.field === f.key);
+                if (isInlineHere) {
+                    return `
+                    <div class="eg-status-cell ${f.wide ? 'is-wide' : ''} is-inline-editing" data-field="${f.key}">
+                      <span class="eg-cell-label">${escapeHtml(f.label)}</span>
+                      <div class="eg-inline-box">
+                        <input type="text" class="eg-input" data-panel-inline-input="${f.key}" data-npc-id="${escapeHtml(targetId)}" data-field="${f.key}" value="${escapeHtml(editVal)}" placeholder="${escapeHtml(f.placeholder)}" maxlength="${f.maxLength || 60}" />
+                        <button type="button" class="eg-btn eg-btn-accent eg-btn-sm" data-action="savePanelInlineStatus" data-npc-id="${escapeHtml(targetId)}" data-field="${f.key}" title="保存">✓</button>
+                        <button type="button" class="eg-btn eg-btn-ghost eg-btn-sm" data-action="cancelPanelInlineStatus" title="取消">✕</button>
+                        ${isOverridden ? `<button type="button" class="eg-btn eg-btn-ghost eg-btn-sm" data-action="clearPanelStatusOverride" data-npc-id="${escapeHtml(targetId)}" data-field="${f.key}">恢复</button>` : ''}
+                      </div>
+                    </div>`;
+                }
+                return `
+                <div class="eg-status-cell ${f.wide ? 'is-wide' : ''}" data-action="startPanelInlineStatus" data-npc-id="${escapeHtml(targetId)}" data-field="${f.key}" role="button" tabindex="0" title="点击原地修改${escapeHtml(f.label)}">
+                  <span class="eg-cell-label">${escapeHtml(f.label)}</span>
+                  <div class="eg-cell-val-wrap">
+                    <span class="eg-cell-val ${rawVal ? '' : 'is-empty'}">${escapeHtml(rawVal || '未记录')}</span>
+                    <span class="eg-btn-row" style="gap:4px;">
+                      ${isInheritedLoc ? '<span class="eg-tag">同步场景</span>' : ''}
+                      ${isOverridden ? '<span class="eg-tag is-hand">手改</span>' : ''}
+                      <span class="eg-cell-edit-hint">✎</span>
+                    </span>
+                  </div>
+                </div>`;
+            }).join('');
+            const abilitiesHtml = abilities.length > 0
+                ? `<div class="eg-sbar-abilities" style="margin-top:6px;"><span class="eg-sbar-field-label">专长</span>${abilities.map(a => `<span class="eg-sbar-ability-tag">${escapeHtml(a)}</span>`).join('')}</div>`
+                : '';
+            statusBodyHtml = `<div class="eg-status-grid">${cellsHtml}</div>${abilitiesHtml}`;
+        }
+    }
+
+    const isRefTarget = (id) => {
+        if (!id) return false;
+        if (isProtagonistView) return id === '__USER__' || id === protagonist?.id || id === protagonist?.name;
+        return id === targetId;
+    };
+    const charRels = allRelations.filter(r => r && (isRefTarget(r.from) || isRefTarget(r.to)));
+    const relPreviewNames = [...new Set(charRels.map(r => (isRefTarget(r.from) ? (r.toName || r.to) : (r.fromName || r.from))).filter(Boolean))].slice(0, 3);
+    const relSummaryText = charRels.length > 0
+        ? `· ${relPreviewNames.join('、')}${charRels.length > 3 ? ' 等' : ''}`
+        : '· 暂无记录';
+
+    let relBodyHtml = '';
+    if (!panelRelCollapsed) {
+        if (charRels.length > 0) {
+            relBodyHtml = `<div class="eg-rel-chips">${charRels.map(r => {
+                const outgoing = isRefTarget(r.from);
+                const otherId = outgoing ? r.to : r.from;
+                const otherName = outgoing ? (r.toName || r.to) : (r.fromName || r.from);
+                const arrow = outgoing ? '→' : '←';
+                return `<button type="button" class="eg-rel-chip" data-action="selectNpc" data-npc-id="${escapeHtml(otherId)}" title="切换到 ${escapeHtml(otherName)} 的档案与记忆">${arrow} <strong>${escapeHtml(otherName)}</strong>：${escapeHtml(r.label || '')}</button>`;
+            }).join('')}</div>`;
+        } else {
+            relBodyHtml = '<div class="eg-sbar-card-muted">暂未记录该角色的人际关系，可点右侧「关系圈 →」新增或管理</div>';
+        }
+    }
+
+    const roleBadge = isProtagonistView
+        ? '<span class="eg-tag is-protag">主角</span>'
+        : (isArchived
+            ? '<span class="eg-tag is-absent">背景角色</span>'
+            : (isPresent ? '<span class="eg-tag is-present">🟢 在场</span>' : '<span class="eg-tag is-absent">⚪ 离场</span>'));
+
+    return `
+    <section class="eg-profile-card" data-wb="profileCard" data-npc-id="${escapeHtml(targetId)}">
+      <div class="eg-profile-head">
+        <div class="eg-profile-title-wrap">
+          <span class="eg-profile-name">${escapeHtml(displayName)}</span>
+          ${roleBadge}
+        </div>
+        <div class="eg-btn-row">
+          <button type="button" class="eg-btn ${isBatchEditing ? 'is-acc' : ''} eg-btn-sm" data-action="togglePanelBatchStatus" data-npc-id="${escapeHtml(targetId)}">${isBatchEditing ? '✓ 收起批量编辑' : '✏️ 批量编辑'}</button>
+        </div>
+      </div>
+
+      <div class="eg-fold-sec" data-wb="profileStatusSec">
+        <div class="eg-fold-head" data-action="togglePanelStatusFold" role="button" tabindex="0" aria-expanded="${(!panelStatusCollapsed || isBatchEditing) ? 'true' : 'false'}">
+          <div class="eg-fold-left">
+            <span class="eg-fold-title">📋 当前状态</span>
+            ${(panelStatusCollapsed && !isBatchEditing) ? `<span class="eg-fold-summary">${escapeHtml(statusSummary)}</span>` : ''}
+          </div>
+          <div class="eg-fold-right">
+            <span class="eg-fold-caret">${(!panelStatusCollapsed || isBatchEditing) ? '收起 ▴' : '展开 ▾'}</span>
+          </div>
+        </div>
+        ${statusBodyHtml}
+      </div>
+
+      <div class="eg-fold-sec" data-wb="profileRelSec">
+        <div class="eg-fold-head" data-action="togglePanelRelFold" role="button" tabindex="0" aria-expanded="${!panelRelCollapsed ? 'true' : 'false'}">
+          <div class="eg-fold-left">
+            <span class="eg-fold-title">🔗 人际关系（${charRels.length}）</span>
+            ${panelRelCollapsed ? `<span class="eg-fold-summary">${escapeHtml(relSummaryText)}</span>` : ''}
+          </div>
+          <div class="eg-fold-right">
+            <button type="button" class="eg-btn eg-btn-ghost eg-btn-sm" data-action="gotoRelations" data-npc-id="${escapeHtml(targetId)}">关系圈 →</button>
+            <span class="eg-fold-caret">${!panelRelCollapsed ? '收起 ▴' : '展开 ▾'}</span>
+          </div>
+        </div>
+        ${relBodyHtml}
+      </div>
+    </section>`;
+}
+
+function renderRelationsTab(panel, state = {}) {
+    if (!panel) return;
+    const board = panel.querySelector('[data-wb="relationsBoard"]');
+    const snap = getPanelStatusSnapshot(state);
+    const inspector = state.inspector || {};
+    const allNpcs = collectWorkbenchNpcs(inspector.npcs, inspector);
+    const protagonist = snap.protagonist && snap.protagonist.name ? snap.protagonist : inspector.protagonist;
+    const pName = protagonist?.name?.trim() || '主角';
+
+    const participants = [];
+    const nameMap = new Map();
+    const presentSet = new Set(Array.isArray(snap.presentNpcIds) ? snap.presentNpcIds : []);
+    presentSet.add('__USER__');
+    if (protagonist?.id) presentSet.add(protagonist.id);
+    if (protagonist && protagonist.name) {
+        participants.push({ id: '__USER__', name: `${pName}（主角）`, shortName: pName, isPresent: true });
+        nameMap.set('__USER__', pName);
+        if (protagonist.id) nameMap.set(protagonist.id, pName);
+    }
+    const seenNpc = new Set();
+    for (const n of [...(Array.isArray(snap.npcs) ? snap.npcs : []), ...allNpcs]) {
+        if (!n?.id || seenNpc.has(n.id)) continue;
+        seenNpc.add(n.id);
+        const isPres = typeof n.isPresent === 'boolean' ? n.isPresent : presentSet.has(n.id);
+        if (isPres) presentSet.add(n.id);
+        const displayName = n.name || n.id;
+        nameMap.set(n.id, displayName);
+        participants.push({ id: n.id, name: displayName, shortName: displayName, isPresent: isPres });
+    }
+
+    const rawRelations = Array.isArray(snap.relations) ? snap.relations : [];
+    panel.querySelectorAll('[data-state="relationsBadge"]').forEach(el => {
+        el.textContent = String(rawRelations.length);
+    });
+    if (!board) return;
+
+    const isProtagId = (id) => id === '__USER__' || (protagonist?.id && id === protagonist.id);
+    const pairMap = new Map();
+    for (const rel of rawRelations) {
+        if (!rel || !rel.from || !rel.to || rel.from === rel.to) continue;
+        const fromId = isProtagId(rel.from) ? '__USER__' : rel.from;
+        const toId = isProtagId(rel.to) ? '__USER__' : rel.to;
+        if (fromId === toId) continue;
+        const [a, b] = [fromId, toId].sort();
+        const key = `${a}\u0000${b}`;
+        if (!pairMap.has(key)) {
+            const nameA = nameMap.get(a) || (a === fromId ? rel.fromName : rel.toName) || a;
+            const nameB = nameMap.get(b) || (b === toId ? rel.toName : rel.fromName) || b;
+            pairMap.set(key, {
+                key,
+                a,
+                b,
+                nameA,
+                nameB,
+                forward: null,
+                backward: null,
+                bothPresent: presentSet.has(a) && presentSet.has(b),
+                involvesPresent: presentSet.has(a) || presentSet.has(b),
+                involvesProtagonist: a === '__USER__' || b === '__USER__'
+            });
+        }
+        const pair = pairMap.get(key);
+        const normalizedRel = {
+            ...rel,
+            from: fromId,
+            to: toId,
+            fromName: nameMap.get(fromId) || rel.fromName || fromId,
+            toName: nameMap.get(toId) || rel.toName || toId
+        };
+        if (fromId === pair.a) pair.forward = normalizedRel;
+        else pair.backward = normalizedRel;
+    }
+
+    const allPairs = [...pairMap.values()];
+    const focusNormalized = isProtagId(relFocusNpcId) ? '__USER__' : relFocusNpcId;
+    const q = relSearchQuery.trim().toLowerCase();
+
+    const filteredPairs = allPairs.filter(pair => {
+        if (relScope === 'present' && !pair.bothPresent) return false;
+        if (relScope === 'protagonist' && !pair.involvesProtagonist) return false;
+        if (focusNormalized && pair.a !== focusNormalized && pair.b !== focusNormalized) return false;
+        if (q) {
+            const hay = [
+                pair.nameA,
+                pair.nameB,
+                pair.forward?.label,
+                pair.backward?.label
+            ].filter(Boolean).join(' ').toLowerCase();
+            if (!hay.includes(q)) return false;
+        }
+        return true;
+    });
+
+    const renderDirRow = (rel, pair) => {
+        const dirKey = `${rel.from}\u0000${rel.to}`;
+        const isEditing = relEditingKey === dirKey;
+        const focusedIncoming = Boolean(focusNormalized && rel.to === focusNormalized);
+        const leftName = focusedIncoming ? rel.toName : rel.fromName;
+        const rightName = focusedIncoming ? rel.fromName : rel.toName;
+        const arrowChar = focusedIncoming ? '←' : '→';
+        const isManual = Boolean(rel.isManual || rel.overridden);
+
+        return `
+        <div class="eg-rel-dir-row" data-rel-from="${escapeHtml(rel.from)}" data-rel-to="${escapeHtml(rel.to)}">
+          <div class="eg-rel-dir-left">
+            <span class="eg-rel-dir-tag">${escapeHtml(leftName)} ${arrowChar} ${escapeHtml(rightName)}</span>
+            ${isEditing
+                ? `<div class="eg-inline-box"><input type="text" class="eg-input" data-rel="inlineInput" data-rel-from="${escapeHtml(rel.from)}" data-rel-to="${escapeHtml(rel.to)}" value="${escapeHtml(rel.label || '')}" maxlength="80" /><button type="button" class="eg-btn eg-btn-accent eg-btn-sm" data-action="saveRelInlineEdit" data-rel-from="${escapeHtml(rel.from)}" data-rel-to="${escapeHtml(rel.to)}">✓</button><button type="button" class="eg-btn eg-btn-ghost eg-btn-sm" data-action="cancelRelInlineEdit">✕</button></div>`
+                : `<button type="button" class="eg-rel-label-pill" data-action="startRelInlineEdit" data-rel-from="${escapeHtml(rel.from)}" data-rel-to="${escapeHtml(rel.to)}" title="点击原地修改关系">${escapeHtml(rel.label || '')}</button>`
+            }
+            ${isManual ? '<span class="eg-tag is-hand">手改</span>' : ''}
+          </div>
+          <div class="eg-btn-row">
+            ${isManual ? `<button type="button" class="eg-btn eg-btn-ghost eg-btn-sm" data-action="clearRelOverride" data-rel-from="${escapeHtml(rel.from)}" data-rel-to="${escapeHtml(rel.to)}" title="恢复为剧情自动提取">恢复</button>` : ''}
+            <button type="button" class="eg-btn eg-btn-danger eg-btn-sm" data-action="deleteRel" data-rel-from="${escapeHtml(rel.from)}" data-rel-to="${escapeHtml(rel.to)}" title="删除该条关系">🗑</button>
+          </div>
+        </div>`;
+    };
+
+    const renderPairCard = (pair) => {
+        const isBi = Boolean(pair.forward && pair.backward);
+        const dirs = [];
+        if (pair.forward) dirs.push(pair.forward);
+        if (pair.backward) dirs.push(pair.backward);
+        const singleDir = !isBi ? dirs[0] : null;
+        const missingFrom = singleDir ? singleDir.to : '';
+        const missingTo = singleDir ? singleDir.from : '';
+        const reverseKey = missingFrom && missingTo ? `${missingFrom}\u0000${missingTo}` : '';
+        const isAddingReverse = Boolean(reverseKey && relReverseAddingKey === reverseKey);
+
+        let headLeft = pair.nameA;
+        let headRight = pair.nameB;
+        let headArrow = '⇄';
+        if (!isBi && singleDir) {
+            if (focusNormalized && singleDir.to === focusNormalized) {
+                headLeft = singleDir.toName;
+                headRight = singleDir.fromName;
+                headArrow = '←';
+            } else {
+                headLeft = singleDir.fromName;
+                headRight = singleDir.toName;
+                headArrow = '→';
+            }
+        }
+        const leftId = headLeft === pair.nameA ? pair.a : pair.b;
+        const rightId = headRight === pair.nameB ? pair.b : pair.a;
+
+        return `
+        <article class="eg-rel-pair-card" data-rel-pair="${escapeHtml(pair.a)}::${escapeHtml(pair.b)}">
+          <div class="eg-rel-pair-head">
+            <div class="eg-rel-pair-nodes">
+              <button type="button" class="eg-rel-node" data-action="focusRelNpc" data-npc-id="${escapeHtml(leftId)}">${escapeHtml(headLeft)}</button>
+              <span class="eg-sbar-rel-arrow">${headArrow}</span>
+              <button type="button" class="eg-rel-node" data-action="focusRelNpc" data-npc-id="${escapeHtml(rightId)}">${escapeHtml(headRight)}</button>
+            </div>
+            ${(!isBi && !isAddingReverse) ? `<button type="button" class="eg-btn eg-btn-ghost eg-btn-sm" data-action="startRelReverseAdd" data-rel-from="${escapeHtml(missingFrom)}" data-rel-to="${escapeHtml(missingTo)}">+ 补写反向</button>` : ''}
+          </div>
+          ${dirs.map(d => renderDirRow(d, pair)).join('')}
+          ${isAddingReverse ? `
+          <div class="eg-rel-dir-row" data-wb="relReverseForm">
+            <div class="eg-rel-dir-left">
+              <span class="eg-rel-dir-tag">${escapeHtml(nameMap.get(missingFrom) || missingFrom)} → ${escapeHtml(nameMap.get(missingTo) || missingTo)}</span>
+              <div class="eg-inline-box">
+                <input type="text" class="eg-input" data-rel="reverseInput" data-rel-from="${escapeHtml(missingFrom)}" data-rel-to="${escapeHtml(missingTo)}" placeholder="输入反向关系说明…" maxlength="80" />
+                <button type="button" class="eg-btn eg-btn-accent eg-btn-sm" data-action="saveRelReverseAdd" data-rel-from="${escapeHtml(missingFrom)}" data-rel-to="${escapeHtml(missingTo)}">✓</button>
+                <button type="button" class="eg-btn eg-btn-ghost eg-btn-sm" data-action="cancelRelReverseAdd">✕</button>
+              </div>
+            </div>
+          </div>` : ''}
+        </article>`;
+    };
+
+    const canFoldAbsent = relScope === 'all' && !focusNormalized && !q;
+    const activePairs = canFoldAbsent ? filteredPairs.filter(p => p.involvesPresent) : filteredPairs;
+    const absentPairs = canFoldAbsent ? filteredPairs.filter(p => !p.involvesPresent) : [];
+    const visibleActivePairs = activePairs.slice(0, relRenderLimit);
+    const remainingPairs = activePairs.length - visibleActivePairs.length;
+
+    let bodyHtml = '';
+    if (filteredPairs.length === 0) {
+        if (relScope === 'present' && allPairs.length > 0) {
+            bodyHtml = `
+            <div class="eg-empty-state">
+              <p>当前在场角色之间暂无已记录的直接关系（共记录 ${allPairs.length} 组其他关系）。</p>
+              <div class="eg-btn-row" style="justify-content:center;margin-top:8px;">
+                <button type="button" class="eg-btn eg-btn-accent-soft" data-action="setRelScope" data-rel-scope="protagonist">查看主角相关</button>
+                <button type="button" class="eg-btn eg-btn-ghost" data-action="setRelScope" data-rel-scope="all">查看全部关系</button>
+              </div>
+            </div>`;
+        } else {
+            bodyHtml = '<div class="eg-empty-state">暂无符合当前筛选条件的人物关系，可点击上方「+ 新增关系」手动添加。</div>';
+        }
+    } else {
+        bodyHtml = visibleActivePairs.map(renderPairCard).join('');
+        if (remainingPairs > 0) {
+            const nextBatch = Math.min(REL_PAGE_SIZE, remainingPairs);
+            bodyHtml += `
+            <div class="eg-rel-loadmore" data-wb="relLoadMore">
+              <span class="eg-feed-load-more-status">已显示 ${visibleActivePairs.length} / ${activePairs.length} 组关系</span>
+              <button type="button" class="eg-btn eg-btn-accent-soft" data-action="loadMoreRels">加载更多 (${nextBatch})</button>
+              <button type="button" class="eg-btn eg-btn-ghost" data-action="showAllRels">展开全部 (${activePairs.length})</button>
+            </div>`;
+        }
+        if (absentPairs.length > 0) {
+            bodyHtml += `
+            <details class="eg-rel-group-details" data-wb="absentRelGroup">
+              <summary>
+                <span>📦 离场角色之间的关系（${absentPairs.length} 组 · 默认折叠防刷屏）</span>
+                <span>点击展开 ▾</span>
+              </summary>
+              <div class="eg-rel-group-list">${absentPairs.map(renderPairCard).join('')}</div>
+            </details>`;
+        }
+    }
+
+    const addFormHtml = relAddOpen ? `
+      <div class="eg-profile-card" data-wb="relAddForm">
+        <div class="eg-rel-filter-controls">
+          <select class="eg-text-pole" data-rel="addFrom" aria-label="关系发起方">
+            ${participants.map(p => `<option value="${escapeHtml(p.id)}" ${p.id === (focusNormalized || '__USER__') ? 'selected' : ''}>${escapeHtml(p.name)}</option>`).join('')}
+          </select>
+          <span class="eg-sbar-rel-arrow">→</span>
+          <select class="eg-text-pole" data-rel="addTo" aria-label="关系指向方">
+            ${participants.map((p, idx) => `<option value="${escapeHtml(p.id)}" ${idx === 1 ? 'selected' : ''}>${escapeHtml(p.name)}</option>`).join('')}
+          </select>
+          <input type="text" class="eg-text-pole" data-rel="addLabel" placeholder="关系说明，例如：表面盟友，暗中防备" maxlength="80" style="flex:1;min-width:160px;" />
+          <button type="button" class="eg-btn eg-btn-accent" data-action="submitRelAdd">保存关系</button>
+          <button type="button" class="eg-btn eg-btn-ghost" data-action="toggleRelAddForm">取消</button>
+        </div>
+      </div>` : '';
+
+    board.innerHTML = `
+      <div class="eg-profile-card">
+        <div class="eg-profile-head">
+          <div class="eg-profile-title-wrap">
+            <span class="eg-profile-name">🔗 人物关系网</span>
+            <span class="eg-tag">共 ${allPairs.length} 组 / ${rawRelations.length} 条</span>
+          </div>
+          <div class="eg-btn-row">
+            <button type="button" class="eg-btn eg-btn-accent" data-action="toggleRelAddForm">${relAddOpen ? '收起表单' : '+ 新增关系'}</button>
+          </div>
+        </div>
+        <div class="eg-rel-filter-bar">
+          <div class="eg-filter-pills" role="group" aria-label="关系范围筛选">
+            <button type="button" class="eg-filter-pill ${relScope === 'present' ? 'active' : ''}" data-action="setRelScope" data-rel-scope="present">📍 仅看在场</button>
+            <button type="button" class="eg-filter-pill ${relScope === 'protagonist' ? 'active' : ''}" data-action="setRelScope" data-rel-scope="protagonist">🧑 主角相关</button>
+            <button type="button" class="eg-filter-pill ${relScope === 'all' ? 'active' : ''}" data-action="setRelScope" data-rel-scope="all">🌐 全部</button>
+          </div>
+          <div class="eg-rel-filter-controls">
+            <select class="eg-text-pole" data-rel="focusNpc" aria-label="聚焦角色">
+              <option value="">🔍 聚焦某位角色…</option>
+              ${participants.map(p => `<option value="${escapeHtml(p.id)}" ${p.id === focusNormalized ? 'selected' : ''}>${escapeHtml(p.name)}</option>`).join('')}
+            </select>
+            <div class="eg-search-box" style="flex:1;min-width:150px;">
+              <span class="eg-search-icon">🔎</span>
+              <input type="search" class="text_pole" data-rel="search" value="${escapeHtml(relSearchQuery)}" placeholder="搜索人名或关系说明…">
+            </div>
+          </div>
+        </div>
+      </div>
+      ${addFormHtml}
+      ${bodyHtml}
+    `;
 }
 
 function renderWorkbench(state = {}, { listOnly = false } = {}) {
@@ -1141,11 +1683,24 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
     
     // Render Title & Meta editor
     const metaEditorHolder = panel.querySelector('[data-wb="metaEditorHolder"]');
+    const profileCardHolder = panel.querySelector('[data-wb="profileCardHolder"]');
     const wbTitle = panel.querySelector('[data-wb="wbTitle"]');
     const wbMeta = panel.querySelector('[data-wb="wbMeta"]');
     const wbActions = panel.querySelector('[data-wb="wbActions"]');
     const isAllView = selectedNpcId === '__ALL__';
     const isProtagonistView = selectedNpcId === '__USER__' && Boolean(protagonist);
+    if (profileCardHolder && !listOnly) {
+        const snap = getPanelStatusSnapshot(state);
+        const curNpc = (!isAllView && !isProtagonistView) ? allNpcs.find(n => n.id === selectedNpcId) : null;
+        profileCardHolder.innerHTML = renderProfileCardHtml({
+            isAllView,
+            isProtagonistView,
+            selectedNpcId,
+            curNpc,
+            snap,
+            allNpcs
+        });
+    }
     if (isAllView) {
        if (wbTitle) wbTitle.textContent = '🧭 全部角色时间线';
        if (wbMeta) wbMeta.textContent = '跨全员检索 · 核心记忆自动置顶';
@@ -1991,6 +2546,246 @@ async function handleClick(event) {
     }
     const action = button.dataset.action;
     try {
+        if (action === 'togglePanelStatusFold') {
+            panelStatusCollapsed = !panelStatusCollapsed;
+            setSavedBoolFlag(STORAGE_KEY_STATUS_COLLAPSED, panelStatusCollapsed);
+            renderWorkbench(actions?.getState?.(), { listOnly: false });
+            return;
+        }
+        if (action === 'togglePanelRelFold') {
+            panelRelCollapsed = !panelRelCollapsed;
+            setSavedBoolFlag(STORAGE_KEY_REL_COLLAPSED, panelRelCollapsed);
+            renderWorkbench(actions?.getState?.(), { listOnly: false });
+            return;
+        }
+        if (action === 'gotoRelations') {
+            const targetId = button.dataset.npcId || '';
+            if (targetId) {
+                relFocusNpcId = targetId;
+                relScope = 'all';
+            }
+            relRenderLimit = REL_PAGE_SIZE;
+            switchTab('relations');
+            renderRelationsTab(panel, actions?.getState?.());
+            return;
+        }
+        if (action === 'togglePanelBatchStatus') {
+            const targetId = button.dataset.npcId || '';
+            panelInlineStatus = null;
+            if (panelBatchEditingNpcId === targetId) {
+                panelBatchEditingNpcId = '';
+            } else {
+                panelBatchEditingNpcId = targetId;
+                panelStatusCollapsed = false;
+                setSavedBoolFlag(STORAGE_KEY_STATUS_COLLAPSED, false);
+            }
+            renderWorkbench(actions?.getState?.(), { listOnly: false });
+            return;
+        }
+        if (action === 'cancelPanelBatchStatus') {
+            panelBatchEditingNpcId = '';
+            renderWorkbench(actions?.getState?.(), { listOnly: false });
+            return;
+        }
+        if (action === 'savePanelBatchStatus') {
+            const targetId = button.dataset.npcId || panelBatchEditingNpcId;
+            if (!targetId) return;
+            const form = panel?.querySelector(`[data-panel-batch-form="${targetId}"]`) || panel?.querySelector('[data-panel-batch-form]');
+            const inputs = form ? [...form.querySelectorAll('input[data-panel-batch-input]')] : [];
+            const patch = {};
+            const fallbackPatch = {};
+            for (const inp of inputs) {
+                const fKey = inp.dataset?.panelBatchInput || inp.getAttribute?.('data-panel-batch-input');
+                if (!fKey) continue;
+                const val = String(inp.value ?? '');
+                const initVal = inp.dataset?.initialValue ?? inp.getAttribute?.('data-initial-value') ?? '';
+                fallbackPatch[fKey] = val;
+                if (val !== initVal) patch[fKey] = val;
+            }
+            const finalPatch = Object.keys(patch).length > 0 ? patch : fallbackPatch;
+            if (Object.keys(finalPatch).length > 0) {
+                if (typeof actions?.setStatusOverridesBatch === 'function') {
+                    const res = await actions.setStatusOverridesBatch(targetId, finalPatch);
+                    if (res?.ok === false) throw new Error('保存状态失败');
+                } else if (typeof actions?.setStatusOverride === 'function') {
+                    for (const [fKey, fVal] of Object.entries(finalPatch)) {
+                        await actions.setStatusOverride(targetId, fKey, fVal);
+                    }
+                }
+            }
+            panelBatchEditingNpcId = '';
+            setNotice('✓ 已批量保存角色状态', 'ok');
+            refreshMemoryPanel();
+            return;
+        }
+        if (action === 'startPanelInlineStatus') {
+            const targetId = button.dataset.npcId || '';
+            const field = button.dataset.field || '';
+            if (!targetId || !field) return;
+            panelBatchEditingNpcId = '';
+            panelInlineStatus = { npcId: targetId, field };
+            renderWorkbench(actions?.getState?.(), { listOnly: false });
+            return;
+        }
+        if (action === 'cancelPanelInlineStatus') {
+            panelInlineStatus = null;
+            renderWorkbench(actions?.getState?.(), { listOnly: false });
+            return;
+        }
+        if (action === 'savePanelInlineStatus') {
+            const targetId = button.dataset.npcId || panelInlineStatus?.npcId || '';
+            const field = button.dataset.field || panelInlineStatus?.field || '';
+            if (!targetId || !field) return;
+            const inp = panel?.querySelector(`input[data-panel-inline-input="${field}"]`);
+            const val = String(inp?.value ?? '');
+            if (typeof actions?.setStatusOverride === 'function') {
+                const res = await actions.setStatusOverride(targetId, field, val);
+                if (res?.ok === false) throw new Error('保存状态失败');
+            }
+            panelInlineStatus = null;
+            setNotice('✓ 已更新状态字段', 'ok');
+            refreshMemoryPanel();
+            return;
+        }
+        if (action === 'clearPanelStatusOverride') {
+            const targetId = button.dataset.npcId || '';
+            const field = button.dataset.field || '';
+            if (!targetId || !field) return;
+            if (typeof actions?.clearStatusOverride === 'function') {
+                await actions.clearStatusOverride(targetId, field);
+            }
+            panelInlineStatus = null;
+            setNotice('✓ 已恢复自动追踪', 'ok');
+            refreshMemoryPanel();
+            return;
+        }
+        if (action === 'toggleRelAddForm') {
+            relAddOpen = !relAddOpen;
+            renderRelationsTab(panel, actions?.getState?.());
+            return;
+        }
+        if (action === 'submitRelAdd') {
+            const form = panel?.querySelector('[data-wb="relAddForm"]');
+            const from = String(form?.querySelector('[data-rel="addFrom"]')?.value || '').trim();
+            const to = String(form?.querySelector('[data-rel="addTo"]')?.value || '').trim();
+            const label = String(form?.querySelector('[data-rel="addLabel"]')?.value || '').trim();
+            if (!from || !to) throw new Error('请选择关系双方角色');
+            if (from === to) throw new Error('不能添加角色与自身的关系');
+            if (!label) throw new Error('请输入关系说明');
+            if (typeof actions?.upsertRelation !== 'function') throw new Error('当前版本暂不支持编辑人物关系');
+            const res = await actions.upsertRelation(from, to, label);
+            if (res?.ok === false) throw new Error('添加关系失败');
+            relAddOpen = false;
+            setNotice('✓ 已保存人物关系', 'ok');
+            refreshMemoryPanel();
+            return;
+        }
+        if (action === 'setRelScope') {
+            const nextScope = button.dataset.relScope || 'present';
+            if (['present', 'protagonist', 'all'].includes(nextScope)) {
+                relScope = nextScope;
+                relRenderLimit = REL_PAGE_SIZE;
+                renderRelationsTab(panel, actions?.getState?.());
+            }
+            return;
+        }
+        if (action === 'focusRelNpc') {
+            const targetId = button.dataset.npcId || '';
+            relFocusNpcId = relFocusNpcId === targetId ? '' : targetId;
+            relRenderLimit = REL_PAGE_SIZE;
+            renderRelationsTab(panel, actions?.getState?.());
+            return;
+        }
+        if (action === 'startRelInlineEdit') {
+            const from = button.dataset.relFrom || '';
+            const to = button.dataset.relTo || '';
+            if (!from || !to) return;
+            relReverseAddingKey = '';
+            relEditingKey = `${from}\u0000${to}`;
+            renderRelationsTab(panel, actions?.getState?.());
+            return;
+        }
+        if (action === 'cancelRelInlineEdit') {
+            relEditingKey = '';
+            renderRelationsTab(panel, actions?.getState?.());
+            return;
+        }
+        if (action === 'saveRelInlineEdit') {
+            const from = button.dataset.relFrom || '';
+            const to = button.dataset.relTo || '';
+            if (!from || !to) return;
+            const inp = panel?.querySelector(`input[data-rel="inlineInput"][data-rel-from="${from}"][data-rel-to="${to}"]`)
+                || panel?.querySelector('input[data-rel="inlineInput"]');
+            const label = String(inp?.value ?? '').trim();
+            if (!label) throw new Error('关系说明不能为空');
+            if (typeof actions?.upsertRelation !== 'function') throw new Error('当前版本暂不支持编辑人物关系');
+            const res = await actions.upsertRelation(from, to, label);
+            if (res?.ok === false) throw new Error('保存关系失败');
+            relEditingKey = '';
+            setNotice('✓ 已更新人物关系', 'ok');
+            refreshMemoryPanel();
+            return;
+        }
+        if (action === 'startRelReverseAdd') {
+            const from = button.dataset.relFrom || '';
+            const to = button.dataset.relTo || '';
+            if (!from || !to) return;
+            relEditingKey = '';
+            relReverseAddingKey = `${from}\u0000${to}`;
+            renderRelationsTab(panel, actions?.getState?.());
+            return;
+        }
+        if (action === 'cancelRelReverseAdd') {
+            relReverseAddingKey = '';
+            renderRelationsTab(panel, actions?.getState?.());
+            return;
+        }
+        if (action === 'saveRelReverseAdd') {
+            const from = button.dataset.relFrom || '';
+            const to = button.dataset.relTo || '';
+            if (!from || !to) return;
+            const inp = panel?.querySelector(`input[data-rel="reverseInput"][data-rel-from="${from}"][data-rel-to="${to}"]`)
+                || panel?.querySelector('input[data-rel="reverseInput"]');
+            const label = String(inp?.value ?? '').trim();
+            if (!label) throw new Error('请输入反向关系说明');
+            if (typeof actions?.upsertRelation !== 'function') throw new Error('当前版本暂不支持编辑人物关系');
+            const res = await actions.upsertRelation(from, to, label);
+            if (res?.ok === false) throw new Error('保存反向关系失败');
+            relReverseAddingKey = '';
+            setNotice('✓ 已补写反向关系', 'ok');
+            refreshMemoryPanel();
+            return;
+        }
+        if (action === 'deleteRel') {
+            const from = button.dataset.relFrom || '';
+            const to = button.dataset.relTo || '';
+            if (!from || !to || typeof actions?.deleteRelation !== 'function') return;
+            const res = await actions.deleteRelation(from, to);
+            if (res?.ok === false) throw new Error('删除关系失败');
+            relEditingKey = '';
+            setNotice('✓ 已删除该条关系', 'ok');
+            refreshMemoryPanel();
+            return;
+        }
+        if (action === 'clearRelOverride') {
+            const from = button.dataset.relFrom || '';
+            const to = button.dataset.relTo || '';
+            if (!from || !to || typeof actions?.clearRelationOverride !== 'function') return;
+            await actions.clearRelationOverride(from, to);
+            setNotice('✓ 已恢复剧情自动关系', 'ok');
+            refreshMemoryPanel();
+            return;
+        }
+        if (action === 'loadMoreRels') {
+            relRenderLimit += REL_PAGE_SIZE;
+            renderRelationsTab(panel, actions?.getState?.());
+            return;
+        }
+        if (action === 'showAllRels') {
+            relRenderLimit = Infinity;
+            renderRelationsTab(panel, actions?.getState?.());
+            return;
+        }
         if (action === 'closePanel') {
             closeMemoryPanelPopup();
             return;
@@ -2598,12 +3393,46 @@ function bindPanel() {
             saveNpcMetaFromPanel()
                 .then(() => refreshMemoryPanel())
                 .catch(err => setNotice(err?.message || String(err), 'error', 0));
+            return;
+        }
+        if (event.target.matches('[data-panel-inline-input]')) {
+            if (event.key === 'Escape') {
+                event.preventDefault();
+                panelInlineStatus = null;
+                renderWorkbench(actions?.getState?.(), { listOnly: false });
+            } else if (event.key === 'Enter') {
+                event.preventDefault();
+                const saveBtn = panel.querySelector('[data-action="savePanelInlineStatus"]');
+                if (saveBtn) saveBtn.click();
+            }
+            return;
+        }
+        if (event.target.matches('[data-rel="inlineInput"], [data-rel="reverseInput"]')) {
+            if (event.key === 'Escape') {
+                event.preventDefault();
+                relEditingKey = '';
+                relReverseAddingKey = '';
+                renderRelationsTab(panel, actions?.getState?.());
+            } else if (event.key === 'Enter') {
+                event.preventDefault();
+                const btnSel = event.target.matches('[data-rel="reverseInput"]')
+                    ? '[data-action="saveRelReverseAdd"]'
+                    : '[data-action="saveRelInlineEdit"]';
+                const saveBtn = panel.querySelector(btnSel);
+                if (saveBtn) saveBtn.click();
+            }
         }
     });
 
     panel.addEventListener('change', async event => {
         const target = event.target;
     const panel = root();
+        if (target.matches('[data-rel="focusNpc"]')) {
+            relFocusNpcId = target.value || '';
+            relRenderLimit = REL_PAGE_SIZE;
+            renderRelationsTab(panel, actions?.getState?.());
+            return;
+        }
         if (target.matches('[data-wb="npcSelect"]')) {
             selectedNpcId = target.value;
             editingFactId = '';
@@ -2713,6 +3542,12 @@ function bindPanel() {
     panel.addEventListener('input', event => {
         const target = event.target;
         const panel = root();
+        if (target.matches('[data-rel="search"]')) {
+            relSearchQuery = target.value || '';
+            relRenderLimit = REL_PAGE_SIZE;
+            renderRelationsTab(panel, actions?.getState?.());
+            return;
+        }
         if (target.matches('[data-wb="npcSearch"]')) {
             npcSearchQuery = target.value || '';
             panel?.querySelectorAll('[data-wb="npcSearch"]').forEach(el => {
@@ -3086,6 +3921,7 @@ export function refreshMemoryPanel() {
     }
 
     renderWorkbench(state);
+    renderRelationsTab(panel, state);
     switchTab(activeTab);
 }
 
@@ -3110,6 +3946,7 @@ export function openMemoryCenter(initialTab = 'memories', options = {}) {
     if (!actions?.getState) return false;
     activeTab = VALID_TABS.has(initialTab) ? initialTab : 'memories';
     const targetNpcId = typeof options?.npcId === 'string' && options.npcId.trim() ? options.npcId.trim() : '';
+    const focusNpcId = typeof options?.focusNpcId === 'string' && options.focusNpcId.trim() ? options.focusNpcId.trim() : '';
     if (isOpen()) {
         activePopup = popup;
         if (targetNpcId) {
@@ -3119,6 +3956,11 @@ export function openMemoryCenter(initialTab = 'memories', options = {}) {
             factRenderLimit = FACT_PAGE_SIZE;
             coreRenderLimit = CORE_PAGE_SIZE;
             lastFeedFilterKey = '';
+        }
+        if (focusNpcId) {
+            relFocusNpcId = focusNpcId;
+            relScope = 'all';
+            relRenderLimit = REL_PAGE_SIZE;
         }
         mobileHeaderCollapsed = getSavedMobileHeaderCollapsed();
         switchTab(activeTab);
@@ -3134,7 +3976,18 @@ export function openMemoryCenter(initialTab = 'memories', options = {}) {
     apiDirty = { summary: false, vector: false };
     pendingMetaSave = null;
     mobileHeaderCollapsed = getSavedMobileHeaderCollapsed();
+    panelStatusCollapsed = getSavedBoolFlag(STORAGE_KEY_STATUS_COLLAPSED, false);
+    panelRelCollapsed = getSavedBoolFlag(STORAGE_KEY_REL_COLLAPSED, true);
+    panelBatchEditingNpcId = '';
+    panelInlineStatus = null;
     selectedNpcId = targetNpcId;
+    relScope = focusNpcId ? 'all' : 'present';
+    relFocusNpcId = focusNpcId;
+    relSearchQuery = '';
+    relRenderLimit = REL_PAGE_SIZE;
+    relAddOpen = false;
+    relEditingKey = '';
+    relReverseAddingKey = '';
     npcSearchQuery = '';
     npcSortMode = 'active';
     memorySearchQuery = '';
