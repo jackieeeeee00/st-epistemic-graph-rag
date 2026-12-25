@@ -184,7 +184,11 @@ function remapRefArray(arr, remapFn) {
     return out;
 }
 
-export const STATUS_FIELDS = ['location', 'state', 'mood', 'outfit', 'goal'];
+export const STATUS_FIELDS = ['location', 'state', 'mood', 'outfit', 'goal', 'items', 'personality'];
+
+export function statusFieldMaxLen(field) {
+    return (field === 'items' || field === 'personality') ? 120 : 60;
+}
 
 function cloneStatusOverrideFieldMap(fieldMap) {
     const out = {};
@@ -195,7 +199,7 @@ function cloneStatusOverrideFieldMap(fieldMap) {
         if (typeof ov.value !== 'string') continue;
         const floor = Number.isFinite(Number(ov.floor)) ? Math.max(0, Math.floor(Number(ov.floor))) : 0;
         out[field] = {
-            value: ov.value.trim().slice(0, 60),
+            value: ov.value.trim().slice(0, statusFieldMaxLen(field)),
             floor
         };
     }
@@ -263,7 +267,7 @@ function remapEventRecord(ev, remapFn) {
                 for (const f of STATUS_FIELDS) {
                     if (typeof fields[f] === 'string') {
                         if (!nextStatus[cleanKey]) nextStatus[cleanKey] = {};
-                        nextStatus[cleanKey][f] = fields[f].trim().slice(0, 60);
+                        nextStatus[cleanKey][f] = fields[f].trim().slice(0, statusFieldMaxLen(f));
                     }
                 }
             }
@@ -863,6 +867,15 @@ export class LongTermEpistemicGraph {
             fact.isSecret = Boolean(safePatch.isSecret);
         }
 
+        if (Object.prototype.hasOwnProperty.call(safePatch, 'timestamp') && typeof safePatch.timestamp === 'string') {
+            const nextTime = normalizeStoryTime(safePatch.timestamp) || safePatch.timestamp.trim();
+            if (nextTime) fact.timestamp = nextTime;
+        }
+
+        if (Object.prototype.hasOwnProperty.call(safePatch, 'location') && typeof safePatch.location === 'string') {
+            fact.location = safePatch.location.trim();
+        }
+
         let distortedChanged = false;
         if (
             typeof safePatch.npcId === 'string' &&
@@ -930,13 +943,77 @@ export class LongTermEpistemicGraph {
             }
         }
 
+        let knowersResult = null;
+        if (Array.isArray(safePatch.knowers)) {
+            knowersResult = this.updateFactKnowers(targetFactId, safePatch.knowers);
+        }
+
         this.rebuildDerivedIndexes();
         return {
             ok: true,
             fact,
             contentChanged,
             distortedChanged,
-            parentUpdated
+            parentUpdated,
+            ...(knowersResult ? { knowers: knowersResult.knowers } : {})
+        };
+    }
+
+    /**
+     * 直接增删修改单条记忆的知情人列表（knowers）
+     */
+    updateFactKnowers(factId, nextKnowerIds = []) {
+        const fact = this.facts.get(factId) || this.resolveFactRef(factId);
+        if (!fact) return null;
+        const targetFactId = fact.id;
+
+        const rawList = Array.isArray(nextKnowerIds) ? nextKnowerIds : [];
+        const nextSet = new Set();
+        for (const raw of rawList) {
+            if (typeof raw !== 'string') continue;
+            const trimmed = raw.trim();
+            if (!trimmed) continue;
+            const resolved = this.ensureNpc(this.resolveNpcId(trimmed));
+            if (resolved) nextSet.add(resolved);
+        }
+
+        const removed = [];
+        for (const [npcId, npcEdges] of this.knowledgeEdges) {
+            if (npcEdges.has(targetFactId) && !nextSet.has(npcId)) {
+                npcEdges.delete(targetFactId);
+                removed.push(npcId);
+            }
+        }
+
+        const added = [];
+        const learnedAtMsg = Number.isFinite(fact.messageId) ? fact.messageId : 0;
+        for (const npcId of nextSet) {
+            this.ensureNpc(npcId);
+            const npcEdges = this.knowledgeEdges.get(npcId);
+            if (!npcEdges.has(targetFactId)) {
+                npcEdges.set(targetFactId, {
+                    factId: targetFactId,
+                    sourceType: 'ACTOR',
+                    sourceNpc: null,
+                    learnedAtMsg,
+                    confidence: 1.0,
+                    distortedContent: null
+                });
+                added.push(npcId);
+            }
+        }
+
+        if (nextSet.size > 0 && fact.narratorBackground === true) {
+            fact.narratorBackground = false;
+        }
+        delete fact._termsCache;
+
+        this.rebuildDerivedIndexes();
+        return {
+            factId: targetFactId,
+            knowers: [...nextSet],
+            added,
+            removed
         };
     }
 
@@ -1241,7 +1318,7 @@ export class LongTermEpistemicGraph {
                 const existingFloor = existingOv && Number.isFinite(Number(existingOv.floor)) ? Number(existingOv.floor) : -Infinity;
                 if (!existingOv || srcFloor > existingFloor) {
                     targetFieldMap[field] = {
-                        value: srcOv.value.trim().slice(0, 60),
+                        value: srcOv.value.trim().slice(0, statusFieldMaxLen(field)),
                         floor: srcFloor
                     };
                 }
@@ -1324,6 +1401,215 @@ export class LongTermEpistemicGraph {
         this.rebuildDerivedIndexes();
 
         return { ok: true, ...plan };
+    }
+
+    /**
+     * 彻底删除角色节点并清理所有悬空引用；
+     * 共同记忆完好保留给其他角色，独有记忆默认转为无持有人事实并标记为旁白背景板（preserveFactsAsBackground: true）。
+     */
+    deleteNpc(npcId, { preserveFactsAsBackground = true } = {}) {
+        const resolvedId = this.resolveNpcId(npcId);
+        if (typeof resolvedId !== 'string' || !resolvedId.trim() || !this.npcs.has(resolvedId)) {
+            return null;
+        }
+        const targetNpc = this.npcs.get(resolvedId);
+        const sourceKeys = new Set(
+            [resolvedId, targetNpc?.name, ...(Array.isArray(targetNpc?.aliases) ? targetNpc.aliases : [])]
+                .filter(v => typeof v === 'string' && v.trim())
+                .map(v => v.trim().toLowerCase())
+        );
+        const isTargetRef = (v) => typeof v === 'string' && v.trim() !== '' && sourceKeys.has(v.trim().toLowerCase());
+
+        let preservedSharedFacts = 0;
+        let convertedBackgroundFacts = 0;
+        let removedEdges = 0;
+        const exclusiveFactIds = [];
+
+        const npcEdges = this.knowledgeEdges.get(resolvedId);
+        if (npcEdges) {
+            for (const factId of npcEdges.keys()) {
+                removedEdges++;
+                let hasOtherHolder = false;
+                for (const [otherId, otherEdges] of this.knowledgeEdges) {
+                    if (otherId === resolvedId || this.archivedNpcs.has(otherId)) continue;
+                    if (otherEdges && otherEdges.has(factId)) {
+                        hasOtherHolder = true;
+                        break;
+                    }
+                }
+                if (hasOtherHolder) {
+                    preservedSharedFacts++;
+                } else {
+                    convertedBackgroundFacts++;
+                    exclusiveFactIds.push(factId);
+                }
+            }
+        }
+
+        // 1. 删除角色节点、归档标记与知识边
+        this.npcs.delete(resolvedId);
+        this.archivedNpcs.delete(resolvedId);
+        this.knowledgeEdges.delete(resolvedId);
+
+        // 2. 清理其他角色知识边中对该角色的 sourceNpc 引用
+        for (const [otherId, otherEdges] of this.knowledgeEdges) {
+            if (!otherEdges) continue;
+            for (const [fid, edge] of otherEdges) {
+                if (!edge || typeof edge !== 'object') continue;
+                let changed = false;
+                const nextEdge = { ...edge };
+                if (isTargetRef(nextEdge.sourceNpc)) {
+                    nextEdge.sourceNpc = null;
+                    changed = true;
+                }
+                if (nextEdge.conflictRumor && typeof nextEdge.conflictRumor === 'object' && isTargetRef(nextEdge.conflictRumor.sourceNpc)) {
+                    nextEdge.conflictRumor = { ...nextEdge.conflictRumor, sourceNpc: null };
+                    changed = true;
+                }
+                if (changed) otherEdges.set(fid, nextEdge);
+            }
+        }
+
+        // 3. 清理手工状态覆写表 statusOverrides
+        for (const key of [...this.statusOverrides.keys()]) {
+            if (isTargetRef(key)) {
+                this.statusOverrides.delete(key);
+            }
+        }
+
+        // 4. 清理楼层在场记录 messagePresence
+        for (const presentSet of this.messagePresence.values()) {
+            if (!presentSet) continue;
+            for (const id of [...presentSet]) {
+                if (isTargetRef(id)) presentSet.delete(id);
+            }
+        }
+
+        // 5. 清理事件中的参与者与状态/关系引用（绝不删除事件本身）
+        for (const [evId, ev] of this.events) {
+            if (!ev || typeof ev !== 'object') continue;
+            let changed = false;
+            const nextEv = { ...ev };
+            for (const arrKey of ['participants', 'earlierParticipants', 'earlierPresent', 'userMsgPresent']) {
+                if (Array.isArray(nextEv[arrKey]) && nextEv[arrKey].some(isTargetRef)) {
+                    nextEv[arrKey] = nextEv[arrKey].filter(id => !isTargetRef(id));
+                    changed = true;
+                }
+            }
+            if (nextEv.worldbookSeed && typeof nextEv.worldbookSeed === 'object') {
+                const ws = { ...nextEv.worldbookSeed };
+                let wsChanged = false;
+                if (isTargetRef(ws.subject)) {
+                    delete ws.subject;
+                    wsChanged = true;
+                }
+                if (Array.isArray(ws.knowers) && ws.knowers.some(isTargetRef)) {
+                    ws.knowers = ws.knowers.filter(id => !isTargetRef(id));
+                    wsChanged = true;
+                }
+                if (wsChanged) {
+                    nextEv.worldbookSeed = ws;
+                    changed = true;
+                }
+            }
+            if (nextEv.statusDelta && typeof nextEv.statusDelta === 'object') {
+                const nextStatus = {};
+                let stChanged = false;
+                for (const [k, v] of Object.entries(nextEv.statusDelta)) {
+                    if (isTargetRef(k)) {
+                        stChanged = true;
+                    } else {
+                        nextStatus[k] = v;
+                    }
+                }
+                if (stChanged) {
+                    if (Object.keys(nextStatus).length > 0) {
+                        nextEv.statusDelta = nextStatus;
+                    } else {
+                        delete nextEv.statusDelta;
+                    }
+                    changed = true;
+                }
+            }
+            if (Array.isArray(nextEv.relationDelta) && nextEv.relationDelta.some(r => r && (isTargetRef(r.from) || isTargetRef(r.to)))) {
+                const nextRels = nextEv.relationDelta.filter(r => r && !isTargetRef(r.from) && !isTargetRef(r.to));
+                if (nextRels.length > 0) {
+                    nextEv.relationDelta = nextRels;
+                } else {
+                    delete nextEv.relationDelta;
+                }
+                changed = true;
+            }
+            if (changed) this.events.set(evId, nextEv);
+        }
+
+        // 6. 清理历史 swipe 分支快照中的悬空引用
+        for (const [floor, branchMap] of this.swipeBranches) {
+            const nextBranchMap = new Map();
+            for (const [swipeId, snap] of branchMap) {
+                const nextEvents = Array.isArray(snap.events)
+                    ? snap.events.map(([evId, ev]) => {
+                        if (!ev || typeof ev !== 'object') return [evId, ev];
+                        const nextEv = { ...ev };
+                        for (const arrKey of ['participants', 'earlierParticipants', 'earlierPresent', 'userMsgPresent']) {
+                            if (Array.isArray(nextEv[arrKey])) {
+                                nextEv[arrKey] = nextEv[arrKey].filter(id => !isTargetRef(id));
+                            }
+                        }
+                        if (nextEv.statusDelta && typeof nextEv.statusDelta === 'object') {
+                            const nextStatus = {};
+                            for (const [k, v] of Object.entries(nextEv.statusDelta)) {
+                                if (!isTargetRef(k)) nextStatus[k] = v;
+                            }
+                            if (Object.keys(nextStatus).length > 0) nextEv.statusDelta = nextStatus;
+                            else delete nextEv.statusDelta;
+                        }
+                        if (Array.isArray(nextEv.relationDelta)) {
+                            const nextRels = nextEv.relationDelta.filter(r => r && !isTargetRef(r.from) && !isTargetRef(r.to));
+                            if (nextRels.length > 0) nextEv.relationDelta = nextRels;
+                            else delete nextEv.relationDelta;
+                        }
+                        return [evId, nextEv];
+                    })
+                    : [];
+                const nextEdges = Array.isArray(snap.edges)
+                    ? snap.edges.filter(([nid]) => !isTargetRef(nid))
+                    : [];
+                const nextPresence = snap.presence
+                    ? new Set([...snap.presence].filter(id => !isTargetRef(id)))
+                    : null;
+                nextBranchMap.set(swipeId, {
+                    ...snap,
+                    events: nextEvents,
+                    edges: nextEdges,
+                    presence: nextPresence
+                });
+            }
+            this.swipeBranches.set(floor, nextBranchMap);
+        }
+
+        // 7. 独有事实：默认保留为旁白背景板；若明确传 preserveFactsAsBackground: false 则删除
+        if (preserveFactsAsBackground === false) {
+            for (const fid of exclusiveFactIds) {
+                this.removeFact(fid);
+            }
+        } else {
+            for (const fid of exclusiveFactIds) {
+                const fact = this.facts.get(fid);
+                if (fact) {
+                    fact.narratorBackground = true;
+                    delete fact._termsCache;
+                }
+            }
+        }
+
+        this.rebuildDerivedIndexes();
+        return {
+            deletedNpcId: resolvedId,
+            preservedSharedFacts,
+            convertedBackgroundFacts,
+            removedEdges
+        };
     }
 
     perspectiveFor(npcId) {
@@ -1469,7 +1755,7 @@ export class LongTermEpistemicGraph {
                         if (rawVal === null || rawVal === '') {
                             cleanVal = '';
                         } else if (typeof rawVal === 'string') {
-                            cleanVal = rawVal.trim().slice(0, 60);
+                            cleanVal = rawVal.trim().slice(0, statusFieldMaxLen(field));
                         } else {
                             continue;
                         }
@@ -1727,7 +2013,7 @@ export class LongTermEpistemicGraph {
         const effectiveFloor = (floor !== null && floor !== undefined && Number.isFinite(Number(floor)))
             ? Math.max(0, Math.floor(Number(floor)))
             : this._getMaxNonNegativeEventFloor();
-        const cleanValue = value == null ? '' : String(value).trim().slice(0, 60);
+        const cleanValue = value == null ? '' : String(value).trim().slice(0, statusFieldMaxLen(field));
 
         const existing = this.statusOverrides.get(resolvedNpc) || {};
         existing[field] = { value: cleanValue, floor: effectiveFloor };
@@ -1871,10 +2157,10 @@ export class LongTermEpistemicGraph {
 
         const ensureNpcState = (npcId) => {
             if (!statusByNpc.has(npcId)) {
-                statusByNpc.set(npcId, { location: '', state: '', mood: '', outfit: '', goal: '' });
+                statusByNpc.set(npcId, { location: '', state: '', mood: '', outfit: '', goal: '', items: '', personality: '' });
             }
             if (!fieldFloorByNpc.has(npcId)) {
-                fieldFloorByNpc.set(npcId, { location: -1, state: -1, mood: -1, outfit: -1, goal: -1 });
+                fieldFloorByNpc.set(npcId, { location: -1, state: -1, mood: -1, outfit: -1, goal: -1, items: -1, personality: -1 });
             }
         };
 
@@ -2040,6 +2326,8 @@ export class LongTermEpistemicGraph {
                 mood: st.mood || '',
                 outfit: st.outfit || '',
                 goal: st.goal || '',
+                items: st.items || '',
+                personality: st.personality || '',
                 overriddenFields,
                 coreFacts: npcCoreFacts,
                 lastSeenFloor: lastSeenByNpc.has(npcId) ? lastSeenByNpc.get(npcId) : null
@@ -2088,7 +2376,7 @@ export class LongTermEpistemicGraph {
             }
             const pName = pNameInput || (matchedProtagonistId !== '__USER__' ? matchedProtagonistId : '主角');
 
-            const st = { location: '', state: '', mood: '', outfit: '', goal: '' };
+            const st = { location: '', state: '', mood: '', outfit: '', goal: '', items: '', personality: '' };
             const overriddenFieldsSet = new Set();
 
             for (const field of STATUS_FIELDS) {
@@ -2168,7 +2456,7 @@ export class LongTermEpistemicGraph {
             }
 
             const hasStatusData = Boolean(
-                (st.location && !locationInherited) || st.state || st.mood || st.outfit || st.goal || overriddenFields.length > 0
+                (st.location && !locationInherited) || st.state || st.mood || st.outfit || st.goal || st.items || st.personality || overriddenFields.length > 0
             );
 
             let relationCount = 0;
@@ -2216,6 +2504,8 @@ export class LongTermEpistemicGraph {
                 mood: st.mood || '',
                 outfit: st.outfit || '',
                 goal: st.goal || '',
+                items: st.items || '',
+                personality: st.personality || '',
                 overriddenFields,
                 coreFacts: protagonistCoreFacts,
                 hasStatusData,

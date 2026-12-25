@@ -9,13 +9,14 @@ import {
 } from '../../../../script.js';
 import { GraphStorage } from './db_store.js';
 import { EmbeddingService } from './embedding_service.js';
-import { LongTermEpistemicGraph } from './long_term_graph_rag.js';
+import { LongTermEpistemicGraph, STATUS_FIELDS } from './long_term_graph_rag.js';
 import { importGraphJson as importGraphJsonImpl, exportGraphJson as exportGraphJsonImpl, buildExportFilename } from './graph_io.js';
 import {
     summaryBook,
     planSources,
     nextBatch,
     decodeBatch,
+    isBackfillItemUsable,
     updateCoverage,
     extractionRules,
     buildBackfillExtractionRules,
@@ -34,10 +35,11 @@ import {
     formatEmptySmartBackfillMessage,
     estimateTokens,
     estimateBatchTokens,
-    resolveBackfillBudget
+    resolveBackfillBudget,
+    computeBackfillResponseLength
 } from './backfill.js';
 import { mountMemoryWand, refreshMemoryPanel, openMemoryCenter, toggleMemoryCenter, isOpen as isMemoryCenterOpen } from './memory_panel.js';
-import { generateSummary, normalizeProviderConfig, setSessionApiKey, getSavedApiKeyState, testProviderApi, fetchProviderModels, detectTransAmKernel, isTransAmPluginToolDisabled, buildBackfillSystemPrompt, detectProviderModelInfo } from './provider_api.js';
+import { generateSummary, normalizeProviderConfig, setSessionApiKey, getSavedApiKeyState, testProviderApi, fetchProviderModels, detectTransAmKernel, isTransAmPluginToolDisabled, supportsHaroMemoryTakeover, buildBackfillSystemPrompt, detectProviderModelInfo } from './provider_api.js';
 import { ensureDisplayHideRegex } from './display_regex.js';
 import { createHaroFab } from './haro_fab.js';
 import { createStatusBarController } from './status_bar.js';
@@ -97,6 +99,7 @@ const defaultSettings = {
     isolationMode: 'cache_friendly',
     steppedWindow: true,
     maxPromptChars: 3200,
+    maxUncoveredOldFloors: 24,
     hideUnresolvedLedger: false,
     autoSeed: false,
     debugLog: false,
@@ -131,6 +134,7 @@ let backfillJob = null;
 let lastBackfillDiagnostics = null;
 let memoryProgress = '可开始或继续当前聊天的回填';
 let lastProbeStatus = 'idle';
+let lastOverflowGuardInfo = null;
 const probedChatIds = new Set();
 const floorSwipeMap = new Map();
 let lastChatFloorStamps = [];
@@ -257,6 +261,208 @@ function log(...args) {
     if (getSettings().debugLog) console.log(MODULE, ...args);
 }
 
+export const OOC_FLOOR_META_KEY = 'epistemic_graph_ooc';
+const activeOocGenerationChats = new Set();
+
+function checkPresetOocReviewEnabled(preset) {
+    if (!preset || typeof preset !== 'object') return null;
+    if (Array.isArray(preset.prompt_order)) {
+        const globalEntry = preset.prompt_order.find(e => e && (e.character_id === 100001 || String(e.character_id) === '100001') && Array.isArray(e.order));
+        const orderedEntries = globalEntry ? [globalEntry, ...preset.prompt_order.filter(e => e !== globalEntry)] : preset.prompt_order;
+        for (const entry of orderedEntries) {
+            if (!entry || !Array.isArray(entry.order)) continue;
+            const hit = entry.order.find(item => item && item.identifier === 'ta-ooc-review');
+            if (hit) {
+                return hit.enabled === true;
+            }
+        }
+    }
+    if (Array.isArray(preset.prompts)) {
+        const p = preset.prompts.find(item => item && item.identifier === 'ta-ooc-review');
+        if (p) {
+            return p.enabled === true;
+        }
+    }
+    return null;
+}
+
+export function isTransAmOocReviewActive(context = getContext(), env = globalThis) {
+    try {
+        const candidates = [];
+        if (context?.chatCompletionSettings && typeof context.chatCompletionSettings === 'object') {
+            candidates.push(context.chatCompletionSettings);
+        }
+        if (env?.oai_settings && typeof env.oai_settings === 'object') {
+            candidates.push(env.oai_settings);
+        }
+        const presetManager = typeof context?.getPresetManager === 'function'
+            ? context.getPresetManager('openai')
+            : null;
+        if (presetManager && typeof presetManager.getCompletionPresetByName === 'function') {
+            const selectedName = typeof presetManager.getSelectedPresetName === 'function'
+                ? presetManager.getSelectedPresetName()
+                : undefined;
+            const presetObj = selectedName !== undefined
+                ? presetManager.getCompletionPresetByName(selectedName)
+                : presetManager.getCompletionPresetByName();
+            if (presetObj && typeof presetObj === 'object') {
+                candidates.push(presetObj);
+            }
+        }
+        for (const cand of candidates) {
+            const verdict = checkPresetOocReviewEnabled(cand);
+            if (verdict !== null) return verdict;
+        }
+        if (env?.document && typeof env.document.querySelector === 'function') {
+            const btn = env.document.querySelector('[data-ta-mini-ooc]');
+            if (btn && typeof btn.getAttribute === 'function') {
+                return btn.getAttribute('aria-pressed') === 'true';
+            }
+        }
+    } catch { /* ignore */ }
+    return false;
+}
+
+function buildOocRetconProtocolPrompt() {
+    return `[TRANS-AM 拷打模式联动 · 记忆图谱只读核对与修订协议]
+当前处于 OOC 拷打/讨论模式：
+1. 上文记忆参考中的每条事实均附带短编号（如 [id=f12]），可用于核对既有剧情事实、知情者与状态。
+2. 纯讨论、分析、挑错或提出修改建议阶段，**禁止输出任何标签**（严禁输出任何记忆建图标签或 <ta_graph_retcon>），绝不将 OOC 讨论记入角色记忆。
+3. **仅当用户明确确认要删除或修改某条既有剧情/设定时**，在回复末尾附带修订标签（各字段均可选，仅包含用户已确认的改动）：
+<ta_graph_retcon>{"delete":["f12"],"update":[{"id":"f15","content":"..."}],"status":{"角色名":{"location":"...","state":"..."}},"relations":[{"from":"角色A","to":"角色B","label":"..."}]}</ta_graph_retcon>`;
+}
+
+export function parseAndApplyGraphRetcon(messageText, messageId, targetGraph = graph, options = {}) {
+    const emptyResult = { applied: false, deletedCount: 0, updatedCount: 0, statusUpdated: false, relationsUpdated: false };
+    if (!messageText || typeof messageText !== 'string' || !targetGraph) return emptyResult;
+
+    const cleanedText = messageText.replace(/<(thinking|think|thought|ta_plan)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '');
+    const retconRegex = /<ta_graph_retcon\b[^>]*>([\s\S]*?)<\/ta_graph_retcon\s*>/gi;
+    let lastMatch = null;
+    let match;
+    while ((match = retconRegex.exec(cleanedText)) !== null) {
+        lastMatch = match;
+    }
+    if (!lastMatch) return emptyResult;
+
+    let payload = null;
+    try {
+        payload = extractLastJsonPayload(lastMatch[1]);
+    } catch (err) {
+        console.error(MODULE, '解析 <ta_graph_retcon> 失败:', err);
+        return emptyResult;
+    }
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+        return emptyResult;
+    }
+
+    const shortIdMap = new Map();
+    if (targetGraph.facts instanceof Map) {
+        for (const fact of targetGraph.facts.values()) {
+            if (fact?.shortId && fact?.id) {
+                shortIdMap.set(fact.shortId, fact.id);
+            }
+        }
+    }
+    const resolveRealFactId = (rawId) => {
+        if (typeof rawId !== 'string' && typeof rawId !== 'number') return '';
+        const key = String(rawId).trim();
+        if (!key) return '';
+        if (shortIdMap.has(key)) return shortIdMap.get(key);
+        const resolved = typeof targetGraph.resolveFactRef === 'function' ? targetGraph.resolveFactRef(key) : null;
+        return resolved?.id || key;
+    };
+
+    let deletedCount = 0;
+    let updatedCount = 0;
+    let statusUpdated = false;
+    let relationsUpdated = false;
+
+    if (Array.isArray(payload.delete)) {
+        for (const rawId of payload.delete) {
+            const realId = resolveRealFactId(rawId);
+            if (realId && typeof targetGraph.removeFact === 'function' && targetGraph.removeFact(realId)) {
+                deletedCount++;
+            }
+        }
+    }
+
+    if (Array.isArray(payload.update)) {
+        for (const item of payload.update) {
+            if (!item || typeof item !== 'object') continue;
+            const realId = resolveRealFactId(item.id);
+            if (!realId || typeof targetGraph.updateFact !== 'function') continue;
+            const patch = {};
+            for (const key of ['content', 'timestamp', 'location', 'isSecret', 'isCore', 'keywords']) {
+                if (Object.prototype.hasOwnProperty.call(item, key) && item[key] !== undefined) {
+                    patch[key] = item[key];
+                }
+            }
+            if (Object.keys(patch).length === 0) continue;
+            const res = targetGraph.updateFact(realId, patch);
+            if (res?.ok) {
+                updatedCount++;
+            }
+        }
+    }
+
+    if (payload.status && typeof payload.status === 'object' && !Array.isArray(payload.status)) {
+        const floor = Number.isFinite(Number(messageId)) ? Math.max(0, Math.floor(Number(messageId))) : null;
+        for (const [rawNpc, fields] of Object.entries(payload.status)) {
+            if (!fields || typeof fields !== 'object' || Array.isArray(fields)) continue;
+            const resolvedNpc = typeof targetGraph.resolveNpcId === 'function' ? targetGraph.resolveNpcId(rawNpc) : rawNpc;
+            if (!resolvedNpc || !targetGraph.npcs?.has(resolvedNpc)) continue;
+            const retconStatusFields = typeof STATUS_FIELDS !== 'undefined'
+                ? STATUS_FIELDS
+                : ['location', 'state', 'mood', 'outfit', 'goal', 'items', 'personality'];
+            for (const field of retconStatusFields) {
+                if (Object.prototype.hasOwnProperty.call(fields, field) && typeof fields[field] === 'string') {
+                    if (typeof targetGraph.setManualStatusOverride === 'function') {
+                        const res = targetGraph.setManualStatusOverride(resolvedNpc, field, fields[field], floor);
+                        if (res?.ok) statusUpdated = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if (Array.isArray(payload.relations) && payload.relations.length > 0 && targetGraph.events instanceof Map) {
+        const validRelations = [];
+        for (const rel of payload.relations) {
+            if (!rel || typeof rel !== 'object') continue;
+            const rawFrom = typeof rel.from === 'string' ? rel.from.trim() : '';
+            const rawTo = typeof rel.to === 'string' ? rel.to.trim() : '';
+            if (!rawFrom || !rawTo) continue;
+            const from = typeof targetGraph.resolveNpcId === 'function' ? targetGraph.resolveNpcId(rawFrom) : rawFrom;
+            const to = typeof targetGraph.resolveNpcId === 'function' ? targetGraph.resolveNpcId(rawTo) : rawTo;
+            if (!from || !to || from === to) continue;
+            if (!targetGraph.npcs?.has(from) && !targetGraph.npcs?.has(to)) continue;
+            const label = rel.label == null ? '' : String(rel.label).trim().slice(0, 60);
+            validRelations.push({ from, to, label });
+        }
+        if (validRelations.length > 0) {
+            const numericFloor = Number.isFinite(Number(messageId)) ? Math.max(0, Math.floor(Number(messageId))) : 0;
+            let retconEvId = `evt_retcon_${numericFloor}`;
+            while (targetGraph.events.has(retconEvId)) {
+                retconEvId += '_r';
+            }
+            targetGraph.events.set(retconEvId, {
+                id: retconEvId,
+                messageId: numericFloor,
+                timestamp: `第${numericFloor}楼`,
+                location: '',
+                participants: [],
+                summary: '',
+                relationDelta: validRelations
+            });
+            relationsUpdated = true;
+        }
+    }
+
+    const applied = deletedCount > 0 || updatedCount > 0 || statusUpdated || relationsUpdated;
+    return { applied, deletedCount, updatedCount, statusUpdated, relationsUpdated };
+}
+
 function toast(msg, level = 'info') {
     try {
         if (typeof toastr !== 'undefined' && toastr[level]) {
@@ -286,6 +492,12 @@ function resolveSummaryTimeoutMs(settings) {
     return sec === 0 ? 0 : sec * 1000;
 }
 
+function normalizeMaxUncoveredOldFloors(val) {
+    const num = Number(val);
+    if (!Number.isFinite(num)) return 24;
+    return Math.max(0, Math.min(200, Math.floor(num)));
+}
+
 function getSettings() {
     if (!extension_settings[EXTENSION_NAME]) extension_settings[EXTENSION_NAME] = { ...defaultSettings };
     for (const k of Object.keys(defaultSettings)) {
@@ -295,6 +507,7 @@ function getSettings() {
     }
     extension_settings[EXTENSION_NAME].backfillBatchTokens = normalizeBackfillBatchTokens(extension_settings[EXTENSION_NAME].backfillBatchTokens);
     extension_settings[EXTENSION_NAME].summaryTimeoutSec = normalizeSummaryTimeoutSec(extension_settings[EXTENSION_NAME].summaryTimeoutSec);
+    extension_settings[EXTENSION_NAME].maxUncoveredOldFloors = normalizeMaxUncoveredOldFloors(extension_settings[EXTENSION_NAME].maxUncoveredOldFloors);
     return extension_settings[EXTENSION_NAME];
 }
 
@@ -978,7 +1191,7 @@ function buildCleanQuery(chat, floors, npc, isSceneMode = false, storyFilter = n
     const lines = [];
     const filter = storyFilter || currentStoryFilter();
     for (let i = chat.length - 1; i >= 0 && lines.length < 2; i--) {
-        if (chat[i]?.is_system) continue;
+        if (chat[i]?.is_system || chat[i]?.extra?.[OOC_FLOOR_META_KEY] === true) continue;
         if (!isSceneMode && npc && isKnownAbsent(npc, floors[i])) continue;
         const resolved = extractQueryFloorText(chat[i], filter);
         const cleaned = resolved.text;
@@ -996,7 +1209,7 @@ export function buildStructuredQuery(chat, floors, npc, isSceneMode = false, sto
     let contextQuery = '';
     for (let i = chat.length - 1; i >= 0; i--) {
         const m = chat[i];
-        if (!m || m.is_system) continue;
+        if (!m || m.is_system || m.extra?.[OOC_FLOOR_META_KEY] === true) continue;
         const floor = Array.isArray(floors) ? floors[i] : i;
         if (!isSceneMode && npc && isKnownAbsent(npc, floor)) continue;
         if (m.is_user && !userQuery) {
@@ -1046,6 +1259,80 @@ export function computeVisibleFullFloors(chat, precomputedFloors, rawChat, cutof
         visibleFullFloors.add(floorIdx);
     }
     return visibleFullFloors;
+}
+
+export function pruneUncoveredOverflowFloors(chat, precomputedFloors, rawChat, cutoff, targetGraph, maxUncoveredOldFloors = 24) {
+    const limit = Number.isFinite(Number(maxUncoveredOldFloors)) ? Math.max(0, Math.floor(Number(maxUncoveredOldFloors))) : 24;
+    if (!Array.isArray(chat) || chat.length === 0 || !Number.isFinite(cutoff) || cutoff <= 0 || limit <= 0) {
+        return { prunedCount: 0, uncoveredTotal: 0 };
+    }
+    const scanEnd = Math.min(Math.floor(cutoff), chat.length);
+    const uncoveredIndices = [];
+    for (let i = 0; i < scanEnd; i++) {
+        const m = chat[i];
+        if (!m || m.is_system) continue;
+        const floorIdx = Array.isArray(precomputedFloors) ? precomputedFloors[i] : i;
+        if (targetGraph?.isCoveredFloor?.(floorIdx, m, rawChat)) continue;
+        uncoveredIndices.push(i);
+    }
+    const uncoveredTotal = uncoveredIndices.length;
+    if (uncoveredTotal <= limit) {
+        return { prunedCount: 0, uncoveredTotal };
+    }
+    const excessCount = uncoveredTotal - limit;
+    for (let k = excessCount - 1; k >= 0; k--) {
+        chat.splice(uncoveredIndices[k], 1);
+    }
+    return { prunedCount: excessCount, uncoveredTotal };
+}
+
+export function buildConsolidateTaskPrompt(group, { maxTotalChars = 2400, maxFactChars = 180 } = {}) {
+    const facts = Array.isArray(group?.facts) ? group.facts : [];
+    if (facts.length === 0) return '';
+    const budget = Math.max(80, Math.floor(Number(maxTotalChars) || 2400));
+    const factCap = Math.max(20, Math.floor(Number(maxFactChars) || 180));
+    const knowersStr = Array.isArray(group?.knowers) ? group.knowers.join('、') : '';
+    const timeRangeStr = group?.timeRangeLabel || '';
+    const header = `<ta_consolidate_task>\n[可选记忆整理] 以下已离开近期窗口的同场景同知情组事实可合并为 1 条 120~180 字大事件总览（请保留时间、地点、核心起因与结果；不要包含任何 ⭐ 核心记忆）。如本回合方便，请在 <ta_graph_delta> JSON 中额外附带：\n"consolidations": [{ "childIds": [...], "summary": "...", "timeRange": "...", "location": "..." }]\n待整理事实（知情者：${knowersStr} | 建议范围：${timeRangeStr}）：\n`;
+    const footer = `\n</ta_consolidate_task>`;
+
+    const lines = [];
+    let currentLen = header.length + footer.length;
+    for (let i = 0; i < facts.length; i++) {
+        const f = facts[i] || {};
+        const cleanBody = String(f.content || '').replace(/\s+/g, ' ').trim();
+        const clippedBody = cleanBody.length > factCap
+            ? `${cleanBody.slice(0, Math.max(1, factCap - 1))}…`
+            : cleanBody;
+        let line = `- id=${f.shortId || f.id} [第${f.messageId}楼]: ${clippedBody}`;
+        const sep = lines.length > 0 ? 1 : 0;
+        if (currentLen + sep + line.length > budget) {
+            if (lines.length < 2) {
+                const avail = budget - currentLen - sep;
+                if (avail > 1) {
+                    line = `${line.slice(0, avail - 1)}…`;
+                } else if (avail === 1) {
+                    line = '…';
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        lines.push(line);
+        currentLen += sep + line.length;
+    }
+
+    let out = `${header}${lines.join('\n')}${footer}`;
+    if (out.length > budget) {
+        const openTag = '<ta_consolidate_task>\n';
+        const closeTag = '\n</ta_consolidate_task>';
+        const innerBudget = Math.max(0, budget - openTag.length - closeTag.length);
+        const body = `${header.slice(openTag.length)}${lines.join('\n')}`.slice(0, innerBudget);
+        out = `${openTag}${body}${closeTag}`;
+    }
+    return out;
 }
 
 function resolveSceneNpcs(rawChat, followState = null) {
@@ -1135,6 +1422,19 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
     const topK = Number(s.topK) || 8;
     const maxPromptChars = Number(s.maxPromptChars) || 3200;
 
+    const isOocReview = isTransAmOocReviewActive(context);
+    if (isOocReview) {
+        activeOocGenerationChats.add(startChatId);
+        const lastUserIdx = rawChat.findLastIndex(m => m && m.is_user && !m.is_system);
+        const targetUserMsg = lastUserIdx >= 0
+            ? rawChat[lastUserIdx]
+            : (chat[chat.length - 1]?.is_user ? chat[chat.length - 1] : null);
+        if (targetUserMsg && targetUserMsg.extra?.[OOC_FLOOR_META_KEY] !== true) {
+            targetUserMsg.extra = { ...(targetUserMsg.extra || {}), [OOC_FLOOR_META_KEY]: true };
+            Promise.resolve(context.saveChat?.()).catch(() => {});
+        }
+    }
+
     let scenePrompt = '';
     let activeFacts = [];
     let historicalFacts = [];
@@ -1198,7 +1498,11 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
     }
 
     if (type !== 'continue') {
-        const useSceneTurnTag = isSceneMode || !graph.npcs.has(resolvedNpc) || looksLikeCardTitleLabel(activeNpc);
+        if (isOocReview) {
+            graph._lastPromptedConsolidationKey = null;
+            setExtensionPrompt(BUILD_PROMPT_TAG, buildOocRetconProtocolPrompt(), extension_prompt_types.IN_CHAT, 1);
+        } else {
+            const useSceneTurnTag = isSceneMode || !graph.npcs.has(resolvedNpc) || looksLikeCardTitleLabel(activeNpc);
         const turnTag = useSceneTurnTag ? 'scene' : Array.from(resolvedNpc || activeNpc, char => /[A-Za-z0-9_-]/.test(char) ? char : `u${char.codePointAt(0).toString(16)}`).join('_');
         const anchor = graph.ensureBaselineTimeAnchor(rawChat);
         const timelineConstraint = `[当前剧情时间基准] 起始锚点：${anchor.baseLabel} | 最新已知时间：${anchor.currentLabel}（第${anchor.currentFloor}楼）。请延续该时间线在 storyTime 中写出本回合事件发生的具体时间。`;
@@ -1227,8 +1531,8 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
             if (eligible.length > 0) {
                 const firstGroup = eligible[0];
                 graph._lastPromptedConsolidationKey = firstGroup.key;
-                const childLines = firstGroup.facts.map(f => `- id=${f.shortId || f.id} [第${f.messageId}楼]: ${f.content}`).join('\n');
-                consolidateTagBlock = `\n\n<ta_consolidate_task>\n[可选记忆整理] 以下已离开近期窗口的同场景同知情组事实可合并为 1 条 120~180 字大事件总览（请保留时间、地点、核心起因与结果；不要包含任何 ⭐ 核心记忆）。如本回合方便，请在 <ta_graph_delta> JSON 中额外附带：\n"consolidations": [{ "childIds": [...], "summary": "...", "timeRange": "...", "location": "..." }]\n待整理事实（知情者：${firstGroup.knowers.join('、')} | 建议范围：${firstGroup.timeRangeLabel}）：\n${childLines}\n</ta_consolidate_task>`;
+                const builtBlock = buildConsolidateTaskPrompt(firstGroup);
+                consolidateTagBlock = builtBlock ? `\n\n${builtBlock}` : '';
             } else {
                 graph._lastPromptedConsolidationKey = null;
             }
@@ -1237,6 +1541,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
         }
         const protagonistProfile = resolveProtagonistProfile(context, rawChat);
         setExtensionPrompt(BUILD_PROMPT_TAG, `${buildGraphRulesText(s, protagonistProfile)}\n\n${timelineConstraint}\n\nAdditional constraints:\n${extraConstraints.join('\n')}${consolidateTagBlock}`, extension_prompt_types.IN_CHAT, 1);
+        }
     }
 
     if (isSceneMode) {
@@ -1271,11 +1576,35 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
     }
 
     if (cutoff > 0) {
-        for (let i = Math.min(cutoff, chat.length) - 1; i >= 0; i--) {
-            if (graph.isCoveredFloor(precomputedFloors[i], chat[i], rawChat)) {
+        const remainingFloors = Array.isArray(precomputedFloors) ? [...precomputedFloors] : [];
+        let nextCutoff = Math.min(cutoff, chat.length);
+        for (let i = nextCutoff - 1; i >= 0; i--) {
+            if (graph.isCoveredFloor(remainingFloors[i], chat[i], rawChat)) {
                 chat.splice(i, 1);
+                if (remainingFloors.length > i) remainingFloors.splice(i, 1);
+                nextCutoff--;
             }
         }
+        const maxUncovered = normalizeMaxUncoveredOldFloors(s.maxUncoveredOldFloors);
+        const shouldRunOverflowGuard = totalMessages >= 200;
+        const overflowRes = shouldRunOverflowGuard
+            ? pruneUncoveredOverflowFloors(chat, remainingFloors, rawChat, nextCutoff, graph, maxUncovered)
+            : { prunedCount: 0, uncoveredTotal: 0 };
+        if (overflowRes.prunedCount > 0) {
+            lastOverflowGuardInfo = {
+                prunedCount: overflowRes.prunedCount,
+                uncoveredTotal: overflowRes.uncoveredTotal,
+                maxUncoveredOldFloors: maxUncovered,
+                timestamp: Date.now()
+            };
+            const guardMsg = `🛡️ 防爆保护：已临时截断 ${overflowRes.prunedCount} 楼超远未入库旧楼（未改动原聊天），建议打开记忆中心一键补缺`;
+            log(guardMsg);
+            console.warn(MODULE, guardMsg);
+        } else {
+            lastOverflowGuardInfo = null;
+        }
+    } else {
+        lastOverflowGuardInfo = null;
     }
 };
 
@@ -1371,6 +1700,7 @@ async function startBackfill(mode = 'gap') {
     let replacementPlan;
     const bookSignature = sources => JSON.stringify(sources.filter(s => s.book).map(s => [s.key, s.stamp]));
     let skippedRefusedCount = 0;
+    let skippedUnusableCount = 0;
     const timeAnchor = graph.ensureBaselineTimeAnchor(getContext()?.chat || []);
     const protagonistProfile = resolveProtagonistProfile(ctx, ctx.chat);
     const backfillExtractionRules = buildBackfillExtractionRules({
@@ -1410,7 +1740,10 @@ async function startBackfill(mode = 'gap') {
     const isRateLimitError = err => err?.status === 429 || /429|too many requests|rate limit/i.test(`${err?.message || ''} ${err?.rawMessage || ''}`);
     const isContextOverflowError = err => err?.status === 413 || ((err?.status === 400 || !err?.status) && /context length|token limit|too many tokens|exceeds|maximum context/i.test(`${err?.message || ''} ${err?.rawMessage || ''}`));
     const isMaxTokensParamError = err => (err?.status === 400 || !err?.status) && /max_tokens|maxOutputTokens|max_completion_tokens|output token/i.test(`${err?.message || ''} ${err?.rawMessage || ''}`);
-    const isOutputTruncationError = err => err?.code === 'MAX_TOKENS' || /MAX_TOKENS|达到上限被截断|仅返回思考过程/i.test(`${err?.message || ''} ${err?.rawMessage || ''}`);
+    const isOutputTruncationError = err =>
+        err?.code === 'TRUNCATED_MAX_TOKENS' ||
+        err?.code === 'MAX_TOKENS' ||
+        /TRUNCATED_MAX_TOKENS|MAX_TOKENS|达到上限被截断|仅返回思考过程/i.test(`${err?.message || ''} ${err?.rawMessage || ''}`);
     const isRecoverableDecodeError = err => ['MODEL_REFUSAL', 'INVALID_JSON', 'EMPTY_OUTPUT', 'DECODE_VALIDATION'].includes(err?.code);
     const isTransientRetryError = err =>
         err?.code === 'TIMEOUT' ||
@@ -1425,16 +1758,17 @@ async function startBackfill(mode = 'gap') {
             `${err?.message || ''} ${err?.rawMessage || ''}`
         );
     const isSplitableBatchError = err =>
-        ['INVALID_JSON', 'EMPTY_OUTPUT', 'DECODE_VALIDATION'].includes(err?.code) ||
+        ['INVALID_JSON', 'EMPTY_OUTPUT', 'DECODE_VALIDATION', 'TRUNCATED_MAX_TOKENS'].includes(err?.code) ||
         isOutputTruncationError(err) ||
         isContextOverflowError(err) ||
         isSplitableGatewayOrTimeoutError(err);
     const isToolCallDiscardError = err =>
         err?.status === 502 ||
-        /\b502\b|bad gateway|没有工具调用|无工具调用|no tool[_\s-]?call|tool_choice|tool_calls|function_?call/i.test(
+        /\b502\b|bad gateway|没有工具调用|无工具调用|no tool[_\s-]?call|tool_choice|tool_calls|function[\s_-]?call|thought[_\s-]?signature|upstream_error|流式传输状态异常/i.test(
             `${err?.message || ''} ${err?.rawMessage || ''}`
         );
-    let forceToolFreeBypass = true;
+    const takeoverSupported = typeof supportsHaroMemoryTakeover === 'function' && supportsHaroMemoryTakeover();
+    let forceToolFreeBypass = !takeoverSupported;
     let toolDiscardBlockedNonBypass = false;
 
     const waitWithAbort = (ms, signal) => new Promise((resolve, reject) => {
@@ -1457,7 +1791,8 @@ async function startBackfill(mode = 'gap') {
     const runSingleAttempt = async (targetBatch, { escaped = false } = {}) => {
         const apiCfg = getSettings().summaryApi || { mode: 'tavern' };
         const isKernelManagedMode = apiCfg.mode === 'tavern' || apiCfg.mode === 'profile';
-        const bypassKernelTool = forceToolFreeBypass && isKernelManagedMode;
+        const bypassKernelTool = forceToolFreeBypass && (isKernelManagedMode || takeoverSupported);
+        const bypassTransAmFetch = takeoverSupported ? forceToolFreeBypass : (isKernelManagedMode ? forceToolFreeBypass : true);
         const useInternalEscape = Boolean(escaped);
         const baseSys = buildBackfillSystemPrompt(backfillExtractionRules, {
             mode: apiCfg.mode,
@@ -1476,17 +1811,23 @@ async function startBackfill(mode = 'gap') {
         const liveAnchor = graph.timeAnchor || timeAnchor;
         const anchorHeader = `TIMELINE ANCHOR: baseline="${liveAnchor.baseLabel}", latest="${liveAnchor.currentLabel}"`;
         const prompt = `${anchorHeader}\n\n${rawPrompt}`;
+        let lastMeta = null;
         const callOnce = async () => {
-            const responseLength = omitResponseLength
-                ? undefined
-                : Math.min(budget.maxOutputTokens, Math.max(8192, 4096 + targetBatch.length * 800));
+            lastMeta = null;
+            const responseLength = computeBackfillResponseLength({
+                budget,
+                batchLength: targetBatch.length,
+                omitResponseLength,
+            });
             return await generateSummary(apiCfg, {
                 systemPrompt: attemptSysPrompt,
                 prompt,
                 ...(responseLength !== undefined ? { responseLength } : {}),
-                bypassTransAmFetch: bypassKernelTool,
+                bypassTransAmFetch,
+                op: useInternalEscape ? 'repair' : 'backfill',
                 signal: controller?.signal,
-                timeoutMs: resolveSummaryTimeoutMs(getSettings())
+                timeoutMs: resolveSummaryTimeoutMs(getSettings()),
+                onMeta: (meta) => { lastMeta = meta; },
             }, ctx);
         };
         let raw;
@@ -1505,8 +1846,12 @@ async function startBackfill(mode = 'gap') {
             return { aborted: false, decoded: decodeWithKnown(raw, targetBatch) };
         } catch (decodeErr) {
             console.error(MODULE, '回填模型原始输出:', raw);
-            if (decodeErr && typeof decodeErr === 'object' && !decodeErr.code) {
-                decodeErr.code = 'DECODE_VALIDATION';
+            if (decodeErr && typeof decodeErr === 'object') {
+                if (lastMeta?.truncated === true) {
+                    decodeErr.code = 'TRUNCATED_MAX_TOKENS';
+                } else if (!decodeErr.code) {
+                    decodeErr.code = 'DECODE_VALIDATION';
+                }
             }
             throw decodeErr;
         }
@@ -1522,10 +1867,15 @@ async function startBackfill(mode = 'gap') {
                 if (!active() || err?.name === 'AbortError') throw err;
                 const curMode = getSettings().summaryApi?.mode || 'tavern';
                 const isKernelMode = curMode === 'tavern' || curMode === 'profile';
-                if (!forceToolFreeBypass && detectTransAmKernel() && isKernelMode && isToolCallDiscardError(err)) {
+                if (!forceToolFreeBypass && detectTransAmKernel() && (isKernelMode || takeoverSupported) && isToolCallDiscardError(err)) {
                     forceToolFreeBypass = true;
                     toolDiscardBlockedNonBypass = true;
                     setProgress('检测到上游因工具调用异常丢弃响应 (502)，已自动切换无工具直连模式重试…');
+                    continue;
+                }
+                if (err?.code === 'TRUNCATED_MAX_TOKENS' && !omitResponseLength) {
+                    omitResponseLength = true;
+                    setProgress('检测到输出达到上限（思考链可能占满输出额度），已自动解除 max_tokens 限制原批重试…');
                     continue;
                 }
                 if (err?.code === 'EMPTY_OUTPUT') {
@@ -1594,6 +1944,9 @@ async function startBackfill(mode = 'gap') {
                     } else {
                         setProgress(formatEmptySmartBackfillMessage({ tailReserve: lastTailReserve, diagnostics: lastBackfillDiagnostics }));
                     }
+                    if (!job.stop && active() && getSettings().autoHideCoveredFloors) {
+                        await syncGhostHiddenFloors(getContext());
+                    }
                     return;
                 }
                 break;
@@ -1605,9 +1958,15 @@ async function startBackfill(mode = 'gap') {
                     await waitWithAbort(RATE_LIMIT_BATCH_PACE_MS, controller?.signal);
                     if (!active()) break;
                 }
-                const savedCount = sources.filter(s => graph.events.get(s.key)?.backfill?.stamp === s.stamp).length;
+                const savedCount = sources.filter(s => {
+                    const receipt = graph.events.get(s.key)?.backfill;
+                    return receipt?.stamp === s.stamp && receipt.usable !== false;
+                }).length;
                 const skipSummary = formatBackfillSkipSummary(lastBackfillDiagnostics);
-                const skipSuffix = skipSummary ? ` · 已跳过: ${skipSummary}` : '';
+                const liveSkipParts = [];
+                if (skippedUnusableCount > 0) liveSkipParts.push(`已跳过 ${skippedUnusableCount} 条未通过校验的来源`);
+                if (skipSummary) liveSkipParts.push(skipSummary);
+                const skipSuffix = liveSkipParts.length ? ` · 已跳过: ${liveSkipParts.join('，')}` : '';
                 const batchTokensEst = estimateBatchTokens(batch, { overheadTokens, perSourceOverheadTokens: 32 });
                 setProgress(`提取中：已保存 ${savedCount}/${sources.length} 个来源；本批 ${batch.length} 条，约 ${batchTokensEst.toLocaleString('en-US')} tokens…${skipSuffix}`);
                 let activeBatch = batch;
@@ -1717,7 +2076,14 @@ async function startBackfill(mode = 'gap') {
                             g => !isProtagonistOrUserIdentity(g?.npcId, protagonistProfile.userNames, staged)
                         );
                     }
-                    item.event.backfill.usable = item.facts.length > 0;
+                    const usable = isBackfillItemUsable(item);
+                    item.event.backfill.usable = usable;
+                    if (usable && item.facts.length === 0 && !item.event.backfill.book) {
+                        item.event.backfill.emptyConfirmed = true;
+                    } else if (!usable) {
+                        skippedKeys.add(item.event.id);
+                        skippedUnusableCount++;
+                    }
                     await staged.ingestEvent(item);
                 }
                 staged.rebuildDerivedIndexes();
@@ -1740,15 +2106,21 @@ async function startBackfill(mode = 'gap') {
             replacementPlan = undefined;
             await syncGhostHiddenFloors(getContext());
         }
+        if (!job.stop && active() && getSettings().autoHideCoveredFloors) {
+            await syncGhostHiddenFloors(getContext());
+        }
         const finalSkipSummary = formatBackfillSkipSummary(lastBackfillDiagnostics);
-        const finalSkipSuffix = finalSkipSummary ? `（跳过：${finalSkipSummary}）` : '';
+        const skipParts = [];
+        if (skippedRefusedCount > 0) skipParts.push(`已跳过 ${skippedRefusedCount} 条拒答来源`);
+        if (skippedUnusableCount > 0) skipParts.push(`已跳过 ${skippedUnusableCount} 条未通过校验的来源`);
+        if (finalSkipSummary) skipParts.push(finalSkipSummary);
         if (job.stop) {
-            setProgress('已停止；已保存 ' + completed + ' 个来源，可恢复' + (finalSkipSummary ? ` · ${finalSkipSummary}` : ''));
+            setProgress('已停止；已保存 ' + completed + ' 个来源，可恢复' + (skipParts.length ? ` · ${skipParts.join('，')}` : ''));
             toast('已停止提取；已保存 ' + completed + ' 个来源，可恢复', 'info');
-        } else if (skippedRefusedCount > 0) {
-            setProgress(`回填完成；处理 ${completed} 个来源（已跳过 ${skippedRefusedCount} 条拒答来源${finalSkipSummary ? `，${finalSkipSummary}` : ''}）`);
+        } else if (skipParts.length > 0) {
+            setProgress(`回填完成；处理 ${completed} 个来源（${skipParts.join('，')}）`);
         } else {
-            setProgress('回填完成；处理 ' + completed + ' 个来源' + finalSkipSuffix);
+            setProgress('回填完成；处理 ' + completed + ' 个来源');
         }
     } catch (e) {
         if (job.stop && e?.name === 'AbortError') {
@@ -2111,7 +2483,7 @@ Rules:
 12. "location" must strictly match the current place explicitly stated in the prose; if no scene change occurred, keep the current scene location and never use a distant place merely mentioned in dialogue.`;
 
 const GRAPH_STATUS_BAR_ADDON = `Optional status-bar delta fields inside <ta_graph_delta> JSON (emit ONLY on real changes):
-- "status": {"<character_or_protagonist>":{"state":"...","mood":"...","outfit":"...","goal":"...","location":"..."}} (record state changes for both NPCs and the protagonist/player; only output keys that substantively changed this turn; fill "" to clear an old item; present characters inherit top-level "location" by default so do not repeat it)
+- "status": {"<character_or_protagonist>":{"state":"...","mood":"...","outfit":"...","goal":"...","location":"...","items":"...","personality":"..."}} (record state changes for both NPCs and the protagonist/player; include notable held/carried "items" changes and "personality"/temperament traits; only output keys that substantively changed this turn; fill "" to clear an old item; present characters inherit top-level "location" by default so do not repeat it)
 - "relations": [{"from":"<charA_or_protagonist>","to":"<charB_or_protagonist>","label":"<brief relationship/attitude>"}] (only output when a relationship changes; keep label concise)`;
 
 function buildProtagonistPromptBlock({ protagonistName = '', protagonistPersona = '' } = {}) {
@@ -2337,6 +2709,7 @@ function buildInspectorState() {
         backendSyncBytes,
         backendSyncError,
         probeStatus: lastProbeStatus,
+        overflowGuard: lastOverflowGuardInfo ? { ...lastOverflowGuardInfo } : null,
         timeAnchor: graph.timeAnchor ? { ...graph.timeAnchor } : null
     };
 }
@@ -2399,6 +2772,7 @@ const wandActions = {
                 autoHideCoveredFloors: Boolean(s.autoHideCoveredFloors),
                 backendSyncStatus: 'idle', backendSyncBytes: 0, backendSyncError: '',
                 probeStatus: lastProbeStatus,
+                overflowGuard: null,
                 skipSummary
             }
         };
@@ -2406,12 +2780,13 @@ const wandActions = {
     async saveConfig(patch = {}) {
         const s = getSettings();
         const wasAutoHide = Boolean(s.autoHideCoveredFloors);
-        const allowed = ['enabled', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'backfillBatchTokens', 'summaryTimeoutSec', 'hideUnresolvedLedger', 'autoHideCoveredFloors', 'showHaroFab', 'statusBarEnabled', 'skipRefusedSources', 'inlineConsolidateEnabled', 'includeTags', 'includeRegex', 'excludeTags', 'excludeRegex'];
+        const allowed = ['enabled', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'maxUncoveredOldFloors', 'backfillBatchTokens', 'summaryTimeoutSec', 'hideUnresolvedLedger', 'autoHideCoveredFloors', 'showHaroFab', 'statusBarEnabled', 'skipRefusedSources', 'inlineConsolidateEnabled', 'includeTags', 'includeRegex', 'excludeTags', 'excludeRegex'];
         for (const key of allowed) {
             if (patch[key] !== undefined) s[key] = patch[key];
         }
         s.backfillBatchTokens = normalizeBackfillBatchTokens(s.backfillBatchTokens);
         s.summaryTimeoutSec = normalizeSummaryTimeoutSec(s.summaryTimeoutSec);
+        s.maxUncoveredOldFloors = normalizeMaxUncoveredOldFloors(s.maxUncoveredOldFloors);
         if (typeof saveSettings === 'function') {
             try {
                 await saveSettings();
@@ -2610,6 +2985,21 @@ const wandActions = {
         const resolved = graph.resolveNpcId(target);
         const npcObj = graph.npcs.get(resolved);
         const edges = graph.knowledgeEdges.get(resolved) || new Map();
+        const knowersByFact = new Map();
+        for (const [kNpcId, kEdges] of graph.knowledgeEdges) {
+            if (isUserIdentity(kNpcId, userNames)) continue;
+            const kName = graph.npcs.get(kNpcId)?.name || kNpcId;
+            for (const [kFactId, kEdge] of kEdges) {
+                if (!knowersByFact.has(kFactId)) knowersByFact.set(kFactId, []);
+                knowersByFact.get(kFactId).push({
+                    id: kNpcId,
+                    name: kName,
+                    sourceType: kEdge.sourceType,
+                    ...(kEdge.distortedContent && { distortedContent: kEdge.distortedContent }),
+                    ...(kEdge.conflictRumor && { conflictRumor: kEdge.conflictRumor })
+                });
+            }
+        }
         const rawItems = [];
         const epById = new Map();
         for (const [fid, edge] of edges) {
@@ -2633,6 +3023,7 @@ const wandActions = {
                 ...(fact.consolidatedInto && { consolidatedInto: fact.consolidatedInto }),
                 ...(Array.isArray(fact.childFactIds) && { childFactIds: [...fact.childFactIds] }),
                 ...(fact.isEpisode && { childFacts: [] }),
+                knowers: knowersByFact.get(fact.id) || [],
                 sourceType: edge.sourceType,
                 sourceNpc: edge.sourceNpc || null,
                 learnedAtMsg: edge.learnedAtMsg,
@@ -2646,7 +3037,15 @@ const wandActions = {
         const items = [];
         for (const item of rawItems) {
             if (!item.isEpisode && item.consolidatedInto && epById.has(item.consolidatedInto)) {
-                epById.get(item.consolidatedInto).childFacts.push(item);
+                const ep = epById.get(item.consolidatedInto);
+                ep.childFacts.push(item);
+                const existingIds = new Set((ep.knowers || []).map(k => k.id));
+                for (const k of (item.knowers || [])) {
+                    if (!existingIds.has(k.id)) {
+                        ep.knowers.push(k);
+                        existingIds.add(k.id);
+                    }
+                }
             } else {
                 items.push(item);
             }
@@ -2738,6 +3137,36 @@ const wandActions = {
             return { ok: true, chatId, npcId: resolved };
         });
         if (!res?.ok) throw Error(res?.cancelled ? '当前聊天已切换，恢复已取消' : (res?.message || '恢复失败'));
+        refreshMemoryPanel();
+        return res;
+    },
+    async deleteNpc(npcId) {
+        const chatId = currentChatId();
+        if (!npcId || !chatId || chatId !== activeGraphChatId || backfillJob) {
+            throw Error('请先打开聊天并等待当前记忆任务结束');
+        }
+        const res = await enqueueGraphWrite(chatId, async () => {
+            if (currentChatId() !== chatId || activeGraphChatId !== chatId) return { cancelled: true };
+            const s = getSettings();
+            const curSpeaker = s.activeSpeaker ? String(s.activeSpeaker).trim() : '';
+            const resolvedSpeakerBefore = curSpeaker ? graph.resolveNpcId(curSpeaker) : '';
+            const result = typeof graph.deleteNpc === 'function' ? graph.deleteNpc(npcId) : null;
+            if (!result) return { ok: false, message: '角色不存在或无法删除' };
+            if (curSpeaker) {
+                if (
+                    curSpeaker.toLowerCase() === String(npcId).trim().toLowerCase() ||
+                    resolvedSpeakerBefore === result.deletedNpcId ||
+                    curSpeaker.toLowerCase() === result.deletedNpcId.toLowerCase()
+                ) {
+                    s.activeSpeaker = '';
+                    persistSettings();
+                }
+            }
+            await persistCurrentGraph(chatId);
+            updateStatus();
+            return { ok: true, chatId, ...result };
+        });
+        if (!res?.ok) throw Error(res?.cancelled ? '当前聊天已切换，删除角色已取消' : (res?.message || '删除角色失败'));
         refreshMemoryPanel();
         return res;
     },
@@ -2933,7 +3362,35 @@ const wandActions = {
                 factId: res.fact?.id || factId,
                 contentChanged: res.contentChanged,
                 distortedChanged: res.distortedChanged,
-                parentUpdated: res.parentUpdated
+                parentUpdated: res.parentUpdated,
+                ...(res.knowers ? { knowers: res.knowers } : {})
+            };
+        });
+    },
+    async updateFactKnowers(chatIdOrFactId, factIdOrKnowers, maybeKnowers) {
+        let chatId = chatIdOrFactId;
+        let factId = factIdOrKnowers;
+        let knowers = maybeKnowers;
+        if (maybeKnowers === undefined && Array.isArray(factIdOrKnowers)) {
+            chatId = currentChatId();
+            factId = chatIdOrFactId;
+            knowers = factIdOrKnowers;
+        }
+        if (!chatId || chatId !== activeGraphChatId || backfillJob) {
+            return { ok: false, reason: backfillJob ? 'backfill_running' : 'invalid_chat' };
+        }
+        return enqueueGraphWrite(chatId, async () => {
+            if (!chatId || chatId !== activeGraphChatId || backfillJob) {
+                return { ok: false, reason: backfillJob ? 'backfill_running' : 'invalid_chat' };
+            }
+            const res = graph.updateFactKnowers(factId, knowers);
+            if (!res) return { ok: false, reason: 'not_found' };
+            await persistCurrentGraph(chatId);
+            updateStatus();
+            refreshMemoryPanel();
+            return {
+                ok: true,
+                ...res
             };
         });
     },
@@ -3760,9 +4217,10 @@ function updateStatus(extra) {
     const hasChat = Boolean(ctx?.chatId);
     const { userNames } = resolveProtagonistIdentity(ctx, ctx?.chat);
     const nonUserNpcsCount = Array.from(graph.npcs.keys()).filter(id => !isUserIdentity(id, userNames)).length;
-    const pillText = hasChat
+    const oocTag = isTransAmOocReviewActive(ctx) ? ' 🔥 拷打模式联动中' : '';
+    const pillText = (hasChat
         ? `${nonUserNpcsCount} 位角色 · ${graph.facts.size} 条记忆 · 已覆盖 ${graph.coveredFloors.size} 楼 · 小幽灵隐藏 ${pluginHidden} 楼`
-        : '未打开聊天';
+        : '未打开聊天') + oocTag;
     const syncLabel = backendSyncStatus === 'synced'
         ? `已同步后端(${Math.max(1, Math.round(backendSyncBytes / 1024))}KB)`
         : backendSyncStatus === 'too_large'
@@ -3889,22 +4347,101 @@ jQuery(async () => {
                     return;
                 }
                 const messageText = pickNonBlankMessageText(msg?.extra?.transam_history_window?.original, msg?.mes);
+                const isOocTurn = isTransAmOocReviewActive(ctx) || activeOocGenerationChats.has(chatId);
+                activeOocGenerationChats.delete(chatId);
+                if (isOocTurn) {
+                    if (msg && msg.extra?.[OOC_FLOOR_META_KEY] !== true) {
+                        msg.extra = { ...(msg.extra || {}), [OOC_FLOOR_META_KEY]: true };
+                    }
+                    if (Array.isArray(ctx?.chat)) {
+                        for (let idx = messageIndex - 1; idx >= 0; idx--) {
+                            const prev = ctx.chat[idx];
+                            if (!prev || prev.is_system) continue;
+                            if (prev.is_user && prev.extra?.[OOC_FLOOR_META_KEY] !== true) {
+                                prev.extra = { ...(prev.extra || {}), [OOC_FLOOR_META_KEY]: true };
+                            }
+                            break;
+                        }
+                    }
+                    Promise.resolve(ctx.saveChat?.()).catch(() => {});
+                    if (messageText) {
+                        await enqueueGraphWrite(chatId, async () => {
+                            const retconRes = parseAndApplyGraphRetcon(messageText, messageIndex, graph);
+                            if (retconRes.applied) {
+                                await persistCurrentGraph(chatId);
+                                toast(`🔥 拷打修订已同步：修改 ${retconRes.updatedCount} 条、删除 ${retconRes.deletedCount} 条记忆`, 'info');
+                            }
+                            if (mounted && currentChatId() === chatId) updateStatus();
+                        });
+                    } else if (mounted && currentChatId() === chatId) {
+                        updateStatus();
+                    }
+                    return;
+                }
                 if (!messageText) {
                     if (isEligibleAssistantFloor(msg)) {
                         recordRealtimeDeltaMiss(chatId, messageIndex, 'empty_message');
                     }
                     return;
                 }
+                const prevSwipeId = floorSwipeMap.get(messageIndex);
+                const nextSwipeId = msg?.swipe_id ?? 0;
                 initFloorSwipeMap(ctx.chat);
                 await enqueueGraphWrite(chatId, async () => {
-                    const changed = await parseAndApplyGraphMarkup(messageText, messageIndex, graph, { stamp: floorStamp(msg), rawChat: ctx.chat, cardTitle: activeCardTitleForFilter(ctx) });
+                    const hasExistingFloorData = Array.from(graph.events.values()).some(ev => !ev.backfill && ev.messageId === messageIndex)
+                        || Array.from(graph.facts.values()).some(f => !f.isEpisode && f.messageId === messageIndex);
+                    const affectedFloors = new Set([messageIndex]);
+                    for (const ev of graph.events.values()) {
+                        if (!ev.backfill && ev.messageId === messageIndex && Array.isArray(ev.coveredPairFloors)) {
+                            for (const pIdx of ev.coveredPairFloors) affectedFloors.add(pIdx);
+                        }
+                    }
+                    const currentStamp = floorStamp(msg);
+                    let didRollbackOrSwitch = false;
+                    let shouldParse = true;
+                    if (prevSwipeId !== undefined && prevSwipeId !== nextSwipeId) {
+                        const restoredFromBranch = graph.switchSwipeBranch(messageIndex, prevSwipeId, nextSwipeId);
+                        didRollbackOrSwitch = true;
+                        if (restoredFromBranch) {
+                            const restoredMatchesStamp = Array.from(graph.events.values()).some(
+                                ev => !ev.backfill && ev.messageId === messageIndex && ev.floorStamp && ev.floorStamp === currentStamp
+                            );
+                            if (restoredMatchesStamp) {
+                                shouldParse = false;
+                            } else {
+                                graph.rollbackFloor(messageIndex);
+                            }
+                        }
+                    } else if (hasExistingFloorData) {
+                        const existingMatchesStamp = Array.from(graph.events.values()).some(
+                            ev => !ev.backfill && ev.messageId === messageIndex && ev.floorStamp && ev.floorStamp === currentStamp
+                        );
+                        if (existingMatchesStamp) {
+                            shouldParse = false;
+                        } else {
+                            graph.rollbackFloor(messageIndex);
+                            didRollbackOrSwitch = true;
+                        }
+                    }
+
+                    const changed = shouldParse
+                        ? await parseAndApplyGraphMarkup(messageText, messageIndex, graph, { stamp: currentStamp, rawChat: ctx.chat, cardTitle: activeCardTitleForFilter(ctx) })
+                        : false;
+                    if (didRollbackOrSwitch) {
+                        await restoreUncoveredGhostFloors(ctx, [...affectedFloors]);
+                    }
                     if (changed) {
                         resetRealtimeDeltaMiss(chatId);
                         await persistCurrentGraph(chatId);
                         await syncGhostHiddenFloors(getContext());
-                    } else if (isEligibleAssistantFloor(msg)) {
-                        const missReason = /<ta_graph_delta\b/i.test(messageText) ? 'invalid_or_truncated_delta' : 'missing_delta';
-                        recordRealtimeDeltaMiss(chatId, messageIndex, missReason);
+                    } else {
+                        if (didRollbackOrSwitch) {
+                            await persistCurrentGraph(chatId);
+                        }
+                        if (shouldParse && isEligibleAssistantFloor(msg)) {
+                            const missReason = /<ta_graph_delta\b/i.test(messageText) ? 'invalid_or_truncated_delta' : 'missing_delta';
+                            recordRealtimeDeltaMiss(chatId, messageIndex, missReason);
+                        }
                     }
                     if (mounted && currentChatId() === chatId) updateStatus();
                 });

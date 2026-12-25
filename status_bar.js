@@ -6,11 +6,13 @@
  */
 
 export const STATUS_BAR_FIELDS = [
-    { key: 'location', label: '地点', placeholder: '单独位置（留空继承场景地点）' },
-    { key: 'state', label: '状态', placeholder: '当前动作或状态…' },
-    { key: 'mood', label: '情绪', placeholder: '当前情绪或态度…' },
-    { key: 'outfit', label: '衣着', placeholder: '当前穿着打扮…' },
-    { key: 'goal', label: '目标', placeholder: '当前意图或目标…' }
+    { key: 'location', label: '地点', placeholder: '单独位置（留空继承场景地点）', maxLength: 60 },
+    { key: 'state', label: '状态', placeholder: '当前动作或状态…', maxLength: 60 },
+    { key: 'mood', label: '情绪', placeholder: '当前情绪或态度…', maxLength: 60 },
+    { key: 'outfit', label: '衣着', placeholder: '当前穿着打扮…', maxLength: 60 },
+    { key: 'goal', label: '目标', placeholder: '当前意图或目标…', maxLength: 60 },
+    { key: 'items', label: '持有物品', placeholder: '如：青铜钥匙、旧信封', maxLength: 120 },
+    { key: 'personality', label: '人物性格', placeholder: '如：冷静克制、嘴硬心软', maxLength: 120 }
 ];
 
 const VALID_TABS = new Set(['npcs', 'relations', 'runtime']);
@@ -229,7 +231,7 @@ export function renderStatusBarHtml(viewModel = {}, uiState = {}) {
             return `<div class="eg-sbar-field-row" data-field="${key}"><span class="eg-sbar-field-label">${escapeHtml(label)}</span><span class="eg-sbar-field-value">${escapeHtml(rawVal || '（已清空）')}</span>${isInheritedLoc ? '<span class="eg-sbar-field-tag eg-sbar-field-tag--inherited">同步场景</span>' : ''}${isOverridden ? '<span class="eg-sbar-override-tag">手改</span>' : ''}</div>`;
         }).filter(Boolean);
 
-        const pEditFormRows = STATUS_BAR_FIELDS.map(({ key, label, placeholder }) => {
+        const pEditFormRows = STATUS_BAR_FIELDS.map(({ key, label, placeholder, maxLength }) => {
             const isOverridden = pOverriddenSet.has(key);
             const isInheritedLoc = key === 'location' && Boolean(p.locationInherited) && !isOverridden;
             const currentVal = isInheritedLoc ? '' : (typeof p[key] === 'string' ? p[key] : '');
@@ -239,7 +241,7 @@ export function renderStatusBarHtml(viewModel = {}, uiState = {}) {
                 <span>${escapeHtml(label)}</span>
                 ${isOverridden ? '<span class="eg-sbar-override-tag">手改</span>' : ''}
               </label>
-              <input type="text" class="eg-sbar-input" data-sbar-input="${key}" data-sbar-field="${key}" data-npc-id="${escapeHtml(pId)}" value="${escapeHtml(currentVal)}" placeholder="${escapeHtml(placeholder)}" maxlength="60" />
+              <input type="text" class="eg-sbar-input" data-sbar-input="${key}" data-sbar-field="${key}" data-npc-id="${escapeHtml(pId)}" value="${escapeHtml(currentVal)}" placeholder="${escapeHtml(placeholder)}" maxlength="${maxLength || 60}" />
               <div class="eg-sbar-edit-actions">
                 <button type="button" class="eg-sbar-mini-btn eg-sbar-save-btn" data-sbar-action="save-override" data-npc-id="${escapeHtml(pId)}" data-sbar-field="${key}">保存</button>
                 <button type="button" class="eg-sbar-mini-btn eg-sbar-clear-btn" data-sbar-action="clear-override" data-npc-id="${escapeHtml(pId)}" data-sbar-field="${key}" title="清空手工覆写并恢复随剧情自动追踪">恢复</button>
@@ -255,20 +257,20 @@ export function renderStatusBarHtml(viewModel = {}, uiState = {}) {
               <span class="eg-sbar-badge eg-sbar-badge--protagonist">主角</span>
             </div>
             <div class="eg-sbar-card-actions">
-              <button type="button" class="eg-sbar-card-btn eg-sbar-edit-toggle ${isEditingProtagonist ? 'is-active' : ''}" data-sbar-action="toggle-edit" data-action="toggle-edit" data-npc-id="${escapeHtml(pId)}" aria-expanded="${isEditingProtagonist ? 'true' : 'false'}">✏️ 改状态</button>
+              <button type="button" class="eg-sbar-card-btn eg-sbar-edit-toggle ${isEditingProtagonist ? 'is-active' : ''}" data-sbar-action="toggle-edit" data-action="toggle-edit" data-npc-id="${escapeHtml(pId)}" aria-expanded="${isEditingProtagonist ? 'true' : 'false'}">${isEditingProtagonist ? '✓ 收起编辑' : '✏️ 改状态'}</button>
               <button type="button" class="eg-sbar-card-btn eg-sbar-open-mem" data-sbar-action="open-memory" data-action="open-memory" data-npc-id="__USER__">记忆中心 →</button>
             </div>
           </header>
-          ${pFieldRows.length > 0 ? `<div class="eg-sbar-fields">${pFieldRows.join('')}</div>` : ''}
-          ${!p.hasStatusData ? '<div class="eg-sbar-card-muted eg-sbar-muted eg-sbar-protagonist-hint">后续剧情将自动记录主角状态，也可点「改状态」手动补充</div>' : ''}
+          <div class="eg-sbar-edit-form" data-npc-edit-form="${escapeHtml(pId)}" ${isEditingProtagonist ? '' : 'hidden'}>
+            ${pEditFormRows}
+          </div>
+          ${!isEditingProtagonist && pFieldRows.length > 0 ? `<div class="eg-sbar-fields">${pFieldRows.join('')}</div>` : ''}
+          ${!isEditingProtagonist && !p.hasStatusData ? '<div class="eg-sbar-card-muted eg-sbar-muted eg-sbar-protagonist-hint">后续剧情将自动记录主角状态，也可点「改状态」手动补充</div>' : ''}
           ${pCores.length > 0 ? `<div class="eg-sbar-npc-cores eg-sbar-core-list">${pCores.map((cf, idx) => {
               const coreKey = `protagonist:${pId}:${cf.factId || cf.shortId || idx}`;
               const isCoreExpanded = ui.expandedCoreIds.has(coreKey);
               return `<div class="eg-sbar-core-item ${isCoreExpanded ? 'is-expanded' : ''}" data-sbar-action="toggle-core-expand" data-core-key="${escapeHtml(coreKey)}" data-fact-id="${escapeHtml(cf.factId || cf.shortId || '')}" role="button" tabindex="0" aria-expanded="${isCoreExpanded ? 'true' : 'false'}" title="点击展开/收起完整核心记忆"><div class="eg-sbar-core-meta"><span class="eg-sbar-core-star" aria-hidden="true">⭐</span>${cf.storyTime ? `<span class="eg-sbar-core-time">${escapeHtml(cf.storyTime)}</span>` : ''}</div><div class="eg-sbar-core-text">${escapeHtml(cf.content || '')}</div></div>`;
           }).join('')}</div>` : ''}
-          <div class="eg-sbar-edit-form" data-npc-edit-form="${escapeHtml(pId)}" ${isEditingProtagonist ? '' : 'hidden'}>
-            ${pEditFormRows}
-          </div>
         </article>`;
     }
 
@@ -322,8 +324,18 @@ export function renderStatusBarHtml(viewModel = {}, uiState = {}) {
                     `<div class="eg-sbar-field-row" data-field="goal"><span class="eg-sbar-field-label">目标</span><span class="eg-sbar-field-value">${escapeHtml(npc.goal || '（已清空）')}</span>${overriddenSet.has('goal') ? '<span class="eg-sbar-override-tag">手改</span>' : ''}</div>`
                 );
             }
+            if (npc.items || overriddenSet.has('items')) {
+                detailLines.push(
+                    `<div class="eg-sbar-field-row" data-field="items"><span class="eg-sbar-field-label">持有物品</span><span class="eg-sbar-field-value">${escapeHtml(npc.items || '（已清空）')}</span>${overriddenSet.has('items') ? '<span class="eg-sbar-override-tag">手改</span>' : ''}</div>`
+                );
+            }
+            if (npc.personality || overriddenSet.has('personality')) {
+                detailLines.push(
+                    `<div class="eg-sbar-field-row" data-field="personality"><span class="eg-sbar-field-label">人物性格</span><span class="eg-sbar-field-value">${escapeHtml(npc.personality || '（已清空）')}</span>${overriddenSet.has('personality') ? '<span class="eg-sbar-override-tag">手改</span>' : ''}</div>`
+                );
+            }
 
-            const editFormRows = STATUS_BAR_FIELDS.map(({ key, label, placeholder }) => {
+            const editFormRows = STATUS_BAR_FIELDS.map(({ key, label, placeholder, maxLength }) => {
                 const currentVal = typeof npc[key] === 'string' ? npc[key] : '';
                 const isOverridden = overriddenSet.has(key);
                 return `
@@ -332,7 +344,7 @@ export function renderStatusBarHtml(viewModel = {}, uiState = {}) {
                     <span>${escapeHtml(label)}</span>
                     ${isOverridden ? '<span class="eg-sbar-override-tag">手改</span>' : ''}
                   </label>
-                  <input type="text" class="eg-sbar-input" data-sbar-input="${key}" data-sbar-field="${key}" data-npc-id="${escapeHtml(npcId)}" value="${escapeHtml(currentVal)}" placeholder="${escapeHtml(placeholder)}" maxlength="60" />
+                  <input type="text" class="eg-sbar-input" data-sbar-input="${key}" data-sbar-field="${key}" data-npc-id="${escapeHtml(npcId)}" value="${escapeHtml(currentVal)}" placeholder="${escapeHtml(placeholder)}" maxlength="${maxLength || 60}" />
                   <div class="eg-sbar-edit-actions">
                     <button type="button" class="eg-sbar-mini-btn eg-sbar-save-btn" data-sbar-action="save-override" data-npc-id="${escapeHtml(npcId)}" data-sbar-field="${key}">保存</button>
                     <button type="button" class="eg-sbar-mini-btn eg-sbar-clear-btn" data-sbar-action="clear-override" data-npc-id="${escapeHtml(npcId)}" data-sbar-field="${key}" title="清空手工覆写并恢复随剧情自动追踪">恢复</button>
@@ -349,22 +361,22 @@ export function renderStatusBarHtml(viewModel = {}, uiState = {}) {
                   ${showSeparateLoc ? `<span class="eg-sbar-npc-loc" data-field="location">📍 ${escapeHtml(npcLoc)}${overriddenSet.has('location') ? '<span class="eg-sbar-override-tag">手改</span>' : ''}</span>` : ''}
                 </div>
                 <div class="eg-sbar-card-actions">
-                  <button type="button" class="eg-sbar-card-btn eg-sbar-edit-toggle ${isEditing ? 'is-active' : ''}" data-sbar-action="toggle-edit" data-npc-id="${escapeHtml(npcId)}" aria-expanded="${isEditing ? 'true' : 'false'}">✏️ 改状态</button>
+                  <button type="button" class="eg-sbar-card-btn eg-sbar-edit-toggle ${isEditing ? 'is-active' : ''}" data-sbar-action="toggle-edit" data-npc-id="${escapeHtml(npcId)}" aria-expanded="${isEditing ? 'true' : 'false'}">${isEditing ? '✓ 收起编辑' : '✏️ 改状态'}</button>
                   <button type="button" class="eg-sbar-card-btn eg-sbar-open-mem" data-sbar-action="open-memory" data-npc-id="${escapeHtml(npcId)}">记忆中心 →</button>
                 </div>
               </header>
-              ${statusBadges.length > 0 ? `<div class="eg-sbar-badges">${statusBadges.join('')}</div>` : ''}
-              ${detailLines.length > 0 ? `<div class="eg-sbar-fields">${detailLines.join('')}</div>` : ''}
+              <div class="eg-sbar-edit-form" data-npc-edit-form="${escapeHtml(npcId)}" ${isEditing ? '' : 'hidden'}>
+                ${editFormRows}
+              </div>
+              ${!isEditing && statusBadges.length > 0 ? `<div class="eg-sbar-badges">${statusBadges.join('')}</div>` : ''}
+              ${!isEditing && detailLines.length > 0 ? `<div class="eg-sbar-fields">${detailLines.join('')}</div>` : ''}
               ${abilities.length > 0 ? `<div class="eg-sbar-abilities"><span class="eg-sbar-field-label">专长</span>${abilities.map(a => `<span class="eg-sbar-ability-tag">${escapeHtml(a)}</span>`).join('')}</div>` : ''}
               ${npcCores.length > 0 ? `<div class="eg-sbar-npc-cores">${npcCores.map((cf, idx) => {
                   const coreKey = `npc:${npcId}:${cf.factId || cf.shortId || idx}`;
                   const isCoreExpanded = ui.expandedCoreIds.has(coreKey);
                   return `<div class="eg-sbar-core-item ${isCoreExpanded ? 'is-expanded' : ''}" data-sbar-action="toggle-core-expand" data-core-key="${escapeHtml(coreKey)}" data-fact-id="${escapeHtml(cf.factId || cf.shortId || '')}" role="button" tabindex="0" aria-expanded="${isCoreExpanded ? 'true' : 'false'}" title="点击展开/收起完整核心记忆"><div class="eg-sbar-core-meta"><span class="eg-sbar-core-star" aria-hidden="true">⭐</span>${cf.storyTime ? `<span class="eg-sbar-core-time">${escapeHtml(cf.storyTime)}</span>` : ''}</div><div class="eg-sbar-core-text">${escapeHtml(cf.content || '')}</div></div>`;
               }).join('')}</div>` : ''}
-              ${(!statusBadges.length && !detailLines.length && !abilities.length && !npcCores.length) ? '<div class="eg-sbar-card-muted">暂无状态记录（对话推进后自动更新，或点右上角「改状态」手填）</div>' : ''}
-              <div class="eg-sbar-edit-form" data-npc-edit-form="${escapeHtml(npcId)}" ${isEditing ? '' : 'hidden'}>
-                ${editFormRows}
-              </div>
+              ${!isEditing && (!statusBadges.length && !detailLines.length && !abilities.length && !npcCores.length) ? '<div class="eg-sbar-card-muted">暂无状态记录（对话推进后自动更新，或点右上角「改状态」手填）</div>' : ''}
             </article>`;
         }).join('')
         : (showProtagonist && vm.npcs.length === 0

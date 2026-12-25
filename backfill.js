@@ -1,6 +1,7 @@
 // TRANS-AM uses this fingerprint to bind an archive entry to the selected chat swipe.
 import { GHOST_HIDE_META_KEY } from './ghost_hide.js';
 import { normalizeStoryTime } from './long_term_graph_rag.js';
+const OOC_FLOOR_META_KEY = 'epistemic_graph_ooc';
 const META = 'ta_big_summary_v1';
 function hash(text, value = 2166136261) {
     for (let i = 0; i < text.length; i++) value = Math.imul(value ^ text.charCodeAt(i), 16777619);
@@ -26,8 +27,8 @@ export function summaryBook(ctx) {
     return (meta?.book || (meta?.ownerChatId ? '' : ctx.chatMetadata?.world_info) || '').trim();
 }
 
-export const NARRATIVE_STRIP_RE = /<(ta_graph_delta|graph_op|ta_npc_inner|tw_npc_inner|ta_inner|ta_plan|ta_resolve|thinking|think|thought)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi;
-export const QUERY_NOISE_TAG_RE = /<(ta_graph_delta|graph_op|ta_npc_inner|tw_npc_inner|ta_inner|ta_plan|ta_resolve|thinking|think|thought|ta_status|ta_choices|ta_hub|ta_record|UpdateVariable|JSONPatch)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)|\[第\d+楼历史隔离：[^\]]*\]|【本角色未注意到该段细节】|【未察觉细节】/gi;
+export const NARRATIVE_STRIP_RE = /<(ta_graph_delta|ta_graph_retcon|graph_op|ta_npc_inner|tw_npc_inner|ta_inner|ta_plan|ta_resolve|thinking|think|thought)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi;
+export const QUERY_NOISE_TAG_RE = /<(ta_graph_delta|ta_graph_retcon|graph_op|ta_npc_inner|tw_npc_inner|ta_inner|ta_plan|ta_resolve|thinking|think|thought|ta_status|ta_choices|ta_hub|ta_record|UpdateVariable|JSONPatch)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)|\[第\d+楼历史隔离：[^\]]*\]|【本角色未注意到该段细节】|【未察觉细节】/gi;
 
 export const DEFAULT_BACKFILL_STORY_FILTER = Object.freeze({
     includeTags: '',
@@ -37,13 +38,13 @@ export const DEFAULT_BACKFILL_STORY_FILTER = Object.freeze({
 });
 
 export const DEFAULT_ASSISTANT_NOISE_TAGS = Object.freeze([
-    'ta_graph_delta', 'graph_op', 'thinking', 'think', 'thought', 'ta_resolve',
+    'ta_graph_delta', 'ta_graph_retcon', 'graph_op', 'thinking', 'think', 'thought', 'ta_resolve',
     'ta_plan', 'ta_status', 'ta_hub', 'ta_record', 'ta_user_record', 'ta_choices', 'ta_npc_inner', 'ta_noise_pad', 'ta_source',
     'tw_plan', 'tw_status', 'tw_hub', 'tw_record', 'tw_user_record', 'tw_choices', 'tw_npc_inner', 'tw_noise_pad', 'tw_source',
     'UpdateVariable', 'JSONPatch', 'VariableUpdate', 'style', 'script',
 ]);
 
-const DEFAULT_ASSISTANT_STRIP_RE = /<(ta_graph_delta|graph_op|thinking|think|thought|ta_resolve|(?:ta|tw)_(?:plan|status|hub|record|user_record|choices|npc_inner|noise_pad|source)|UpdateVariable|JSONPatch|VariableUpdate|style|script)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi;
+const DEFAULT_ASSISTANT_STRIP_RE = /<(ta_graph_delta|ta_graph_retcon|graph_op|thinking|think|thought|ta_resolve|(?:ta|tw)_(?:plan|status|hub|record|user_record|choices|npc_inner|noise_pad|source)|UpdateVariable|JSONPatch|VariableUpdate|style|script)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi;
 
 const VALID_TAG_NAME_RE = /^[\p{L}\p{N}_][\p{L}\p{N}_:.-]*$/u;
 const ALLOWED_REGEX_FLAGS_RE = /^[gimsu]*$/;
@@ -1105,7 +1106,7 @@ export function planSources(ctx, bookName, book, onlyBook = false, { tailReserve
         const chatLen = Array.isArray(ctx.chat) ? ctx.chat.length : 0;
         const maxGapIndex = tailReserve > 0 ? Math.max(0, chatLen - tailReserve) : chatLen;
         ctx.chat.forEach((m, i) => {
-            if (i >= maxGapIndex || archived.has(i) || (m.is_system && m.extra?.[GHOST_HIDE_META_KEY] !== true)) return;
+            if (i >= maxGapIndex || archived.has(i) || m?.extra?.[OOC_FLOOR_META_KEY] === true || (m.is_system && m.extra?.[GHOST_HIDE_META_KEY] !== true)) return;
             const { role, text } = rowData(m);
             if (role !== 'assistant') {
                 if (text.trim()) sources.push({ key: JSON.stringify(['chat', i]), refs: [[i, floorStamp(m)]], text: (m.name || role) + '：' + text });
@@ -1204,10 +1205,18 @@ export function estimateTokens(text) {
     return Math.ceil(total);
 }
 
+const THINKING_MODEL_RE = /gemini-2\.5|gemini-3|gemini-4|gemini-helium|claude-3\.7|claude-3-7|claude-4|claude-sonnet-4|claude-opus-4|gpt-5|\bo1(?:-|\b)|\bo3(?:-|\b)|\bo4(?:-|\b)|deepseek-r1|deepseek-reasoner|\bqwq\b|qwen-?3|thinking|reasoner/i;
+
+export function isThinkingCapableModel(model = '') {
+    const modelLower = String(model || '').trim().toLowerCase();
+    return Boolean(modelLower && THINKING_MODEL_RE.test(modelLower));
+}
+
 export function resolveBackfillBudget({ batchTokens = 0, model = '', maxContext = 0 } = {}) {
     const rawManual = Number(batchTokens);
     const isManual = Number.isFinite(rawManual) && rawManual > 0;
     const modelLower = String(model || '').trim().toLowerCase();
+    const isThinkingModel = isThinkingCapableModel(modelLower);
     const rawMaxContext = Number(maxContext);
     const validMaxContext = Number.isFinite(rawMaxContext) && rawMaxContext > 0 ? Math.floor(rawMaxContext) : 0;
 
@@ -1215,7 +1224,7 @@ export function resolveBackfillBudget({ batchTokens = 0, model = '', maxContext 
     if (isManual) {
         inputTokens = clampInt(rawManual, 1500, 200000);
     } else {
-        if (/gemini-2\.5|gemini-3|gemini-4|gemini-pro|gemini-flash|claude-3\.5|claude-3-5|claude-3\.7|claude-4|claude-sonnet-4|claude-opus-4|gpt-4\.1|gpt-5/.test(modelLower)) {
+        if (/gemini-2\.5|gemini-3|gemini-4|gemini-helium|gemini-pro|gemini-flash|claude-3\.5|claude-3-5|claude-3\.7|claude-4|claude-sonnet-4|claude-opus-4|gpt-4\.1|gpt-5/.test(modelLower)) {
             inputTokens = 100000;
         } else if (/deepseek|gpt-4o|qwen|glm-4|moonshot|kimi/.test(modelLower)) {
             inputTokens = 48000;
@@ -1234,9 +1243,11 @@ export function resolveBackfillBudget({ batchTokens = 0, model = '', maxContext 
         : clampInt(Math.floor(inputTokens / 1200), 4, 24);
 
     let maxOutputTokens = 16384;
-    if (/gemini-2\.5|gemini-3|gemini-4/.test(modelLower)) {
+    if (/gemini-2\.5|gemini-3|gemini-4|gemini-helium/.test(modelLower)) {
+        maxOutputTokens = 65536;
+    } else if (isThinkingModel) {
         maxOutputTokens = 32768;
-    } else if (/claude-3\.5|claude-3-5|claude-3\.7|claude-4|claude-sonnet-4|claude-opus-4|gpt-4\.1|gpt-5/.test(modelLower)) {
+    } else if (/claude-3\.5|claude-3-5|gpt-4\.1/.test(modelLower)) {
         maxOutputTokens = 16384;
     } else if (/deepseek/.test(modelLower)) {
         maxOutputTokens = 8192;
@@ -1246,8 +1257,20 @@ export function resolveBackfillBudget({ batchTokens = 0, model = '', maxContext 
         inputTokens,
         maxCount,
         maxOutputTokens,
+        isThinkingModel,
         mode: isManual ? 'manual' : 'auto',
     };
+}
+
+export function computeBackfillResponseLength({ budget = null, batchLength = 1, omitResponseLength = false } = {}) {
+    if (omitResponseLength) return undefined;
+    if (budget?.isThinkingModel) {
+        return Math.max(32768, Number(budget.maxOutputTokens) || 65536);
+    }
+    return Math.min(
+        Number(budget?.maxOutputTokens) || 16384,
+        Math.max(8192, 4096 + Math.max(1, Number(batchLength) || 1) * 800)
+    );
 }
 
 export function estimateBatchTokens(batch, { overheadTokens = 900, perSourceOverheadTokens = 32 } = {}) {
@@ -1269,7 +1292,8 @@ export function nextBatch(sources, graph, maxCountOrOptions = 2, maxChars = 3600
         const maxCount = Math.max(1, Number(maxCountOrOptions.maxCount ?? 64) || 64);
         let usedTokens = overheadTokens;
         for (const s of sources) {
-            if (graph.events.get(s.key)?.backfill?.stamp === s.stamp) continue;
+            const receipt = graph.events.get(s.key)?.backfill;
+            if (receipt?.stamp === s.stamp && receipt.usable !== false) continue;
             const itemTokens = estimateTokens(s.text) + perSourceOverheadTokens;
             if (batch.length && (batch.length >= maxCount || usedTokens + itemTokens > maxTokens)) break;
             batch.push(s);
@@ -1280,7 +1304,8 @@ export function nextBatch(sources, graph, maxCountOrOptions = 2, maxChars = 3600
     const maxCount = maxCountOrOptions;
     let chars = 0;
     for (const s of sources) {
-        if (graph.events.get(s.key)?.backfill?.stamp === s.stamp) continue;
+        const receipt = graph.events.get(s.key)?.backfill;
+        if (receipt?.stamp === s.stamp && receipt.usable !== false) continue;
         if (batch.length && (batch.length >= maxCount || chars + s.text.length > maxChars)) break;
         batch.push(s);
         chars += s.text.length;
@@ -1438,6 +1463,7 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime } = {}
         const ids = new Map();
         const facts = [];
         const warnings = [];
+        const attemptedFacts = item.facts.length;
         let skippedFacts = 0;
         for (const f of item.facts) {
             totalAttemptedFacts++;
@@ -1523,6 +1549,8 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime } = {}
             },
             facts,
             epistemicGrants: grants,
+            attemptedFacts,
+            skippedFacts,
             skipped: skippedCount,
             skippedCount,
             warnings,
@@ -1530,6 +1558,13 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime } = {}
     });
     if (totalAttemptedFacts > 0 && totalValidFacts === 0) throw Error('事实缺少可核对的来源引文，当前批未保存');
     return decoded;
+}
+
+export function isBackfillItemUsable(item) {
+    if (!item || typeof item !== 'object') return false;
+    if (Array.isArray(item.facts) && item.facts.length > 0) return true;
+    if (item.event?.backfill?.book) return false;
+    return Number(item.attemptedFacts || 0) === 0 && Number(item.skippedFacts || 0) === 0;
 }
 
 export function updateCoverage(graph, sources) {

@@ -1,6 +1,6 @@
 export const DISPLAY_HIDE_REGEX_ID = 'epistemic-graph-rag-hide-tags-v1';
 export const DISPLAY_HIDE_SCRIPT_NAME = '哈罗记忆库 (Epistemic GraphRAG)：隐藏 <ta_graph_delta> / <graph_op>';
-export const DISPLAY_HIDE_FIND_REGEX = '/\\s*(?:<ta_graph_delta\\b[^>]*>[\\s\\S]*?(?:<\\/ta_graph_delta\\s*>|$)|<graph_op\\b[^>]*>[\\s\\S]*?(?:<\\/graph_op\\s*>|$))/gi';
+export const DISPLAY_HIDE_FIND_REGEX = '/\\s*(?:<ta_graph_delta\\b[^>]*>[\\s\\S]*?(?:<\\/ta_graph_delta\\s*>|$)|<graph_op\\b[^>]*>[\\s\\S]*?(?:<\\/graph_op\\s*>|$)|<ta_graph_retcon\\b[^>]*>[\\s\\S]*?(?:<\\/ta_graph_retcon\\s*>|$))/gi';
 
 export function buildDisplayHideRegexScript() {
     return {

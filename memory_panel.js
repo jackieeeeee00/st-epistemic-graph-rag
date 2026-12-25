@@ -15,8 +15,13 @@ let seedPreview = null;
 let mergeDraft = null;
 let mergePreview = null;
 let mergePreviewSeq = 0;
+const FACT_PAGE_SIZE = 40;
+const CORE_PAGE_SIZE = 30;
 let memorySearchQuery = '';
 let memoryFilter = 'all';
+let factRenderLimit = FACT_PAGE_SIZE;
+let coreRenderLimit = CORE_PAGE_SIZE;
+let lastFeedFilterKey = '';
 let editingFactId = '';
 let editingFactDraft = null;
 const expandedEpisodeIds = new Set();
@@ -311,7 +316,7 @@ function panelHtml(state = {}) {
     const pluginHiddenCount = Number(inspector.pluginHiddenCount) || 0;
     const timelineLabel = inspector.timeAnchor?.currentLabel ? ` · 时间轴：${escapeHtml(inspector.timeAnchor.currentLabel)}` : '';
     const chatLabel = inspector.chatId || state.chatName || (state.hasChat ? '当前聊天' : '未打开聊天');
-    const version = "v0.8.12";
+    const version = "v0.8.13";
     
     return `
   <div id="${ROOT_ID}" class="eg-panel-modal${mobileHeaderCollapsed ? ' is-mobile-header-collapsed' : ''}">
@@ -1183,9 +1188,11 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
          if (wbActions.style) wbActions.style.display = 'flex';
          const mergeDisabled = isArchivedNpc || !state.hasChat || Boolean(state.running) || activeOnlyNpcs.length < 2;
          wbActions.innerHTML = isArchivedNpc
-           ? `<button class="eg-btn eg-btn-accent-soft" type="button" data-action="restoreNpc" data-npc-id="${escapeHtml(selectedNpcId)}" ${state.running ? 'disabled' : ''}>移回活跃</button>`
+           ? `<button class="eg-btn eg-btn-accent-soft" type="button" data-action="restoreNpc" data-npc-id="${escapeHtml(selectedNpcId)}" ${state.running ? 'disabled' : ''}>移回活跃</button>
+              <button class="eg-btn eg-btn-ghost eg-btn-danger" type="button" data-action="deleteNpc" data-npc-id="${escapeHtml(selectedNpcId)}" ${state.running ? 'disabled' : ''}>删除角色</button>`
            : `<button class="eg-btn eg-btn-ghost" type="button" data-action="openMergeNpc" ${mergeDisabled ? 'disabled' : ''}>合并到…</button>
-              <button class="eg-btn eg-btn-ghost" type="button" data-action="archiveNpc" ${state.running ? 'disabled' : ''}>移入背景</button>`;
+              <button class="eg-btn eg-btn-ghost" type="button" data-action="archiveNpc" ${state.running ? 'disabled' : ''}>移入背景</button>
+              <button class="eg-btn eg-btn-ghost eg-btn-danger" type="button" data-action="deleteNpc" data-npc-id="${escapeHtml(selectedNpcId)}" ${state.running ? 'disabled' : ''}>删除角色</button>`;
        }
     }
     
@@ -1270,24 +1277,72 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
         return haystack.includes(q);
     });
     
+    const feedFilterKey = `${inspector.chatId || ''}|${selectedNpcId}|${memorySearchQuery}|${memoryFilter}`;
+    if (feedFilterKey !== lastFeedFilterKey) {
+        lastFeedFilterKey = feedFilterKey;
+        factRenderLimit = FACT_PAGE_SIZE;
+        coreRenderLimit = CORE_PAGE_SIZE;
+    }
+
     if (!items.length) {
         listNode.innerHTML = '<div class="eg-empty-state">没有符合当前搜索或筛选条件的记忆。</div>';
         return;
     }
-    
+
     const cores = items.filter(m => m.isCore).sort((a,b)=>a.messageId - b.messageId);
     const others = items.filter(m => !m.isCore).sort((a,b)=>b.messageId - a.messageId);
-    
+
+    if (editingFactId) {
+        const matchesEditing = item => item.factId === editingFactId
+            || (Array.isArray(item.childFacts) && item.childFacts.some(c => c?.factId === editingFactId));
+        const coreIdx = cores.findIndex(matchesEditing);
+        if (coreIdx >= coreRenderLimit) {
+            coreRenderLimit = coreIdx + 1;
+        }
+        const otherIdx = others.findIndex(matchesEditing);
+        if (otherIdx >= factRenderLimit) {
+            factRenderLimit = otherIdx + 1;
+        }
+    }
+
+    const visibleCores = cores.slice(0, coreRenderLimit);
+    const visibleOthers = others.slice(0, factRenderLimit);
+
     let html = '';
-    if(cores.length) {
+    if (cores.length) {
       html += `<div class="eg-section-divider gold">⭐ 核心态度记忆（${cores.length}）</div>`;
-      html += cores.map(item => renderFactCard(item, { isAllView, isProtagonistView })).join('');
+      html += visibleCores.map(item => renderFactCard(item, { isAllView, isProtagonistView, allNpcs })).join('');
+      if (cores.length > visibleCores.length) {
+        const remainingCores = cores.length - visibleCores.length;
+        html += `<div class="eg-feed-load-more" data-wb="coreLoadMore">
+          <span class="eg-feed-load-more-status">已显示 ${visibleCores.length} / ${cores.length} 条核心记忆</span>
+          <div class="eg-feed-load-more-actions">
+            <button type="button" class="eg-btn eg-btn-ghost" data-action="loadMoreCores">展开剩余 ${remainingCores} 条核心记忆</button>
+          </div>
+        </div>`;
+      }
     }
-    if(others.length) {
+    if (others.length) {
       html += `<div class="eg-section-divider">🕒 大事件与记忆明细（${others.length}）</div>`;
-      html += others.map(item => renderFactCard(item, { isAllView, isProtagonistView })).join('');
+      html += visibleOthers.map(item => renderFactCard(item, { isAllView, isProtagonistView, allNpcs })).join('');
+      if (others.length > visibleOthers.length) {
+        const remaining = others.length - visibleOthers.length;
+        const nextBatch = Math.min(FACT_PAGE_SIZE, remaining);
+        const slowHint = remaining > 200 ? '（大列表可能较慢）' : '';
+        html += `<div class="eg-feed-load-more" data-wb="factLoadMore">
+          <span class="eg-feed-load-more-status">已显示 ${visibleOthers.length} / ${others.length} 条记忆</span>
+          <div class="eg-feed-load-more-actions">
+            <button type="button" class="eg-btn eg-btn-accent-soft" data-action="loadMoreFacts">再加载 ${nextBatch} 条</button>
+            <button type="button" class="eg-btn eg-btn-ghost" data-action="showAllFacts">显示全部（剩余 ${remaining} 条）${slowHint}</button>
+          </div>
+        </div>`;
+      }
     }
+    const prevScrollTop = listOnly && typeof listNode.scrollTop === 'number' ? listNode.scrollTop : 0;
     listNode.innerHTML = html;
+    if (listOnly && prevScrollTop > 0 && typeof listNode.scrollTop === 'number') {
+        listNode.scrollTop = prevScrollTop;
+    }
 }
 
 function renderFactTagsHtml(item) {
@@ -1307,13 +1362,13 @@ function renderFactTagsHtml(item) {
     return `<div class="eg-fact-tags">${entHtml}${kwHtml}</div>`;
 }
 
-function renderFactEditorHtml(item, { isAllView = false, isChild = false } = {}) {
+function renderFactEditorHtml(item, { isAllView = false, isProtagonistView = false, isChild = false, allNpcs = [] } = {}) {
     const factId = String(item?.factId || '');
     const hasDraft = Boolean(editingFactDraft && editingFactDraft.factId === factId);
     const contentVal = hasDraft && editingFactDraft.content !== undefined
         ? String(editingFactDraft.content)
         : String(item?.content ?? '');
-    const showDistorted = !isAllView && Boolean(item?.distortedContent);
+    const showDistorted = !isAllView && !isProtagonistView && Boolean(item?.distortedContent);
     const distortedVal = hasDraft && editingFactDraft.distortedContent !== undefined
         ? String(editingFactDraft.distortedContent)
         : String(item?.distortedContent ?? '');
@@ -1324,6 +1379,41 @@ function renderFactEditorHtml(item, { isAllView = false, isChild = false } = {})
         ? String(editingFactDraft.keywords)
         : (Array.isArray(item?.keywords) ? item.keywords.join('、') : '');
     const contentLabel = item?.isEpisode ? '大事件总览摘要' : '原子记忆内容';
+
+    const showKnowers = !isChild && (isAllView || isProtagonistView || Array.isArray(item?.knowers));
+    let knowersEditorHtml = '';
+    if (showKnowers) {
+        const candidateMap = new Map();
+        for (const npc of (Array.isArray(allNpcs) ? allNpcs : [])) {
+            const id = String(npc?.id || '').trim();
+            if (!id || id === '__ALL__' || id === '__USER__') continue;
+            candidateMap.set(id, { id, name: String(npc?.name || id), isArchived: Boolean(npc?.isArchived) });
+        }
+        const itemKnowers = Array.isArray(item?.knowers) ? item.knowers : [];
+        for (const k of itemKnowers) {
+            const id = typeof k === 'string' ? k.trim() : String(k?.id || '').trim();
+            if (!id || id === '__ALL__' || id === '__USER__' || candidateMap.has(id)) continue;
+            const name = typeof k === 'object' && k?.name ? String(k.name) : id;
+            candidateMap.set(id, { id, name, isArchived: false });
+        }
+        const selectedKnowerIds = hasDraft && Array.isArray(editingFactDraft.knowers)
+            ? new Set(editingFactDraft.knowers.map(x => String(x || '').trim()).filter(Boolean))
+            : new Set(itemKnowers.map(k => (typeof k === 'string' ? k.trim() : String(k?.id || '').trim())).filter(Boolean));
+        const knowerCandidates = [...candidateMap.values()];
+        knowersEditorHtml = `<div class="eg-fact-editor-field" data-role="edit-knowers">
+        <span class="eg-fact-editor-label">知情人（点击勾选/取消）</span>
+        <div class="eg-knower-editor-list">${
+            knowerCandidates.length > 0
+                ? knowerCandidates.map(npc => {
+                    const isChecked = selectedKnowerIds.has(npc.id);
+                    const suffix = npc.isArchived ? '（背景）' : '';
+                    return `<label class="eg-knower-check-chip"><input type="checkbox" data-role="edit-knower-checkbox" value="${escapeHtml(npc.id)}" ${isChecked ? 'checked' : ''}><span>${escapeHtml(npc.name + suffix)}</span></label>`;
+                }).join('')
+                : '<span class="eg-fact-editor-hint">暂无可选角色</span>'
+        }</div>
+        <span class="eg-fact-editor-hint">勾选知晓该记忆的角色；全部取消则保留为无 NPC 知情（可设为旁白背景）</span>
+      </div>`;
+    }
 
     return `<div class="eg-fact-editor" data-fact-editor="${escapeHtml(factId)}" data-fact-id="${escapeHtml(factId)}" data-is-child="${isChild ? '1' : '0'}">
       <label class="eg-fact-editor-field">
@@ -1345,6 +1435,7 @@ function renderFactEditorHtml(item, { isAllView = false, isChild = false } = {})
         <input class="eg-text-pole" type="text" data-role="edit-keywords" value="${escapeHtml(keywordsVal)}" placeholder="例如：触发词、动作、特征">
         <span class="eg-fact-editor-hint">用于对话直接匹配与大事件细节下钻（逗号、顿号或换行分隔）</span>
       </label>
+      ${knowersEditorHtml}
       <div class="eg-fact-editor-actions">
         <button type="button" class="eg-btn eg-btn-accent" data-action="saveFactEditor" data-fact-id="${escapeHtml(factId)}" data-is-child="${isChild ? '1' : '0'}">保存修改</button>
         <button type="button" class="eg-btn eg-btn-ghost" data-action="cancelFactEditor" data-fact-id="${escapeHtml(factId)}" data-is-child="${isChild ? '1' : '0'}">取消</button>
@@ -1352,7 +1443,7 @@ function renderFactEditorHtml(item, { isAllView = false, isChild = false } = {})
     </div>`;
 }
 
-function renderFactCard(item, { isAllView = selectedNpcId === '__ALL__', isProtagonistView = selectedNpcId === '__USER__' } = {}) {
+function renderFactCard(item, { isAllView = selectedNpcId === '__ALL__', isProtagonistView = selectedNpcId === '__USER__', allNpcs = [] } = {}) {
     const isSharedPerspective = Boolean(isAllView || isProtagonistView);
     const shortId = item.shortId || item.factId;
     const floorNum = Number(item.messageId ?? 0);
@@ -1406,7 +1497,7 @@ function renderFactCard(item, { isAllView = selectedNpcId === '__ALL__', isProta
                    <button type="button" class="eg-btn-star ${c.isCore ? 'is-core' : ''}" data-action="toggleFactCore" data-fact-id="${escapeHtml(c.factId)}" data-is-core="${c.isCore ? '1' : '0'}" aria-pressed="${c.isCore ? 'true' : 'false'}" title="升格独立核心记忆">${c.isCore?'⭐':'☆'}</button>
                  </div>
                </div>
-               ${cEditing ? renderFactEditorHtml(c, { isAllView: isSharedPerspective, isChild: true }) : ''}
+               ${cEditing ? renderFactEditorHtml(c, { isAllView: isSharedPerspective, isProtagonistView, isChild: true, allNpcs }) : ''}
              </div>`;
           }).join('')}</div>`;
        }
@@ -1425,7 +1516,7 @@ function renderFactCard(item, { isAllView = selectedNpcId === '__ALL__', isProta
           <div class="eg-card-content">${escapeHtml(displayText)}</div>
           ${tagsHtml}
           ${knowersHtml}
-          ${isEditingSelf ? renderFactEditorHtml(item, { isAllView: isSharedPerspective, isChild: false }) : ''}
+          ${isEditingSelf ? renderFactEditorHtml(item, { isAllView: isAllView, isProtagonistView, isChild: false, allNpcs }) : ''}
           ${childHtml}
           <div class="eg-card-footer">
             <div class="eg-card-actions">
@@ -1451,7 +1542,7 @@ function renderFactCard(item, { isAllView = selectedNpcId === '__ALL__', isProta
        ${tagsHtml}
        ${conflict ? `<div style="font-size:12px; color:var(--hr-red); margin-top:4px;">冲突存疑: ${escapeHtml(conflict.distortedContent||'')}</div>` : ''}
        ${knowersHtml}
-       ${isEditingSelf ? renderFactEditorHtml(item, { isAllView: isSharedPerspective, isChild: false }) : ''}
+       ${isEditingSelf ? renderFactEditorHtml(item, { isAllView: isAllView, isProtagonistView, isChild: false, allNpcs }) : ''}
        <div class="eg-card-footer">
          <div class="eg-card-actions">
            <button type="button" class="eg-btn eg-btn-ghost" data-action="openFactEditor" data-fact-id="${escapeHtml(item.factId)}" data-is-child="0">编辑</button>
@@ -1969,7 +2060,7 @@ async function handleClick(event) {
             switchTab('backfill');
             return;
         }
-        if (['createNpc', 'archiveNpc', 'restoreNpc', 'loadCharacterSeed', 'importCharacterSeed', 'openMergeNpc', 'cancelMergeNpc', 'confirmMergeNpc'].includes(action)) {
+        if (['createNpc', 'archiveNpc', 'restoreNpc', 'deleteNpc', 'loadCharacterSeed', 'importCharacterSeed', 'openMergeNpc', 'cancelMergeNpc', 'confirmMergeNpc'].includes(action)) {
             const panel = root();
             const state = actions.getState();
             const chatId = state.inspector?.chatId;
@@ -1996,6 +2087,20 @@ async function handleClick(event) {
                 } else if (action === 'restoreNpc') {
                     const result = await actions.restoreNpc(button.dataset.npcId);
                     if (stillHere()) selectedNpcId = result?.npcId || button.dataset.npcId || selectedNpcId;
+                } else if (action === 'deleteNpc') {
+                    const targetNpcId = button.dataset.npcId || npcId;
+                    if (!targetNpcId || targetNpcId === '__ALL__' || targetNpcId === '__USER__') return;
+                    if (!actions?.deleteNpc) throw Error('当前版本暂不支持删除角色');
+                    const confirmMsg = `确定彻底删除角色「${targetNpcId}」吗？该角色会从角色列表中永久移除，其既有记忆将保留为共同历史或转入「旁白背景设定」（不会丢失剧情）。`;
+                    if (typeof globalThis.confirm === 'function' && !globalThis.confirm(confirmMsg)) {
+                        return;
+                    }
+                    const result = await actions.deleteNpc(targetNpcId);
+                    if (stillHere()) {
+                        selectedNpcId = '__ALL__';
+                        render(panel, actions.getState());
+                        setNotice(`✓ 已删除角色「${result?.deletedNpcId || targetNpcId}」（${result?.preservedSharedFacts ?? 0} 条共同记忆已保留，${result?.convertedBackgroundFacts ?? 0} 条转入旁白背景）`, 'ok');
+                    }
                 } else if (action === 'openMergeNpc') {
                     if (state.running) throw Error('回填期间不能合并角色，请等待当前记忆任务结束');
                     const npcs = Array.isArray(state.inspector?.npcs) ? state.inspector.npcs : [];
@@ -2051,10 +2156,28 @@ async function handleClick(event) {
             }
             return;
         }
+        if (action === 'loadMoreFacts') {
+            factRenderLimit += FACT_PAGE_SIZE;
+            renderWorkbench(actions?.getState?.(), { listOnly: true });
+            return;
+        }
+        if (action === 'showAllFacts') {
+            factRenderLimit = Infinity;
+            renderWorkbench(actions?.getState?.(), { listOnly: true });
+            return;
+        }
+        if (action === 'loadMoreCores') {
+            coreRenderLimit += CORE_PAGE_SIZE;
+            renderWorkbench(actions?.getState?.(), { listOnly: true });
+            return;
+        }
         if (action === 'selectNpc') {
             selectedNpcId = button.dataset.npcId || '';
             editingFactId = '';
             editingFactDraft = null;
+            factRenderLimit = FACT_PAGE_SIZE;
+            coreRenderLimit = CORE_PAGE_SIZE;
+            lastFeedFilterKey = '';
             panel?.querySelector('#mobileDrawer')?.classList.remove('open');
             renderWorkbench(actions?.getState?.());
             return;
@@ -2075,6 +2198,9 @@ async function handleClick(event) {
         if (action === 'cancelFactEditor') {
             editingFactId = '';
             editingFactDraft = null;
+            factRenderLimit = FACT_PAGE_SIZE;
+            coreRenderLimit = CORE_PAGE_SIZE;
+            lastFeedFilterKey = '';
             renderWorkbench(actions?.getState?.(), { listOnly: true });
             return;
         }
@@ -2088,19 +2214,27 @@ async function handleClick(event) {
             const distortedInput = editorBox?.querySelector('[data-role="edit-distorted"]');
             const entitiesInput = editorBox?.querySelector('[data-role="edit-entities"]');
             const keywordsInput = editorBox?.querySelector('[data-role="edit-keywords"]');
+            const knowersBox = editorBox?.querySelector('[data-role="edit-knowers"]');
 
             const rawContent = String(contentInput?.value ?? '');
             const content = rawContent.trim();
             const rawDistorted = distortedInput ? String(distortedInput.value ?? '') : undefined;
             const rawEntities = String(entitiesInput?.value ?? '');
             const rawKeywords = String(keywordsInput?.value ?? '');
+            const selectedKnowers = knowersBox
+                ? [...knowersBox.querySelectorAll('input[data-role="edit-knower-checkbox"]')]
+                    .filter(cb => cb.checked)
+                    .map(cb => String(cb.value || '').trim())
+                    .filter(Boolean)
+                : undefined;
 
             editingFactDraft = {
                 factId,
                 content: rawContent,
                 distortedContent: rawDistorted,
                 entities: rawEntities,
-                keywords: rawKeywords
+                keywords: rawKeywords,
+                ...(selectedKnowers !== undefined ? { knowers: selectedKnowers } : {})
             };
 
             if (!content) {
@@ -2126,6 +2260,9 @@ async function handleClick(event) {
                 patch.npcId = selectedNpcId;
                 patch.distortedContent = rawDistorted.trim();
             }
+            if (selectedKnowers !== undefined) {
+                patch.knowers = selectedKnowers;
+            }
 
             button.disabled = true;
             const prevLabel = button.textContent;
@@ -2146,7 +2283,7 @@ async function handleClick(event) {
                 }
                 editingFactId = '';
                 editingFactDraft = null;
-                setNotice('✓ 已保存记忆与转跳词', 'ok');
+                setNotice(selectedKnowers !== undefined ? '✓ 已保存记忆、知情人与转跳词' : '✓ 已保存记忆与转跳词', 'ok');
                 refreshMemoryPanel();
             } catch (err) {
                 setNotice(err?.message || String(err), 'error', 0);
@@ -2408,6 +2545,36 @@ function bindPanel() {
     const panel = root();
     if (!panel) return;
     panel.addEventListener('click', handleClick);
+    const feedScroll = panel.querySelector?.('.eg-feed-scroll') || panel.querySelector?.('[data-wb="memoryList"]');
+    if (feedScroll && typeof feedScroll.addEventListener === 'function') {
+        let scrollRafPending = false;
+        let lastScrollLoadAt = 0;
+        feedScroll.addEventListener('scroll', () => {
+            if (scrollRafPending) return;
+            scrollRafPending = true;
+            const runCheck = () => {
+                scrollRafPending = false;
+                const now = Date.now();
+                if (now - lastScrollLoadAt < 120) return;
+                const scrollTop = Number(feedScroll.scrollTop) || 0;
+                const clientHeight = Number(feedScroll.clientHeight) || 0;
+                const scrollHeight = Number(feedScroll.scrollHeight) || 0;
+                if (scrollHeight <= 0 || clientHeight <= 0) return;
+                if (scrollTop + clientHeight >= scrollHeight - 240) {
+                    const loadMoreBtn = feedScroll.querySelector?.('[data-action="loadMoreFacts"]');
+                    if (!loadMoreBtn) return;
+                    lastScrollLoadAt = now;
+                    factRenderLimit += FACT_PAGE_SIZE;
+                    renderWorkbench(actions?.getState?.(), { listOnly: true });
+                }
+            };
+            if (typeof requestAnimationFrame === 'function') {
+                requestAnimationFrame(runCheck);
+            } else {
+                setTimeout(runCheck, 16);
+            }
+        });
+    }
     panel.querySelector('[data-wb="narratorBackground"]')?.addEventListener('toggle', () => {
         renderNarratorCandidates(panel, actions.getState());
     });
@@ -2441,6 +2608,9 @@ function bindPanel() {
             selectedNpcId = target.value;
             editingFactId = '';
             editingFactDraft = null;
+            factRenderLimit = FACT_PAGE_SIZE;
+            coreRenderLimit = CORE_PAGE_SIZE;
+            lastFeedFilterKey = '';
             renderWorkbench(actions?.getState?.());
             return;
         }
@@ -2946,6 +3116,9 @@ export function openMemoryCenter(initialTab = 'memories', options = {}) {
             selectedNpcId = targetNpcId;
             editingFactId = '';
             editingFactDraft = null;
+            factRenderLimit = FACT_PAGE_SIZE;
+            coreRenderLimit = CORE_PAGE_SIZE;
+            lastFeedFilterKey = '';
         }
         mobileHeaderCollapsed = getSavedMobileHeaderCollapsed();
         switchTab(activeTab);
@@ -2966,6 +3139,9 @@ export function openMemoryCenter(initialTab = 'memories', options = {}) {
     npcSortMode = 'active';
     memorySearchQuery = '';
     memoryFilter = 'all';
+    factRenderLimit = FACT_PAGE_SIZE;
+    coreRenderLimit = CORE_PAGE_SIZE;
+    lastFeedFilterKey = '';
     editingFactId = '';
     editingFactDraft = null;
     seedPreview = null;
@@ -2999,6 +3175,9 @@ export function openMemoryCenter(initialTab = 'memories', options = {}) {
             mergePreview = null;
             editingFactId = '';
             editingFactDraft = null;
+            factRenderLimit = FACT_PAGE_SIZE;
+            coreRenderLimit = CORE_PAGE_SIZE;
+            lastFeedFilterKey = '';
             mergePreviewSeq++;
             popup = null;
             activePopup = null;

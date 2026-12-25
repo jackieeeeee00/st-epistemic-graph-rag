@@ -1,5 +1,14 @@
 const sessionKeys = new Map();
 
+export const TA_PLUGIN_TAG_SYMBOL = Symbol.for('ta.core.pluginTag');
+export const TA_PLUGIN_BYPASS_SYMBOL = Symbol.for('ta.core.pluginBypass');
+export const TA_PLUGIN_META_SYMBOL = Symbol.for('ta.core.pluginMeta');
+export const TA_PLUGIN_REQUEST_CTX_KEY = '__TA_PLUGIN_REQUEST_CTX__';
+export const TA_PLUGIN_REQUEST_CTX_SYMBOL = Symbol.for('ta.core.pluginRequestCtx');
+export const HARO_MEMORY_PLUGIN_TAG = 'haro_memory';
+export const TA_PLUGIN_BYPASS_TAG = 'ta_plugin_bypass';
+export const HARO_MEMORY_TEXT_MARKER = '[TRANS-AM HARO MEMORY REQUEST]';
+
 const VALID_API_FORMATS = new Set(['auto', 'openai', 'google']);
 const GOOGLE_SAFETY_SETTINGS = [
     { category: 'HARM_CATEGORY_HARASSMENT', threshold: 'BLOCK_NONE' },
@@ -94,19 +103,31 @@ export function normalizeProviderConfig(kind, config = {}, options = {}) {
     return out;
 }
 
+function collectPluginHostScopes(env = globalThis) {
+    const scopes = [];
+    const push = s => {
+        try {
+            if (s && (typeof s === 'object' || typeof s === 'function') && !scopes.includes(s)) {
+                scopes.push(s);
+            }
+        } catch { /* ignore cross-origin */ }
+    };
+    push(env);
+    try { push(env?.window); } catch { /* ignore cross-origin */ }
+    try { push(env?.parent); } catch { /* ignore cross-origin */ }
+    try { push(env?.window?.parent); } catch { /* ignore cross-origin */ }
+    try { push(env?.top); } catch { /* ignore cross-origin */ }
+    try { push(env?.window?.top); } catch { /* ignore cross-origin */ }
+    return scopes;
+}
+
 function getTransAmKernel(env = globalThis) {
-    try {
-        if (env?.__taCoreKernel__) return env.__taCoreKernel__;
-        if (env?.__twintailPlugin__) return env.__twintailPlugin__;
-    } catch { /* ignore */ }
-    try {
-        if (env?.window?.__taCoreKernel__) return env.window.__taCoreKernel__;
-        if (env?.window?.__twintailPlugin__) return env.window.__twintailPlugin__;
-    } catch { /* ignore */ }
-    try {
-        if (env?.window?.top?.__taCoreKernel__) return env.window.top.__taCoreKernel__;
-        if (env?.window?.top?.__twintailPlugin__) return env.window.top.__twintailPlugin__;
-    } catch { /* ignore cross-origin */ }
+    for (const scope of collectPluginHostScopes(env)) {
+        try {
+            if (scope?.__taCoreKernel__) return scope.__taCoreKernel__;
+            if (scope?.__twintailPlugin__) return scope.__twintailPlugin__;
+        } catch { /* ignore cross-origin */ }
+    }
     return null;
 }
 
@@ -115,11 +136,7 @@ const savedBypassStates = new Map();
 
 function collectTwinTailFetchEntries(env) {
     const entries = new Set();
-    const scopes = [];
-    try { if (env) scopes.push(env); } catch { /* ignore */ }
-    try { if (env?.window) scopes.push(env.window); } catch { /* ignore */ }
-    try { if (env?.window?.parent) scopes.push(env.window.parent); } catch { /* ignore */ }
-    try { if (env?.window?.top) scopes.push(env.window.top); } catch { /* ignore */ }
+    const scopes = collectPluginHostScopes(env);
 
     for (const scope of scopes) {
         try {
@@ -161,6 +178,89 @@ export async function withTransAmFetchBypass(fn, env = globalThis) {
 
 export function detectTransAmKernel(env = globalThis) {
     return Boolean(getTransAmKernel(env));
+}
+
+export function supportsHaroMemoryTakeover(env = globalThis) {
+    try {
+        const kernel = getTransAmKernel(env);
+        if (!kernel || typeof kernel !== 'object') return false;
+        if (kernel.capabilities?.haroMemoryTakeover === true) return true;
+        if (kernel.capabilities?.stripHaroMemoryMarker === true) return true;
+        if (typeof kernel.supportsPluginTag === 'function' && kernel.supportsPluginTag(HARO_MEMORY_PLUGIN_TAG) === true) {
+            return true;
+        }
+        return false;
+    } catch {
+        return false;
+    }
+}
+
+export function getActiveTransAmPluginContext(env = globalThis) {
+    for (const scope of collectPluginHostScopes(env)) {
+        try {
+            const slot = scope?.[TA_PLUGIN_REQUEST_CTX_KEY] || scope?.[TA_PLUGIN_REQUEST_CTX_SYMBOL];
+            if (slot && typeof slot === 'object' && slot.active) return slot.active;
+        } catch { /* ignore cross-origin */ }
+    }
+    return null;
+}
+
+export async function withTransAmPluginContext(meta, fn, env = globalThis) {
+    const entry = {
+        pluginTag: meta?.pluginTag || HARO_MEMORY_PLUGIN_TAG,
+        bypass: Boolean(meta?.bypass),
+        mode: meta?.mode || '',
+        transport: meta?.transport || '',
+        op: meta?.op || 'memory',
+        isTest: Boolean(meta?.isTest),
+        startedAt: Date.now(),
+    };
+    const scopes = collectPluginHostScopes(env);
+    const attached = [];
+    for (const scope of scopes) {
+        try {
+            let slot = scope[TA_PLUGIN_REQUEST_CTX_KEY];
+            if (!slot || typeof slot !== 'object' || !Array.isArray(slot.stack)) {
+                slot = { active: null, stack: [] };
+                scope[TA_PLUGIN_REQUEST_CTX_KEY] = slot;
+            }
+            if (!scope[TA_PLUGIN_REQUEST_CTX_SYMBOL]) {
+                scope[TA_PLUGIN_REQUEST_CTX_SYMBOL] = slot;
+            }
+            slot.stack.push(entry);
+            slot.active = entry;
+            attached.push(slot);
+        } catch { /* ignore non-writable / cross-origin */ }
+    }
+    try {
+        return await fn();
+    } finally {
+        for (const slot of attached) {
+            try {
+                const idx = slot.stack.lastIndexOf(entry);
+                if (idx >= 0) slot.stack.splice(idx, 1);
+                slot.active = slot.stack.length ? slot.stack[slot.stack.length - 1] : null;
+            } catch { /* ignore */ }
+        }
+    }
+}
+
+function attachTransAmFetchMetadata(init, { pluginTag, bypass = false, op = 'memory', transport = '', isTest = false } = {}) {
+    if (!init || typeof init !== 'object') return init;
+    init[TA_PLUGIN_TAG_SYMBOL] = pluginTag;
+    init[TA_PLUGIN_BYPASS_SYMBOL] = Boolean(bypass);
+    init[TA_PLUGIN_META_SYMBOL] = {
+        plugin: HARO_MEMORY_PLUGIN_TAG,
+        op,
+        transport,
+        bypass: Boolean(bypass),
+        isTest: Boolean(isTest),
+    };
+    return init;
+}
+
+function isSyntheticLocalTestRequest(systemPrompt = '', prompt = '') {
+    return String(prompt || '').includes('SYNTHETIC_LOCAL_TEST') || String(systemPrompt || '').includes('SYNTHETIC_LOCAL_TEST');
 }
 
 export function isTransAmPluginToolDisabled(env = globalThis) {
@@ -495,25 +595,37 @@ function extractTextFromParts(content) {
         .join('');
 }
 
-function extractChoiceText(data) {
+function isTruncatedFinishReason(reason) {
+    const norm = String(reason || '').trim().toLowerCase();
+    return norm === 'length' || norm === 'max_tokens' || norm === 'max_output_tokens';
+}
+
+function extractChoiceText(data, { onMeta = undefined } = {}) {
     const choice = data?.choices?.[0];
+    const finishReason = choice?.finish_reason ?? choice?.finishReason ?? '';
+    const truncated = isTruncatedFinishReason(finishReason);
     const msg = choice?.message;
     const text = (
         extractTextFromParts(msg?.content) ||
         (typeof choice?.text === 'string' ? choice.text : '') ||
         (typeof data?.content === 'string' ? data.content : '')
     ).trim();
-    if (text) return text;
+    if (text) {
+        onMeta?.({ finishReason, truncated });
+        return text;
+    }
 
     const rawToolArgs = msg?.tool_calls?.[0]?.function?.arguments ?? msg?.function_call?.arguments;
     if (typeof rawToolArgs === 'string' && rawToolArgs.trim()) {
         const trimmedArgs = rawToolArgs.trim();
+        onMeta?.({ finishReason, truncated });
         try {
             const parsed = JSON.parse(trimmedArgs);
             if (typeof parsed?.content === 'string' && parsed.content.trim()) return parsed.content.trim();
             if (typeof parsed?.response === 'string' && parsed.response.trim()) return parsed.response.trim();
             if (parsed?.response && typeof parsed.response === 'object') return JSON.stringify(parsed.response);
             if (Array.isArray(parsed?.items)) return JSON.stringify(parsed);
+            if (parsed && typeof parsed === 'object') return trimmedArgs;
         } catch {
             return trimmedArgs;
         }
@@ -525,14 +637,24 @@ function extractChoiceText(data) {
         (typeof choice?.reasoning_content === 'string' ? choice.reasoning_content : '') ||
         (typeof choice?.reasoning === 'string' ? choice.reasoning : '')
     ).trim();
+    if (truncated) {
+        throw Object.assign(
+            new Error(reasoning
+                ? '模型输出达到上限被截断（仅返回思考过程，思考过程可能占满了输出额度），未生成正文'
+                : '模型输出达到上限被截断（思考过程可能占满了输出额度），未生成有效正文'),
+            { code: 'TRUNCATED_MAX_TOKENS', finishReason }
+        );
+    }
     if (reasoning) {
         throw new Error('模型仅返回思考过程，未输出正文 JSON（请检查模型输出上限或改用非思考模型）');
     }
     return '';
 }
 
-function extractGoogleText(data) {
+function extractGoogleText(data, { onMeta = undefined } = {}) {
     const candidate = Array.isArray(data?.candidates) ? data.candidates[0] : null;
+    const finishReason = candidate?.finishReason || '';
+    const truncated = isTruncatedFinishReason(finishReason);
     const parts = Array.isArray(candidate?.content?.parts) ? candidate.content.parts : [];
     let thoughtCount = 0;
     const textParts = [];
@@ -547,7 +669,10 @@ function extractGoogleText(data) {
         }
     }
     const text = textParts.join('').trim();
-    if (text) return text;
+    if (text) {
+        onMeta?.({ finishReason, truncated });
+        return text;
+    }
 
     const blockReason = data?.promptFeedback?.blockReason;
     if (blockReason && blockReason !== 'BLOCK_REASON_UNSPECIFIED') {
@@ -556,21 +681,23 @@ function extractGoogleText(data) {
         throw err;
     }
 
-    if (thoughtCount > 0) {
-        throw new Error('模型仅返回思考过程，未输出正文 JSON，请提高单次最大输出长度或切换为非思考模型后重试');
-    }
-
-    const finishReason = candidate?.finishReason;
     if (typeof finishReason === 'string' && GOOGLE_REFUSAL_REASONS.has(finishReason)) {
         const err = new Error(`Google 原生接口安全拦截 (${finishReason})`);
         err.code = 'MODEL_REFUSAL';
         throw err;
     }
 
-    if (finishReason === 'MAX_TOKENS') {
-        const err = new Error('模型输出达到上限被截断，未返回有效正文，请提高最大输出长度或缩小批次后重试');
-        err.code = 'MAX_TOKENS';
+    if (truncated) {
+        const err = new Error(thoughtCount > 0
+            ? '模型输出达到上限被截断（仅返回思考过程，思考过程可能占满了输出额度），未生成正文'
+            : '模型输出达到上限被截断（思考过程可能占满了输出额度），未生成有效正文');
+        err.code = 'TRUNCATED_MAX_TOKENS';
+        err.finishReason = finishReason;
         throw err;
+    }
+
+    if (thoughtCount > 0) {
+        throw new Error('模型仅返回思考过程，未输出正文 JSON，请提高单次最大输出长度或切换为非思考模型后重试');
     }
 
     throw Object.assign(new Error('API 未返回文本'), { code: 'EMPTY_OUTPUT' });
@@ -586,37 +713,88 @@ function resolveDirectFetch(fetchFn = globalThis.fetch) {
     return typeof fn === 'function' ? fn : fetchFn;
 }
 
-async function compatibleRequest(kind, config, payload, keyOverride, signal) {
+function resolveTakeoverFetchEntry(env = globalThis) {
+    const scopes = collectPluginHostScopes(env);
+    for (const scope of scopes) {
+        try {
+            if (typeof scope?.fetch === 'function' && scope.fetch.__twintailPlugin_fetch_v1__) {
+                return { fn: scope.fetch, scope };
+            }
+        } catch { /* ignore cross-origin */ }
+    }
+    for (const scope of scopes) {
+        try {
+            if (typeof scope?.fetch === 'function' && (scope.__taCoreKernel__ || scope.__twintailPlugin__)) {
+                return { fn: scope.fetch, scope };
+            }
+        } catch { /* ignore cross-origin */ }
+    }
+    for (const scope of scopes) {
+        try {
+            if (typeof scope?.fetch === 'function') {
+                return { fn: scope.fetch, scope };
+            }
+        } catch { /* ignore cross-origin */ }
+    }
+    return { fn: globalThis.fetch, scope: globalThis };
+}
+
+function resolveDirectFetchEntry(env = globalThis) {
+    const { fn: baseFn, scope } = resolveTakeoverFetchEntry(env);
+    return { fn: resolveDirectFetch(baseFn), scope };
+}
+
+async function compatibleRequest(kind, config, payload, keyOverride, signal, { bypass = true, op = 'memory', isTest = false, env = globalThis } = {}) {
     const key = resolveApiKey(kind, config, keyOverride);
     const apiRoot = buildApiRootUrl(config.baseUrl, 'openai');
     const url = apiRoot + (kind === 'summary' ? '/chat/completions' : '/embeddings');
-    const directFetch = resolveDirectFetch();
-    const response = await directFetch(url, {
+    const isVector = kind !== 'summary';
+    const shouldBypass = isVector || bypass;
+    const { fn: fetchFn, scope } = shouldBypass ? resolveDirectFetchEntry(env) : resolveTakeoverFetchEntry(env);
+    const init = {
         method: 'POST', credentials: 'omit', redirect: 'error',
         ...(signal ? { signal } : {}),
         headers: { 'Content-Type': 'application/json', ...(key ? { Authorization: 'Bearer ' + key } : {}) },
         body: JSON.stringify(payload)
+    };
+    attachTransAmFetchMetadata(init, {
+        pluginTag: shouldBypass ? TA_PLUGIN_BYPASS_TAG : HARO_MEMORY_PLUGIN_TAG,
+        bypass: shouldBypass,
+        op: isVector ? 'embedding' : op,
+        transport: 'openai',
+        isTest: Boolean(isTest),
     });
+    const response = await Reflect.apply(fetchFn, scope, [url, init]);
     if (!response.ok) throw await buildHttpError('API 请求失败', response);
     return await parseJsonResponse(response);
 }
 
-async function googleRequest(kind, config, endpointPath, payload, keyOverride, signal) {
+async function googleRequest(kind, config, endpointPath, payload, keyOverride, signal, { bypass = true, op = 'memory', isTest = false, env = globalThis } = {}) {
     const key = resolveApiKey(kind, config, keyOverride);
     const apiRoot = buildApiRootUrl(config.baseUrl, 'google');
     const url = apiRoot + endpointPath;
-    const directFetch = resolveDirectFetch();
-    const response = await directFetch(url, {
+    const isVector = kind !== 'summary';
+    const shouldBypass = isVector || bypass;
+    const { fn: fetchFn, scope } = shouldBypass ? resolveDirectFetchEntry(env) : resolveTakeoverFetchEntry(env);
+    const init = {
         method: 'POST', credentials: 'omit', redirect: 'error',
         ...(signal ? { signal } : {}),
         headers: { 'Content-Type': 'application/json', ...(key ? { 'x-goog-api-key': key } : {}) },
         body: JSON.stringify(payload)
+    };
+    attachTransAmFetchMetadata(init, {
+        pluginTag: shouldBypass ? TA_PLUGIN_BYPASS_TAG : HARO_MEMORY_PLUGIN_TAG,
+        bypass: shouldBypass,
+        op: isVector ? 'embedding' : op,
+        transport: 'google',
+        isTest: Boolean(isTest),
     });
+    const response = await Reflect.apply(fetchFn, scope, [url, init]);
     if (!response.ok) throw await buildHttpError('API 请求失败', response);
     return await parseJsonResponse(response);
 }
 
-export async function fetchProviderModels(kind, config, keyOverride, signal) {
+export async function fetchProviderModels(kind, config, keyOverride, signal, env = globalThis) {
     const normalized = normalizeProviderConfig(kind, config, { allowEmptyModel: true });
     if (normalized.mode !== 'openai-compatible') {
         throw new Error('仅自定义副 API 支持拉取模型列表');
@@ -629,8 +807,15 @@ export async function fetchProviderModels(kind, config, keyOverride, signal) {
     const timeoutMs = isOpts && typeof signal.timeoutMs === 'number' ? signal.timeoutMs : 30000;
     const timeoutSec = Math.max(1, Math.round((Number(timeoutMs) || 30000) / 1000));
 
-    return await runWithAbortAndTimeout(async activeSignal => {
-        const directFetch = resolveDirectFetch();
+    return await withTransAmPluginContext({
+        pluginTag: TA_PLUGIN_BYPASS_TAG,
+        bypass: true,
+        mode: 'openai-compatible',
+        transport: format,
+        op: 'list_models',
+        isTest: false,
+    }, () => runWithAbortAndTimeout(async activeSignal => {
+        const { fn: directFetch, scope: directScope } = resolveDirectFetchEntry(env);
         const seen = new Map();
         if (format === 'google') {
             const seenTokens = new Set();
@@ -639,13 +824,21 @@ export async function fetchProviderModels(kind, config, keyOverride, signal) {
                 const query = pageToken
                     ? `?pageSize=200&pageToken=${encodeURIComponent(pageToken)}`
                     : '?pageSize=200';
-                const response = await directFetch(`${apiRoot}/models${query}`, {
+                const init = {
                     method: 'GET',
                     credentials: 'omit',
                     redirect: 'error',
                     ...(activeSignal ? { signal: activeSignal } : {}),
                     headers: key ? { 'x-goog-api-key': key } : {}
+                };
+                attachTransAmFetchMetadata(init, {
+                    pluginTag: TA_PLUGIN_BYPASS_TAG,
+                    bypass: true,
+                    op: 'list_models',
+                    transport: 'google',
+                    isTest: false,
                 });
+                const response = await Reflect.apply(directFetch, directScope, [`${apiRoot}/models${query}`, init]);
                 if (!response.ok) throw await buildHttpError('模型列表拉取失败', response);
                 let data;
                 try { data = await response.json(); }
@@ -674,13 +867,21 @@ export async function fetchProviderModels(kind, config, keyOverride, signal) {
                 pageToken = nextToken;
             }
         } else {
-            const response = await directFetch(`${apiRoot}/models`, {
+            const init = {
                 method: 'GET',
                 credentials: 'omit',
                 redirect: 'error',
                 ...(activeSignal ? { signal: activeSignal } : {}),
                 headers: key ? { Authorization: 'Bearer ' + key } : {}
+            };
+            attachTransAmFetchMetadata(init, {
+                pluginTag: TA_PLUGIN_BYPASS_TAG,
+                bypass: true,
+                op: 'list_models',
+                transport: 'openai',
+                isTest: false,
             });
+            const response = await Reflect.apply(directFetch, directScope, [`${apiRoot}/models`, init]);
             if (!response.ok) throw await buildHttpError('模型列表拉取失败', response);
             let data;
             try { data = await response.json(); }
@@ -710,7 +911,7 @@ export async function fetchProviderModels(kind, config, keyOverride, signal) {
         signal: effSignal,
         timeoutMs,
         timeoutMessage: `拉取模型列表超时（已超过 ${timeoutSec} 秒），请检查接口地址或网络连通性`
-    });
+    }), env);
 }
 
 const EMPTY_GENERATION_ERR_RE = /no message generated|candidate\s+text\s+empty|empty\s+candidate|no\s+candidates?|empty response|empty message|empty completion|no content generated/i;
@@ -729,21 +930,67 @@ function normalizeEmptyGenerationError(err, label = '酒馆主接口') {
     return wrapped;
 }
 
-export async function generateSummary(config, { systemPrompt = '', prompt = '', responseLength = undefined, signal = undefined, timeoutMs = 600000, bypassTransAmFetch = true } = {}, ctx = {}, keyOverride) {
+export async function generateSummary(
+    config,
+    {
+        systemPrompt = '',
+        prompt = '',
+        responseLength = undefined,
+        signal = undefined,
+        timeoutMs = 600000,
+        bypassTransAmFetch = undefined,
+        isConnectivityTest = undefined,
+        op = 'memory',
+        onMeta = undefined
+    } = {},
+    ctx = {},
+    keyOverride
+) {
     const normalized = normalizeProviderConfig('summary', config);
     const hasExplicitLength = hasExplicitResponseLength(responseLength);
     const effectiveTimeoutMs = timeoutMs === 0 ? 0 : (Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0 ? Number(timeoutMs) : 600000);
     const timeoutSec = effectiveTimeoutMs > 0 ? Math.max(1, Math.round(effectiveTimeoutMs / 1000)) : 0;
-    const runMaybeBypass = fn => (bypassTransAmFetch === false ? fn() : withTransAmFetchBypass(fn));
+    const env = ctx?.env || globalThis;
+    const isTest = Boolean(isConnectivityTest) || isSyntheticLocalTestRequest(systemPrompt, prompt);
+    const takeoverCapable = supportsHaroMemoryTakeover(env);
+    const effectiveBypass = isTest
+        ? true
+        : (typeof bypassTransAmFetch === 'boolean' ? bypassTransAmFetch : !takeoverCapable);
+    const transport = normalized.mode === 'openai-compatible' ? resolveProviderApiFormat(normalized) : normalized.mode;
+    const pluginCtxMeta = {
+        pluginTag: effectiveBypass ? TA_PLUGIN_BYPASS_TAG : HARO_MEMORY_PLUGIN_TAG,
+        bypass: effectiveBypass,
+        mode: normalized.mode,
+        transport,
+        op: isTest ? 'connectivity_test' : (op || 'memory'),
+        isTest,
+    };
+    const runWithHandshake = fn => withTransAmPluginContext(
+        pluginCtxMeta,
+        () => (effectiveBypass ? withTransAmFetchBypass(fn, env) : fn()),
+        env
+    );
+
+    let effectiveSystemPrompt = typeof systemPrompt === 'string' ? systemPrompt : String(systemPrompt ?? '');
+    if (!effectiveBypass && !isTest) {
+        effectiveSystemPrompt = effectiveSystemPrompt.replace(/^\s*\[TRANS-AM BIG SUMMARY REQUEST\]\r?\n?/i, '');
+        if ((normalized.mode === 'tavern' || normalized.mode === 'profile') && takeoverCapable) {
+            if (!effectiveSystemPrompt.startsWith(HARO_MEMORY_TEXT_MARKER)) {
+                effectiveSystemPrompt = effectiveSystemPrompt
+                    ? `${HARO_MEMORY_TEXT_MARKER}\n${effectiveSystemPrompt}`
+                    : HARO_MEMORY_TEXT_MARKER;
+            }
+        }
+    }
 
     if (normalized.mode === 'tavern') {
         if (typeof ctx.generateRaw !== 'function') throw new Error('当前上下文不支持酒馆原生生成');
-        const rawOpts = { systemPrompt, prompt, trimNames: false };
+        const rawOpts = { systemPrompt: effectiveSystemPrompt, prompt, trimNames: false };
         if (hasExplicitLength) rawOpts.responseLength = responseLength;
         let content;
         try {
             content = await runWithAbortAndTimeout(
-                () => runMaybeBypass(() => ctx.generateRaw(rawOpts)),
+                () => runWithHandshake(() => ctx.generateRaw(rawOpts)),
                 { signal, timeoutMs: effectiveTimeoutMs, timeoutMessage: `酒馆主接口等待超时（已超过 ${timeoutSec} 秒），请检查模型响应速度或反代超时设置` }
             );
         } catch (err) {
@@ -752,6 +999,7 @@ export async function generateSummary(config, { systemPrompt = '', prompt = '', 
         if (typeof content !== 'string' || !content.trim()) {
             throw Object.assign(new Error('酒馆主接口返回为空（可能上游超时或思考链占满输出）'), { code: 'EMPTY_OUTPUT' });
         }
+        onMeta?.({ finishReason: '', truncated: false });
         return content;
     }
 
@@ -762,9 +1010,9 @@ export async function generateSummary(config, { systemPrompt = '', prompt = '', 
         let result;
         try {
             result = await runWithAbortAndTimeout(
-                effectiveSignal => runMaybeBypass(() => service.sendRequest(
+                effectiveSignal => runWithHandshake(() => service.sendRequest(
                     normalized.profileId,
-                    [{ role: 'system', content: systemPrompt }, { role: 'user', content: prompt }],
+                    [{ role: 'system', content: effectiveSystemPrompt }, { role: 'user', content: prompt }],
                     maxTokens,
                     { includePreset: false, includeInstruct: false, stream: false },
                     effectiveSignal
@@ -776,6 +1024,7 @@ export async function generateSummary(config, { systemPrompt = '', prompt = '', 
         }
         const content = typeof result === 'string' ? result : result?.content;
         if (typeof content !== 'string' || !content.trim()) throw Object.assign(new Error('连接档未返回文本'), { code: 'EMPTY_OUTPUT' });
+        onMeta?.({ finishReason: '', truncated: false });
         return content;
     }
 
@@ -784,7 +1033,7 @@ export async function generateSummary(config, { systemPrompt = '', prompt = '', 
         const cleanModel = stripGoogleModelPrefix(normalized.model);
         if (!cleanModel) throw new Error('请填写模型名称');
         const payload = {
-            ...(systemPrompt ? { systemInstruction: { parts: [{ text: systemPrompt }] } } : {}),
+            ...(effectiveSystemPrompt ? { systemInstruction: { parts: [{ text: effectiveSystemPrompt }] } } : {}),
             contents: [{ role: 'user', parts: [{ text: prompt }] }],
             generationConfig: {
                 ...(hasExplicitLength ? { maxOutputTokens: responseLength } : {}),
@@ -793,73 +1042,103 @@ export async function generateSummary(config, { systemPrompt = '', prompt = '', 
         };
         const endpointPath = `/models/${encodeURIComponent(cleanModel)}:generateContent`;
         const data = await runWithAbortAndTimeout(
-            effectiveSignal => googleRequest('summary', normalized, endpointPath, payload, keyOverride, effectiveSignal),
+            effectiveSignal => runWithHandshake(() => googleRequest('summary', normalized, endpointPath, payload, keyOverride, effectiveSignal, {
+                bypass: effectiveBypass,
+                op: pluginCtxMeta.op,
+                isTest,
+                env,
+            })),
             { signal, timeoutMs: effectiveTimeoutMs, timeoutMessage: `自定义接口等待超时（已超过 ${timeoutSec} 秒），请检查模型响应速度或接口地址` }
         );
-        return extractGoogleText(data);
+        return extractGoogleText(data, { onMeta });
     }
 
     const payload = {
         model: normalized.model,
-        messages: [{ role: 'system', content: systemPrompt }, { role: 'user', content: prompt }],
+        messages: [{ role: 'system', content: effectiveSystemPrompt }, { role: 'user', content: prompt }],
         stream: false
     };
     if (hasExplicitLength) payload.max_tokens = responseLength;
     const data = await runWithAbortAndTimeout(
-        effectiveSignal => compatibleRequest('summary', normalized, payload, keyOverride, effectiveSignal),
+        effectiveSignal => runWithHandshake(() => compatibleRequest('summary', normalized, payload, keyOverride, effectiveSignal, {
+            bypass: effectiveBypass,
+            op: pluginCtxMeta.op,
+            isTest,
+            env,
+        })),
         { signal, timeoutMs: effectiveTimeoutMs, timeoutMessage: `自定义接口等待超时（已超过 ${timeoutSec} 秒），请检查模型响应速度或接口地址` }
     );
-    const text = extractChoiceText(data);
+    const text = extractChoiceText(data, { onMeta });
     if (typeof text !== 'string' || !text.trim()) throw Object.assign(new Error('API 未返回文本'), { code: 'EMPTY_OUTPUT' });
     return text;
 }
 
-export async function embedTexts(config, inputs, keyOverride, signal) {
+export async function embedTexts(config, inputs, keyOverride, signal, env = globalThis) {
     const normalized = normalizeProviderConfig('vector', config);
     if (normalized.mode !== 'openai-compatible') return null;
     if (!Array.isArray(inputs) || !inputs.length) return [];
 
     const format = resolveProviderApiFormat(normalized);
-    if (format === 'google') {
-        const cleanModel = stripGoogleModelPrefix(normalized.model);
-        if (!cleanModel) throw new Error('请填写模型名称');
-        const payload = {
-            requests: inputs.map(text => ({
-                model: `models/${cleanModel}`,
-                content: { parts: [{ text: String(text) }] },
-            })),
-        };
-        const endpointPath = `/models/${encodeURIComponent(cleanModel)}:batchEmbedContents`;
-        const data = await googleRequest('vector', normalized, endpointPath, payload, keyOverride, signal);
-        let vectors = null;
-        if (Array.isArray(data?.embeddings)) {
-            vectors = data.embeddings.map(item => item?.values);
-        } else if (inputs.length === 1 && Array.isArray(data?.embedding?.values)) {
-            vectors = [data.embedding.values];
-        }
-        if (!Array.isArray(vectors) || vectors.length !== inputs.length) {
-            throw new Error('API 未返回有效向量');
-        }
-        return vectors.map(vector => {
-            if (!Array.isArray(vector) || !vector.length || !vector.every(Number.isFinite)) {
+    const isTest = inputs.some(text => String(text || '').includes('SYNTHETIC_LOCAL_TEST'));
+    return await withTransAmPluginContext({
+        pluginTag: TA_PLUGIN_BYPASS_TAG,
+        bypass: true,
+        mode: 'openai-compatible',
+        transport: format,
+        op: 'embedding',
+        isTest,
+    }, async () => {
+        if (format === 'google') {
+            const cleanModel = stripGoogleModelPrefix(normalized.model);
+            if (!cleanModel) throw new Error('请填写模型名称');
+            const payload = {
+                requests: inputs.map(text => ({
+                    model: `models/${cleanModel}`,
+                    content: { parts: [{ text: String(text) }] },
+                })),
+            };
+            const endpointPath = `/models/${encodeURIComponent(cleanModel)}:batchEmbedContents`;
+            const data = await googleRequest('vector', normalized, endpointPath, payload, keyOverride, signal, {
+                bypass: true,
+                op: 'embedding',
+                isTest,
+                env,
+            });
+            let vectors = null;
+            if (Array.isArray(data?.embeddings)) {
+                vectors = data.embeddings.map(item => item?.values);
+            } else if (inputs.length === 1 && Array.isArray(data?.embedding?.values)) {
+                vectors = [data.embedding.values];
+            }
+            if (!Array.isArray(vectors) || vectors.length !== inputs.length) {
                 throw new Error('API 未返回有效向量');
             }
+            return vectors.map(vector => {
+                if (!Array.isArray(vector) || !vector.length || !vector.every(Number.isFinite)) {
+                    throw new Error('API 未返回有效向量');
+                }
+                return new Float32Array(vector);
+            });
+        }
+
+        const data = await compatibleRequest('vector', normalized, { model: normalized.model, input: inputs }, keyOverride, signal, {
+            bypass: true,
+            op: 'embedding',
+            isTest,
+            env,
+        });
+        const rows = Array.isArray(data?.data) ? [...data.data].sort((a, b) => (a?.index ?? 0) - (b?.index ?? 0)) : [];
+        if (rows.length !== inputs.length) throw new Error('API 未返回有效向量');
+        return rows.map(row => {
+            const vector = row?.embedding;
+            if (!Array.isArray(vector) || !vector.length || !vector.every(Number.isFinite)) throw new Error('API 未返回有效向量');
             return new Float32Array(vector);
         });
-    }
-
-    const data = await compatibleRequest('vector', normalized, { model: normalized.model, input: inputs }, keyOverride, signal);
-    const rows = Array.isArray(data?.data) ? [...data.data].sort((a, b) => (a?.index ?? 0) - (b?.index ?? 0)) : [];
-    if (rows.length !== inputs.length) throw new Error('API 未返回有效向量');
-    return rows.map(row => {
-        const vector = row?.embedding;
-        if (!Array.isArray(vector) || !vector.length || !vector.every(Number.isFinite)) throw new Error('API 未返回有效向量');
-        return new Float32Array(vector);
-    });
+    }, env);
 }
 
-export async function embedText(config, text, keyOverride, signal) {
-    const vectors = await embedTexts(config, [text], keyOverride, signal);
+export async function embedText(config, text, keyOverride, signal, env = globalThis) {
+    const vectors = await embedTexts(config, [text], keyOverride, signal, env);
     return vectors ? vectors[0] : null;
 }
 
@@ -927,9 +1206,17 @@ export function detectProviderModelInfo(config = {}, ctx = {}) {
 
 export async function testProviderApi(kind, config, ctx = {}, keyOverride) {
     const normalized = normalizeProviderConfig(kind, config);
-    if (kind === 'summary') await generateSummary(normalized, { systemPrompt: 'Return only the supplied token.', prompt: 'SYNTHETIC_LOCAL_TEST', responseLength: 32, timeoutMs: 120000 }, ctx, keyOverride);
-    else {
-        const vector = await embedText(normalized, 'SYNTHETIC_LOCAL_TEST', keyOverride);
+    if (kind === 'summary') {
+        await generateSummary(normalized, {
+            systemPrompt: 'Return only the supplied token.',
+            prompt: 'SYNTHETIC_LOCAL_TEST',
+            timeoutMs: 120000,
+            bypassTransAmFetch: true,
+            isConnectivityTest: true,
+            op: 'connectivity_test',
+        }, ctx, keyOverride);
+    } else {
+        const vector = await embedText(normalized, 'SYNTHETIC_LOCAL_TEST', keyOverride, undefined, ctx?.env || globalThis);
         if (!vector) throw new Error('向量 API 未启用');
         return '连接成功（向量维数 ' + vector.length + '）';
     }

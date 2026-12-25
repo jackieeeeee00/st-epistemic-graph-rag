@@ -1136,11 +1136,38 @@
   flex-direction: column;
   gap: 8px;
   transition: border-color 0.2s;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 130px;
+  contain: layout style;
 }
 .eg-memory-card:hover { border-color: rgba(255,255,255,0.3); border-color: color-mix(in srgb, var(--eg-border) 80%, var(--eg-fg)); }
 .eg-memory-card.is-core { border-left: 3px solid var(--hr-gold); }
 .eg-memory-card.is-episode { border-left: 3px solid var(--hr-green); }
 .eg-memory-card.is-secret { border-left: 3px solid var(--hr-purple); }
+
+.eg-feed-load-more {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  margin-top: 6px;
+  border: 1px dashed var(--eg-border);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--eg-bg) 75%, rgba(128,128,128,0.08));
+}
+.eg-feed-load-more-status {
+  font-size: 12px;
+  color: var(--eg-fg);
+  opacity: 0.78;
+}
+.eg-feed-load-more-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
 
 .eg-card-top {
   display: flex;
@@ -1301,6 +1328,39 @@
   gap: 8px;
   flex-wrap: wrap;
   margin-top: 2px;
+}
+.eg-knower-editor-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+.eg-knower-check-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--eg-border);
+  background: color-mix(in srgb, var(--eg-fg) 6%, transparent);
+  color: var(--eg-fg);
+  font-size: 12px;
+  line-height: 1.3;
+  cursor: pointer;
+  user-select: none;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+.eg-knower-check-chip:hover {
+  border-color: color-mix(in srgb, var(--eg-acc) 55%, var(--eg-border));
+}
+.eg-knower-check-chip:has(input:checked) {
+  border-color: color-mix(in srgb, var(--eg-acc) 70%, var(--eg-border));
+  background: color-mix(in srgb, var(--eg-acc) 16%, transparent);
+}
+.eg-knower-check-chip input[type="checkbox"] {
+  margin: 0;
+  accent-color: var(--eg-acc);
+  cursor: pointer;
 }
 @media (max-width: 780px) {
   .eg-fact-editor-actions .eg-btn {
@@ -1998,6 +2058,35 @@ button.eg-knower-tag:hover,
 :where(#eg-memory-panel, .eg-panel-modal) .egm-result:empty { display: none; }
 
 /* Seed Extraction & Import (.egm-seed-*) */
+:where(#eg-memory-panel, .eg-panel-modal) .eg-wb-tools-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  flex-shrink: 0;
+  min-width: 0;
+}
+:where(#eg-memory-panel, .eg-panel-modal) .eg-wb-tools-row > details {
+  min-width: 0;
+}
+:where(#eg-memory-panel, .eg-panel-modal) .eg-wb-tools-row > details[open] {
+  flex: 1 1 100%;
+  width: 100%;
+  min-width: 0;
+}
+:where(#eg-memory-panel, .eg-panel-modal) .eg-wb-tools-row .egm-seed-panel,
+:where(#eg-memory-panel, .eg-panel-modal) [data-wb="narratorBackground"] .egm-seed-panel,
+:where(#eg-memory-panel, .eg-panel-modal) [data-wb="seedBox"] .egm-seed-panel,
+:where(#eg-memory-panel, .eg-panel-modal) [data-wb="worldbookSeed"] .egm-seed-panel {
+  max-height: min(42vh, 320px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  padding-right: 4px;
+}
+:where(#eg-memory-panel, .eg-panel-modal) [data-wb="narratorCandidates"] {
+  min-width: 0;
+  overflow: visible;
+}
 :where(#eg-memory-panel, .eg-panel-modal) :is(.egm-seed-panel, .egm-seed-card, .egm-seed-box, .egm-seed-section) {
   display: flex;
   flex-direction: column;
@@ -2155,6 +2244,14 @@ button.eg-knower-tag:hover,
   :where(#eg-memory-panel, .eg-panel-modal) > .egm-notice,
   :where(#eg-memory-panel, .eg-panel-modal) .eg-memory-workbench > .egm-merge-panel {
     margin-inline: 16px;
+  }
+  :where(#eg-memory-panel, .eg-panel-modal) .eg-wb-tools-row .egm-seed-panel,
+  :where(#eg-memory-panel, .eg-panel-modal) [data-wb="narratorBackground"] .egm-seed-panel,
+  :where(#eg-memory-panel, .eg-panel-modal) [data-wb="seedBox"] .egm-seed-panel,
+  :where(#eg-memory-panel, .eg-panel-modal) [data-wb="worldbookSeed"] .egm-seed-panel {
+    max-height: min(45vh, 320px);
+    overflow-y: auto;
+    touch-action: pan-y;
   }
 }
 
@@ -3204,5 +3301,30 @@ button.eg-knower-tag:hover,
   .eg-sbar-field-tag--inherited {
     white-space: nowrap;
     flex-shrink: 0;
+  }
+}
+
+/* 移动端 WebView 合成层与重绘性能优化（Issue #69） */
+@media (max-width: 780px) {
+  .eg-panel-modal,
+  .eg-drawer-sheet,
+  .eg-sbar-bar,
+  .eg-sbar-drawer {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+  .eg-panel-modal {
+    box-shadow: 0 4px 12px rgba(0,0,0,0.28);
+  }
+  .eg-memory-card {
+    box-shadow: none;
+    transition: none;
+  }
+  .eg-feed-load-more {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .eg-feed-load-more-actions {
+    justify-content: flex-end;
   }
 }
