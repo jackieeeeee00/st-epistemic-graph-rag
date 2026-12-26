@@ -29,6 +29,7 @@ import {
     salvageTruncatedDeltaJson,
     buildEscapedBackfillPrompt,
     floorStamp,
+    floorStampMatches,
     NARRATIVE_STRIP_RE,
     previewBackfillFloor,
     formatBackfillSkipSummary,
@@ -2660,9 +2661,8 @@ function getSceneParticipation(rawChat) {
         && message.extra?.type !== 'narrator'
     ) : -1;
     if (floor < 0) return { floor, present: [], heardPlayer: [] };
-    const stamp = floorStamp(rawChat[floor]);
     const matches = event => event?.messageId === floor && !event.backfill
-        && (!event.floorStamp || event.floorStamp === stamp);
+        && (!event.floorStamp || floorStampMatches(rawChat[floor], event.floorStamp));
     const conventionalId = graph.events.get('evt_msg_' + floor);
     const event = matches(conventionalId) ? conventionalId : [...graph.events.values()].find(matches);
     if (!event) return { floor, present: [], heardPlayer: [] };
@@ -4566,7 +4566,7 @@ jQuery(async () => {
                         didRollbackOrSwitch = true;
                         if (restoredFromBranch) {
                             const restoredMatchesStamp = Array.from(graph.events.values()).some(
-                                ev => !ev.backfill && ev.messageId === messageIndex && ev.floorStamp && ev.floorStamp === currentStamp
+                                ev => !ev.backfill && ev.messageId === messageIndex && ev.floorStamp && floorStampMatches(msg, ev.floorStamp)
                             );
                             if (restoredMatchesStamp) {
                                 shouldParse = false;
@@ -4576,7 +4576,7 @@ jQuery(async () => {
                         }
                     } else if (hasExistingFloorData) {
                         const existingMatchesStamp = Array.from(graph.events.values()).some(
-                            ev => !ev.backfill && ev.messageId === messageIndex && ev.floorStamp && ev.floorStamp === currentStamp
+                            ev => !ev.backfill && ev.messageId === messageIndex && ev.floorStamp && floorStampMatches(msg, ev.floorStamp)
                         );
                         if (existingMatchesStamp) {
                             shouldParse = false;

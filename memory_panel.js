@@ -361,7 +361,7 @@ function panelHtml(state = {}) {
     const pluginHiddenCount = Number(inspector.pluginHiddenCount) || 0;
     const timelineLabel = inspector.timeAnchor?.currentLabel ? ` · 时间轴：${escapeHtml(inspector.timeAnchor.currentLabel)}` : '';
     const chatLabel = inspector.chatId || state.chatName || (state.hasChat ? '当前聊天' : '未打开聊天');
-    const version = "v0.8.14-dev.2";
+    const version = "v0.8.14-dev.3";
     const snapRelCount = typeof actions?.getStatusSnapshot === 'function'
         ? (actions.getStatusSnapshot()?.relations?.length || 0)
         : 0;

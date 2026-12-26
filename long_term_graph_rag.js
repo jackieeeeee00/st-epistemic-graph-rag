@@ -2,7 +2,7 @@
  * Epistemic Hybrid GraphRAG 核心引擎
  * 解决多角色知情边界（Epistemic Boundary）与百楼级长期记忆（500+ Floors Long-Term Memory）
  */
-import { floorStamp } from './backfill.js';
+import { floorStamp, floorStampMatches } from './backfill.js';
 
 const wordSegmenter = new Intl.Segmenter('zh', { granularity: 'word' });
 
@@ -3935,7 +3935,7 @@ export class LongTermEpistemicGraph {
     isCoveredFloor(floor, message, sourceChat = []) {
         if (!Number.isInteger(floor) || !this.coveredFloors.has(floor)) return false;
         const source = sourceChat[floor] ?? message;
-        return !!source && floorStamp(source) === this.coveredFloors.get(floor);
+        return floorStampMatches(source, this.coveredFloors.get(floor));
     }
 
     sanitizeChatHistoryForNpc(chatArray, activeNpc, recentWindowSize = 16, options = {}) {
