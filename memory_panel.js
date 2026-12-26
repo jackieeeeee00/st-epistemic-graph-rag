@@ -361,7 +361,7 @@ function panelHtml(state = {}) {
     const pluginHiddenCount = Number(inspector.pluginHiddenCount) || 0;
     const timelineLabel = inspector.timeAnchor?.currentLabel ? ` · 时间轴：${escapeHtml(inspector.timeAnchor.currentLabel)}` : '';
     const chatLabel = inspector.chatId || state.chatName || (state.hasChat ? '当前聊天' : '未打开聊天');
-    const version = "v0.8.14-dev.3";
+    const version = "v0.8.14-dev.4";
     const snapRelCount = typeof actions?.getStatusSnapshot === 'function'
         ? (actions.getStatusSnapshot()?.relations?.length || 0)
         : 0;
@@ -1191,11 +1191,11 @@ function renderProfileCardHtml({ isAllView, isProtagonistView, selectedNpcId, cu
           <div class="eg-fold-sec" data-wb="allStatusFoldSec">
             <div class="eg-fold-head" data-action="toggleAllStatusFold" role="button" tabindex="0" aria-expanded="${!panelAllStatusCollapsed ? 'true' : 'false'}">
               <div class="eg-fold-left">
-                <span class="eg-fold-title">📋 全员当前状态速览（${totalCount} 人）</span>
+                <span class="eg-fold-title">📋 全员状态速览（${totalCount} 人）</span>
                 ${panelAllStatusCollapsed && collapsedMeta ? `<span class="eg-fold-summary">${escapeHtml(collapsedMeta)}</span>` : ''}
               </div>
               <div class="eg-fold-right">
-                <button type="button" class="eg-btn eg-btn-ghost eg-btn-sm" data-action="gotoRelations">查看人物关系网 (${allRelations.length}) →</button>
+                <button type="button" class="eg-btn eg-btn-ghost eg-btn-sm" data-action="gotoRelations">关系网 (${allRelations.length}) →</button>
                 <span class="eg-fold-caret">${!panelAllStatusCollapsed ? '收起 ▴' : '展开 ▾'}</span>
               </div>
             </div>
