@@ -15,10 +15,41 @@ function rowData(m) {
     const role = m.extra?.type === 'narrator' ? (m.is_user ? 'unknown' : 'system') : (m.is_user ? 'user' : 'assistant');
     return { role, text, mark: extra[META] };
 }
-export function floorStamp(m) {
+const TRAILING_POST_INJECTED_PLACEHOLDER_RE = /(?:(?:\r?\n)+[ \t]*|[ \t]*)<StatusPlaceHolderImpl\b[^>]*(?:\/>|>[\s\S]*?<\/StatusPlaceHolderImpl\s*>)[ \t\r\n]*$/i;
+
+export function stripPostInjectedPlaceholders(text) {
+    let out = String(text ?? '');
+    if (!out || !/StatusPlaceHolderImpl/i.test(out)) return out;
+    while (TRAILING_POST_INJECTED_PLACEHOLDER_RE.test(out)) {
+        out = out.replace(TRAILING_POST_INJECTED_PLACEHOLDER_RE, '');
+    }
+    if (/StatusPlaceHolderImpl/i.test(out)) {
+        out = out
+            .replace(/^[ \t]*<StatusPlaceHolderImpl\s*\/>[ \t]*(?:\r?\n)+/gi, '')
+            .replace(/(?:\r?\n)+[ \t]*<StatusPlaceHolderImpl\s*\/>[ \t]*(?=\r?\n)/gi, '')
+            .replace(/[ \t]*<StatusPlaceHolderImpl\s*\/>[ \t]*/gi, '');
+        while (TRAILING_POST_INJECTED_PLACEHOLDER_RE.test(out)) {
+            out = out.replace(TRAILING_POST_INJECTED_PLACEHOLDER_RE, '');
+        }
+    }
+    return out;
+}
+
+export function rawFloorStamp(m) {
     const { role, text } = rowData(m);
     const value = JSON.stringify([role, m.name, text]);
     return value.length + ':' + hash(value).toString(16);
+}
+
+export function floorStamp(m) {
+    const { role, text } = rowData(m);
+    const value = JSON.stringify([role, m.name, stripPostInjectedPlaceholders(text)]);
+    return value.length + ':' + hash(value).toString(16);
+}
+
+export function floorStampMatches(m, savedStamp) {
+    if (!m || !savedStamp) return false;
+    return floorStamp(m) === savedStamp || rawFloorStamp(m) === savedStamp;
 }
 export function summaryBook(ctx) {
     const meta = ctx.chatMetadata?.[META];
@@ -1030,7 +1061,7 @@ function bookSources(bookName, book, chat) {
             const [i, stamp] = pair;
             const row = chat[i];
             const mark = row && rowData(row).mark;
-            return Number.isInteger(i) && mark?.batch === m.batch && mark.floor === i && floorStamp(row) === stamp;
+            return Number.isInteger(i) && mark?.batch === m.batch && mark.floor === i && floorStampMatches(row, stamp);
         }) || !m.source.some(([i]) => chat[i].is_system)) continue;
         valid.push({ key: JSON.stringify(['book', bookName, m.batch, m.index]), text: strip(e.content), refs: m.source, disabled: e.disable, m });
     }
