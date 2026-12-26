@@ -3558,9 +3558,11 @@ button.eg-knower-tag:hover,
 
 .eg-fold-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  row-gap: 6px;
+  column-gap: 8px;
   cursor: pointer;
   user-select: none;
   padding: 2px 0;
@@ -3570,16 +3572,20 @@ button.eg-knower-tag:hover,
   display: flex;
   align-items: center;
   gap: 6px;
+  flex: 1 1 140px;
   min-width: 0;
-  flex: 1;
+  overflow: hidden;
 }
 
 .eg-fold-title {
   font-size: 12px;
   font-weight: 700;
-  opacity: 0.78;
+  opacity: 0.82;
   white-space: nowrap;
-  flex-shrink: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex: 0 1 auto;
+  min-width: 0;
 }
 
 .eg-fold-summary {
@@ -3596,6 +3602,7 @@ button.eg-knower-tag:hover,
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
+  margin-left: auto;
 }
 
 .eg-fold-caret {

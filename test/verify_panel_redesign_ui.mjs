@@ -798,11 +798,24 @@ function parseHtmlFragment(html) {
     assert.equal(sandbox.openMemoryCenter('memories', { npcId: '__ALL__' }), true);
     const panel = lastPopup.dlg.querySelector('#eg-memory-panel');
 
-    // 4a. 全员当前状态速览芯片结构与一键折叠持久化
+    // 4a. 全员状态速览芯片结构、防叠字样式与一键折叠持久化
     const overview = panel.querySelector('[data-wb="allStatusOverview"]');
-    assert.ok(overview, '全部角色视图应渲染全员当前状态速览');
+    assert.ok(overview, '全部角色视图应渲染全员状态速览');
+    assert.match(overview.textContent, /📋 全员状态速览（\d+ 人）/, '全员状态速览标题应使用紧凑文案');
+    assert.match(overview.textContent, /关系网 \(\d+\) →/, '右侧关系网按钮应使用紧凑文案');
     assert.ok(overview.querySelector('.eg-all-status-chip .eg-all-status-name'), '芯片必须包含 .eg-all-status-name 防止圆点与名字拆行');
     assert.ok(overview.querySelector('.eg-all-status-strip'), '默认应展开全员状态芯片条');
+
+    const foldHeadRule = styleCss.match(/\.eg-fold-head\s*\{([^}]*)\}/)?.[1] || '';
+    const foldLeftRule = styleCss.match(/\.eg-fold-left\s*\{([^}]*)\}/)?.[1] || '';
+    const foldTitleRule = styleCss.match(/\.eg-fold-title\s*\{([^}]*)\}/)?.[1] || '';
+    const foldRightRule = styleCss.match(/\.eg-fold-right\s*\{([^}]*)\}/)?.[1] || '';
+    assert.match(foldHeadRule, /flex-wrap:\s*wrap/, '.eg-fold-head 必须开启 flex-wrap: wrap');
+    assert.match(foldLeftRule, /overflow:\s*hidden/, '.eg-fold-left 必须包含 overflow: hidden 防止文字溢出叠字');
+    assert.match(foldTitleRule, /overflow:\s*hidden/, '.eg-fold-title 必须包含 overflow: hidden');
+    assert.match(foldTitleRule, /text-overflow:\s*ellipsis/, '.eg-fold-title 必须包含 text-overflow: ellipsis');
+    assert.doesNotMatch(foldTitleRule, /flex-shrink:\s*0/, '.eg-fold-title 不得再使用会冲破父盒子的 flex-shrink: 0');
+    assert.match(foldRightRule, /margin-left:\s*auto/, '.eg-fold-right 应保持 margin-left: auto 换行后右对齐');
 
     await panel.dispatch('click', overview.querySelector('[data-action="toggleAllStatusFold"]'));
     assert.equal(fakeLocalStorage.getItem('epistemic_graph_panel_all_status_collapsed'), '1', '点击折叠后应持久化到 localStorage');
