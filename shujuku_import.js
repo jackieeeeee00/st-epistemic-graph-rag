@@ -1,0 +1,1202 @@
+/**
+ * 龙血玄黄·数据库（AlbusKen/shujuku）三通道只读导入核心模块
+ * 支持：
+ *   通道 A：在线实时 API（AutoCardUpdaterAPI.exportTableAsJson / getTableHistoryContext）
+ *   通道 B：JSON 文件导入与格式识别（区分龙血表格 JSON 与哈罗图谱备份 JSON）
+ *   通道 C：当前聊天记录（ctx.chat）离线扫描与 V2 storageFrame / V1 incrementalData / 旧版字段回放
+ *   模式 1：0 Token 极速直导（applyShujukuDirectImport）
+ *   模式 2：AI 智能补知情边界分批打包（buildShujukuAiBatches）
+ */
+
+const CATEGORY_LABELS = {
+    global: '全局状态',
+    protagonist: '主角信息',
+    skills: '主角技能',
+    inventory: '背包物品',
+    npcs: '重要角色',
+    chronicle: '纪要/经历',
+    quests: '任务/事件',
+    other: '其他自定义表'
+};
+
+function cloneJson(value) {
+    if (value === null || value === undefined) return value;
+    return JSON.parse(JSON.stringify(value));
+}
+
+function safeParseJson(raw) {
+    if (raw && typeof raw === 'object') return raw;
+    if (typeof raw !== 'string') return null;
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    try {
+        return JSON.parse(trimmed);
+    } catch {
+        return null;
+    }
+}
+
+function isPlainObject(val) {
+    return Boolean(val) && typeof val === 'object' && !Array.isArray(val);
+}
+
+function isSheetObject(val) {
+    if (!isPlainObject(val)) return false;
+    if (typeof val.name !== 'string' || !val.name.trim()) return false;
+    if (!Array.isArray(val.content)) return false;
+    if (val.content.length > 0 && !Array.isArray(val.content[0])) return false;
+    return true;
+}
+
+/**
+ * 通道 A 检测：检查宿主 window 上是否挂载了龙血数据库只读 API
+ */
+export function detectShujukuOnlineApi(win = globalThis) {
+    const api = win?.AutoCardUpdaterAPI;
+    const available = typeof api?.exportTableAsJson === 'function';
+    const hasHistoryContext = typeof api?.getTableHistoryContext === 'function';
+    return { available, hasHistoryContext };
+}
+
+/**
+ * 识别输入是否为龙血玄黄数据库导出的表格对象（TableDataObject_ACU）
+ * 准确区分龙血 JSON 与哈罗自身图谱备份 JSON（含 facts/events/npcs）
+ */
+export function isShujukuTableData(input) {
+    const obj = typeof input === 'string' ? safeParseJson(input) : input;
+    if (!isPlainObject(obj)) return false;
+
+    const entries = Object.entries(obj);
+    let sheetCount = 0;
+    for (const [key, val] of entries) {
+        if (key === 'mate') continue;
+        if (isSheetObject(val)) {
+            sheetCount++;
+        }
+    }
+    if (sheetCount > 0) return true;
+
+    // 若明显是哈罗图谱备份格式且无有效表格，返回 false
+    if (Array.isArray(obj.npcs) || Array.isArray(obj.events) || Array.isArray(obj.facts)) {
+        return false;
+    }
+    return false;
+}
+
+/**
+ * 通道 A：在线实时读取龙血数据库（单向只读）
+ */
+export function extractShujukuFromOnlineApi(win = globalThis) {
+    const { available, hasHistoryContext } = detectShujukuOnlineApi(win);
+    if (!available) {
+        return {
+            ok: false,
+            source: 'online',
+            data: null,
+            isolationKey: '',
+            warnings: [],
+            error: '未检测到龙血玄黄数据库在线 API（AutoCardUpdaterAPI.exportTableAsJson）'
+        };
+    }
+    let data = null;
+    try {
+        data = win.AutoCardUpdaterAPI.exportTableAsJson();
+    } catch (err) {
+        return {
+            ok: false,
+            source: 'online',
+            data: null,
+            isolationKey: '',
+            warnings: [],
+            error: `读取龙血数据库在线 API 失败：${err?.message || err}`
+        };
+    }
+    if (!isShujukuTableData(data)) {
+        return {
+            ok: false,
+            source: 'online',
+            data: null,
+            isolationKey: '',
+            warnings: [],
+            error: '龙血数据库在线 API 返回的数据不是有效的表格结构'
+        };
+    }
+    let isolationKey = '';
+    const warnings = [];
+    if (hasHistoryContext) {
+        try {
+            const histCtx = win.AutoCardUpdaterAPI.getTableHistoryContext();
+            if (isPlainObject(histCtx)) {
+                const rawIso = histCtx.isolationKey ?? histCtx.currentIsolationKey ?? histCtx.activeIsolationKey ?? '';
+                if (rawIso !== undefined && rawIso !== null) isolationKey = String(rawIso);
+            }
+        } catch (err) {
+            warnings.push(`读取隔离槽上下文失败（已忽略）：${err?.message || err}`);
+        }
+    }
+    return {
+        ok: true,
+        source: 'online',
+        data: cloneJson(data),
+        isolationKey,
+        warnings
+    };
+}
+
+/**
+ * 通道 B：解析龙血数据库导出的 JSON 字符串或对象
+ */
+export function parseShujukuJson(raw) {
+    if (raw === null || raw === undefined || (typeof raw === 'string' && !raw.trim())) {
+        return {
+            ok: false,
+            source: 'json',
+            data: null,
+            warnings: [],
+            error: '导入内容为空'
+        };
+    }
+    const parsed = typeof raw === 'string' ? safeParseJson(raw) : raw;
+    if (!parsed) {
+        return {
+            ok: false,
+            source: 'json',
+            data: null,
+            warnings: [],
+            error: 'JSON 解析失败，请检查文件内容是否完整'
+        };
+    }
+    if (!isShujukuTableData(parsed)) {
+        return {
+            ok: false,
+            source: 'json',
+            data: null,
+            warnings: [],
+            error: '该 JSON 不是有效的龙血玄黄数据库导出格式'
+        };
+    }
+    return {
+        ok: true,
+        source: 'json',
+        data: cloneJson(parsed),
+        warnings: []
+    };
+}
+
+function applyRowUpsertToTable(tableData, sheetKey, row, explicitRowId) {
+    if (!isPlainObject(tableData) || !sheetKey || !Array.isArray(row)) return false;
+    const sheet = tableData[sheetKey];
+    if (!isSheetObject(sheet)) return false;
+    const rowId = explicitRowId !== undefined && explicitRowId !== null ? String(explicitRowId) : String(row[0] ?? '');
+    const content = sheet.content;
+    if (content.length === 0) {
+        content.push(cloneJson(row));
+        return true;
+    }
+    const idx = content.findIndex((r, i) => i > 0 && Array.isArray(r) && String(r[0] ?? '') === rowId);
+    if (idx > 0) {
+        content[idx] = cloneJson(row);
+    } else {
+        content.push(cloneJson(row));
+    }
+    return true;
+}
+
+function applyRowDeleteToTable(tableData, sheetKey, explicitRowId) {
+    if (!isPlainObject(tableData) || !sheetKey) return false;
+    const sheet = tableData[sheetKey];
+    if (!isSheetObject(sheet)) return false;
+    const targetId = String(explicitRowId ?? '');
+    if (!targetId && targetId !== '0') return false;
+    const header = sheet.content[0];
+    const body = sheet.content.slice(1).filter(r => !Array.isArray(r) || String(r[0] ?? '') !== targetId);
+    sheet.content = header ? [header, ...body] : body;
+    return true;
+}
+
+function applySheetCheckpointsToTable(tableData, sheetCheckpoints) {
+    if (!sheetCheckpoints) return false;
+    let changed = false;
+    const entries = Array.isArray(sheetCheckpoints)
+        ? sheetCheckpoints.map(cp => [cp?.sheetKey || cp?.key, cp])
+        : (isPlainObject(sheetCheckpoints) ? Object.entries(sheetCheckpoints) : []);
+    for (const [sheetKey, cp] of entries) {
+        if (!sheetKey || !isPlainObject(cp)) continue;
+        if (cp.timeline?.kind === 'sheet_hide' || cp.kind === 'sheet_hide') {
+            delete tableData[sheetKey];
+            changed = true;
+        } else if (cp.kind === 'sheet_full' && isSheetObject(cp.data)) {
+            tableData[sheetKey] = cloneJson(cp.data);
+            changed = true;
+        } else if (isSheetObject(cp.data)) {
+            tableData[sheetKey] = cloneJson(cp.data);
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+function pickCheckpointDataFromSlot(slot) {
+    if (!isPlainObject(slot)) return null;
+    if (isPlainObject(slot.storageFrame?.checkpoint) && slot.storageFrame.checkpoint.kind === 'full' && isShujukuTableData(slot.storageFrame.checkpoint.data)) {
+        return slot.storageFrame.checkpoint.data;
+    }
+    if (isShujukuTableData(slot.spv79TransitionCheckpoint?.data)) {
+        return slot.spv79TransitionCheckpoint.data;
+    }
+    if (isShujukuTableData(slot.compatTransitionCheckpoint?.data)) {
+        return slot.compatTransitionCheckpoint.data;
+    }
+    if (isShujukuTableData(slot.storageFrame?.data)) {
+        return slot.storageFrame.data;
+    }
+    return null;
+}
+
+function replayV2StorageFrame(rawChat, isoKey, warnings) {
+    let baseFloor = -1;
+    let baseData = null;
+
+    for (let i = 0; i < rawChat.length; i++) {
+        const msg = rawChat[i];
+        if (!msg) continue;
+        const isoMap = safeParseJson(msg.TavernDB_ACU_IsolatedData);
+        const slot = isPlainObject(isoMap) ? isoMap[isoKey] : null;
+        if (!isPlainObject(slot)) continue;
+        const cpData = pickCheckpointDataFromSlot(slot);
+        if (cpData) {
+            baseFloor = i;
+            baseData = cloneJson(cpData);
+        }
+    }
+
+    if (!baseData) return null;
+
+    let snapshotFloor = baseFloor;
+    let sqlDetected = false;
+
+    for (let i = baseFloor; i < rawChat.length; i++) {
+        const msg = rawChat[i];
+        if (!msg) continue;
+        const isoMap = safeParseJson(msg.TavernDB_ACU_IsolatedData);
+        const slot = isPlainObject(isoMap) ? isoMap[isoKey] : null;
+        if (!isPlainObject(slot) || !isPlainObject(slot.storageFrame)) continue;
+        const frame = slot.storageFrame;
+
+        // baseFloor 当层的 full checkpoint 已作为起点；仅在后续楼层应用增量或同层附加 sheetCheckpoints/logs
+        if (i > baseFloor && frame.sheetCheckpoints) {
+            if (applySheetCheckpointsToTable(baseData, frame.sheetCheckpoints)) {
+                snapshotFloor = i;
+            }
+        } else if (i === baseFloor && frame.sheetCheckpoints && !frame.checkpoint) {
+            if (applySheetCheckpointsToTable(baseData, frame.sheetCheckpoints)) {
+                snapshotFloor = i;
+            }
+        }
+
+        const ops = Array.isArray(frame.logs)
+            ? frame.logs
+            : (Array.isArray(frame.operations) ? frame.operations : []);
+        for (const op of ops) {
+            if (!isPlainObject(op)) continue;
+            const kind = String(op.kind || op.type || op.op || '').trim();
+            if (kind === 'sql_batch' || kind === 'sql_sheet_batch') {
+                sqlDetected = true;
+                continue;
+            }
+            if (i === baseFloor && frame.checkpoint?.kind === 'full') continue;
+            if (kind === 'data_replace' && isShujukuTableData(op.data)) {
+                baseData = cloneJson(op.data);
+                snapshotFloor = i;
+            } else if (kind === 'sheet_replace' && op.sheetKey && isSheetObject(op.data)) {
+                baseData[op.sheetKey] = cloneJson(op.data);
+                snapshotFloor = i;
+            } else if (kind === 'row_upsert') {
+                const sk = op.sheetKey || op.tableKey || op.sheet;
+                const row = op.row || op.data;
+                if (applyRowUpsertToTable(baseData, sk, row, op.rowId)) {
+                    snapshotFloor = i;
+                }
+            } else if (kind === 'row_delete') {
+                const sk = op.sheetKey || op.tableKey || op.sheet;
+                if (applyRowDeleteToTable(baseData, sk, op.rowId ?? op.id)) {
+                    snapshotFloor = i;
+                }
+            }
+        }
+    }
+
+    if (sqlDetected) {
+        warnings.push(`检测到 SQL 增量日志，离线模式已恢复至第 ${snapshotFloor} 楼检查点；若已安装龙血数据库建议使用实时 API 读取`);
+    }
+
+    return { data: baseData, snapshotFloor };
+}
+
+function replayV1IncrementalData(rawChat, isoKey) {
+    let baseFloor = -1;
+    let baseData = null;
+
+    for (let i = 0; i < rawChat.length; i++) {
+        const msg = rawChat[i];
+        if (!msg) continue;
+        const isoMap = safeParseJson(msg.TavernDB_ACU_IsolatedData);
+        const slot = isPlainObject(isoMap) ? isoMap[isoKey] : null;
+        if (!isPlainObject(slot)) continue;
+        const indep = safeParseJson(slot.independentData);
+        if (isShujukuTableData(indep)) {
+            baseFloor = i;
+            baseData = cloneJson(indep);
+        }
+    }
+
+    if (!baseData) return null;
+
+    let snapshotFloor = baseFloor;
+    for (let i = baseFloor + 1; i < rawChat.length; i++) {
+        const msg = rawChat[i];
+        if (!msg) continue;
+        const isoMap = safeParseJson(msg.TavernDB_ACU_IsolatedData);
+        const slot = isPlainObject(isoMap) ? isoMap[isoKey] : null;
+        if (!isPlainObject(slot)) continue;
+        const inc = safeParseJson(slot.incrementalData);
+        if (!isPlainObject(inc)) continue;
+        for (const [sheetKey, delta] of Object.entries(inc)) {
+            if (!isPlainObject(delta) || !Array.isArray(delta.rowDeltas)) continue;
+            for (const rd of delta.rowDeltas) {
+                if (!isPlainObject(rd)) continue;
+                const op = String(rd.op || rd.type || '').trim();
+                if (op === 'upsert') {
+                    if (applyRowUpsertToTable(baseData, sheetKey, rd.row || rd.data, rd.rowId)) {
+                        snapshotFloor = i;
+                    }
+                } else if (op === 'delete') {
+                    if (applyRowDeleteToTable(baseData, sheetKey, rd.rowId ?? rd.id)) {
+                        snapshotFloor = i;
+                    }
+                }
+            }
+        }
+    }
+
+    return { data: baseData, snapshotFloor };
+}
+
+/**
+ * 通道 C：离线扫描当前聊天记录 ctx.chat 中遗留的龙血数据库快照
+ */
+export function extractShujukuFromChat(rawChat, { isolationKey } = {}) {
+    if (!Array.isArray(rawChat) || rawChat.length === 0) {
+        return {
+            ok: false,
+            source: 'chat',
+            data: null,
+            isolationKey: '',
+            availableIsolationKeys: [],
+            snapshotFloor: -1,
+            warnings: [],
+            error: '当前聊天没有可扫描的消息记录'
+        };
+    }
+
+    const warnings = [];
+    const isoKeysOrder = [];
+    const isoKeySet = new Set();
+    let latestIsoKey = '';
+
+    for (let i = 0; i < rawChat.length; i++) {
+        const msg = rawChat[i];
+        if (!msg) continue;
+        const isoMap = safeParseJson(msg.TavernDB_ACU_IsolatedData);
+        if (!isPlainObject(isoMap)) continue;
+        for (const k of Object.keys(isoMap)) {
+            if (!isoKeySet.has(k)) {
+                isoKeySet.add(k);
+                isoKeysOrder.push(k);
+            }
+            latestIsoKey = k;
+        }
+    }
+
+    if (isoKeysOrder.length > 0) {
+        const hasRequested = isolationKey !== undefined && isolationKey !== null;
+        const targetIsoKey = hasRequested ? String(isolationKey) : latestIsoKey;
+        if (hasRequested && !isoKeySet.has(targetIsoKey)) {
+            return {
+                ok: false,
+                source: 'chat',
+                data: null,
+                isolationKey: targetIsoKey,
+                availableIsolationKeys: isoKeysOrder,
+                snapshotFloor: -1,
+                warnings,
+                error: `未在聊天记录中找到隔离槽 "${targetIsoKey}" 的数据`
+            };
+        }
+
+        const v2Result = replayV2StorageFrame(rawChat, targetIsoKey, warnings);
+        if (v2Result && isShujukuTableData(v2Result.data)) {
+            return {
+                ok: true,
+                source: 'chat',
+                data: v2Result.data,
+                isolationKey: targetIsoKey,
+                availableIsolationKeys: isoKeysOrder,
+                snapshotFloor: v2Result.snapshotFloor,
+                warnings
+            };
+        }
+
+        const v1Result = replayV1IncrementalData(rawChat, targetIsoKey);
+        if (v1Result && isShujukuTableData(v1Result.data)) {
+            return {
+                ok: true,
+                source: 'chat',
+                data: v1Result.data,
+                isolationKey: targetIsoKey,
+                availableIsolationKeys: isoKeysOrder,
+                snapshotFloor: v1Result.snapshotFloor,
+                warnings
+            };
+        }
+    }
+
+    // 回退扫描旧版兼容字段：TavernDB_ACU_IndependentData / TavernDB_ACU_Data / TavernDB_ACU_SummaryData
+    let merged = null;
+    let snapshotFloor = -1;
+    const legacyFields = ['TavernDB_ACU_IndependentData', 'TavernDB_ACU_Data', 'TavernDB_ACU_SummaryData'];
+
+    for (let i = 0; i < rawChat.length; i++) {
+        const msg = rawChat[i];
+        if (!msg) continue;
+        for (const field of legacyFields) {
+            const parsed = safeParseJson(msg[field]);
+            if (!isShujukuTableData(parsed)) continue;
+            if (!merged) merged = {};
+            if (isPlainObject(parsed.mate)) merged.mate = cloneJson(parsed.mate);
+            for (const [k, v] of Object.entries(parsed)) {
+                if (k === 'mate') continue;
+                if (isSheetObject(v)) {
+                    merged[k] = cloneJson(v);
+                }
+            }
+            snapshotFloor = i;
+        }
+    }
+
+    if (merged && isShujukuTableData(merged)) {
+        return {
+            ok: true,
+            source: 'chat',
+            data: merged,
+            isolationKey: '',
+            availableIsolationKeys: isoKeysOrder,
+            snapshotFloor,
+            warnings
+        };
+    }
+
+    return {
+        ok: false,
+        source: 'chat',
+        data: null,
+        isolationKey: '',
+        availableIsolationKeys: isoKeysOrder,
+        snapshotFloor: -1,
+        warnings,
+        error: '当前聊天记录中未检测到龙血玄黄数据库快照'
+    };
+}
+
+function getSheetEntries(tableData) {
+    if (!isPlainObject(tableData)) return [];
+    const entries = [];
+    for (const [key, sheet] of Object.entries(tableData)) {
+        if (key === 'mate' || !isSheetObject(sheet)) continue;
+        entries.push([key, sheet]);
+    }
+    entries.sort((a, b) => {
+        const oa = Number.isFinite(Number(a[1].orderNo)) ? Number(a[1].orderNo) : Number.MAX_SAFE_INTEGER;
+        const ob = Number.isFinite(Number(b[1].orderNo)) ? Number(b[1].orderNo) : Number.MAX_SAFE_INTEGER;
+        if (oa !== ob) return oa - ob;
+        return a[0].localeCompare(b[0]);
+    });
+    return entries;
+}
+
+function getSheetHeadersAndRows(sheet) {
+    const content = Array.isArray(sheet?.content) ? sheet.content : [];
+    const headers = Array.isArray(content[0]) ? content[0].map(h => String(h ?? '').trim()) : [];
+    const rows = content.slice(1).filter(r => Array.isArray(r) && r.some((c, idx) => idx > 0 ? String(c ?? '').trim() !== '' : false));
+    // 若只有一列（或无 row_id 列），保留任意非空行
+    const finalRows = rows.length > 0
+        ? rows
+        : content.slice(1).filter(r => Array.isArray(r) && r.some(c => String(c ?? '').trim() !== ''));
+    return { headers, rows: finalRows };
+}
+
+/**
+ * 识别单张龙血表格的语义类别
+ */
+export function classifyShujukuSheet(sheetKey, sheet) {
+    const name = String(sheet?.name || '').trim();
+    const headers = Array.isArray(sheet?.content?.[0]) ? sheet.content[0].map(h => String(h ?? '').trim()) : [];
+    const joinedHeaders = headers.join('|');
+
+    if (/全局数据|全局信息|全局状态|世界状态|场景时间|global/i.test(name)) return 'global';
+    if (/主角信息|主角状态|主角设定|主角档案|主角表|protagonist|player/i.test(name) && !/技能|背包|物品/.test(name)) return 'protagonist';
+    if (/技能|功法|能力|天赋|法术|skills?|abilities/i.test(name)) return 'skills';
+    if (/背包|物品|道具|行囊|装备|仓库|inventory|items?/i.test(name)) return 'inventory';
+    if (/重要角色|角色表|人物表|人物关系|NPC|同伴|companions?|characters?/i.test(name)) return 'npcs';
+    if (/纪要|大事记|编年史|剧情回顾|总结表|事件记录|chronicle|summary/i.test(name)) return 'chronicle';
+    if (/任务|事件表|委托|支线|主线|quests?|missions?/i.test(name)) return 'quests';
+
+    // 表头启发式兜底（支持用户自定义魔改表名）
+    if (/当前时间/.test(joinedHeaders) && /所在地点|地点/.test(joinedHeaders) && !/姓名|人物名称|纪要/.test(joinedHeaders)) return 'global';
+    if (/人物名称/.test(joinedHeaders) && (/外貌特征|职业\/身份|性格特点/.test(joinedHeaders))) return 'protagonist';
+    if (/技能名称/.test(joinedHeaders) || (/技能类型/.test(joinedHeaders) && /效果描述/.test(joinedHeaders))) return 'skills';
+    if (/物品名称/.test(joinedHeaders) && /数量/.test(joinedHeaders)) return 'inventory';
+    if ((/姓名|角色名|名字/.test(joinedHeaders)) && (/是否离场|一句话介绍|好感|关系|外貌/.test(joinedHeaders))) return 'npcs';
+    if (/纪要/.test(joinedHeaders) || (/时间跨度/.test(joinedHeaders) && /概览/.test(joinedHeaders))) return 'chronicle';
+    if (/任务名称/.test(joinedHeaders) || (/发布者/.test(joinedHeaders) && /当前进度/.test(joinedHeaders))) return 'quests';
+
+    return 'other';
+}
+
+function rowToMap(headers, row) {
+    const map = {};
+    for (let i = 0; i < headers.length; i++) {
+        const h = headers[i] || `col_${i}`;
+        map[h] = String(row?.[i] ?? '').trim();
+    }
+    return map;
+}
+
+function findCellByPatterns(headers, row, patterns) {
+    for (const pattern of patterns) {
+        for (let i = 0; i < headers.length; i++) {
+            const h = headers[i];
+            if (!h || /^row_id$/i.test(h)) continue;
+            if (pattern.test(h)) {
+                const val = String(row?.[i] ?? '').trim();
+                if (val) return val;
+            }
+        }
+    }
+    return '';
+}
+
+function formatRowReadable(headers, row) {
+    const parts = [];
+    for (let i = 0; i < headers.length; i++) {
+        const h = headers[i];
+        if (i === 0 && /^row_id$/i.test(h)) continue;
+        const val = String(row?.[i] ?? '').trim();
+        if (!val) continue;
+        parts.push(h ? `${h}: ${val}` : val);
+    }
+    if (parts.length === 0) {
+        for (let i = 1; i < (row?.length || 0); i++) {
+            const val = String(row[i] ?? '').trim();
+            if (val) parts.push(val);
+        }
+    }
+    return parts.join(' | ');
+}
+
+/**
+ * 构建导入前预览摘要
+ */
+export function buildShujukuImportPreview(tableData, options = {}) {
+    if (!isShujukuTableData(tableData)) {
+        return {
+            ok: false,
+            error: '无效的龙血数据库表格数据',
+            sheets: [],
+            globalPreview: { storyTime: '', location: '' },
+            protagonistPreview: { name: options.protagonistName || '', fieldsCount: 0, abilitiesCount: 0, itemsCount: 0 },
+            npcsPreview: [],
+            chronicleCount: 0,
+            questCount: 0,
+            otherRowCount: 0,
+            warnings: ['未检测到有效表格']
+        };
+    }
+
+    const entries = getSheetEntries(tableData);
+    const sheets = [];
+    const globalPreview = { storyTime: '', location: '' };
+    const protagonistPreview = {
+        name: String(options.protagonistName || '').trim(),
+        fieldsCount: 0,
+        abilitiesCount: 0,
+        itemsCount: 0
+    };
+    const npcsPreview = [];
+    let chronicleCount = 0;
+    let questCount = 0;
+    let otherRowCount = 0;
+    const warnings = [];
+
+    for (const [key, sheet] of entries) {
+        const category = classifyShujukuSheet(key, sheet);
+        const { headers, rows } = getSheetHeadersAndRows(sheet);
+        const sampleLines = rows.slice(0, 3).map(r => formatRowReadable(headers, r).slice(0, 120)).filter(Boolean);
+
+        sheets.push({
+            key,
+            uid: sheet.uid || key,
+            name: sheet.name,
+            category,
+            categoryLabel: CATEGORY_LABELS[category] || CATEGORY_LABELS.other,
+            headers,
+            rowCount: rows.length,
+            sampleLines,
+            defaultSelected: rows.length > 0
+        });
+
+        if (category === 'global' && rows.length > 0) {
+            const latestRow = rows[rows.length - 1];
+            const t = findCellByPatterns(headers, latestRow, [/当前时间/, /时间/, /日期/]);
+            const loc = findCellByPatterns(headers, latestRow, [/主角当前所在地点/, /所在地点/, /当前地点/, /地点/, /位置/]);
+            if (t) globalPreview.storyTime = t;
+            if (loc) globalPreview.location = loc;
+        } else if (category === 'protagonist' && rows.length > 0) {
+            const row = rows[rows.length - 1];
+            const nameVal = findCellByPatterns(headers, row, [/^(人物名称|主角名称|姓名|名字|名称)$/]);
+            if (nameVal) protagonistPreview.name = nameVal;
+            let cnt = 0;
+            for (let i = 0; i < headers.length; i++) {
+                if (i === 0 && /^row_id$/i.test(headers[i])) continue;
+                if (String(row[i] ?? '').trim()) cnt++;
+            }
+            protagonistPreview.fieldsCount += cnt;
+        } else if (category === 'skills') {
+            protagonistPreview.abilitiesCount += rows.length;
+        } else if (category === 'inventory') {
+            protagonistPreview.itemsCount += rows.length;
+        } else if (category === 'npcs') {
+            for (const row of rows) {
+                const npcName = findCellByPatterns(headers, row, [/^(姓名|名字|人物名称|角色名|名称)$/]) || String(row[1] ?? '').trim();
+                if (!npcName) continue;
+                const leaveVal = findCellByPatterns(headers, row, [/是否离场/, /离场/]);
+                const present = !/^(是|true|1|离场|已离场)$/i.test(leaveVal);
+                const relVal = findCellByPatterns(headers, row, [/关系|态度|好感|印象|立场/]);
+                let fieldsCount = 0;
+                for (let i = 0; i < headers.length; i++) {
+                    if (i === 0 && /^row_id$/i.test(headers[i])) continue;
+                    if (String(row[i] ?? '').trim()) fieldsCount++;
+                }
+                npcsPreview.push({
+                    name: npcName,
+                    present,
+                    hasRelation: Boolean(relVal),
+                    fieldsCount
+                });
+            }
+        } else if (category === 'chronicle') {
+            chronicleCount += rows.length;
+        } else if (category === 'quests') {
+            questCount += rows.length;
+        } else {
+            otherRowCount += rows.length;
+        }
+    }
+
+    if (sheets.every(s => s.rowCount === 0)) {
+        warnings.push('所有表格当前均为空，没有可导入的数据行');
+    }
+
+    return {
+        ok: true,
+        sheets,
+        globalPreview,
+        protagonistPreview,
+        npcsPreview,
+        chronicleCount,
+        questCount,
+        otherRowCount,
+        warnings
+    };
+}
+
+function getRowStableId(headers, row, fallbackIndex) {
+    const hasRowIdCol = headers.length > 0 && /^row_id$/i.test(headers[0]);
+    const rawId = hasRowIdCol ? String(row?.[0] ?? '').trim() : '';
+    return rawId || `r${fallbackIndex + 1}`;
+}
+
+function findMentionedNpcs(text, graph) {
+    if (!text || !graph?.npcs) return [];
+    const matched = [];
+    for (const [npcId, npc] of graph.npcs.entries()) {
+        if (npcId === '__USER__' || graph.archivedNpcs?.has(npcId)) continue;
+        const candidates = [npcId, npc?.name, ...(Array.isArray(npc?.aliases) ? npc.aliases : [])]
+            .filter(v => typeof v === 'string' && v.trim().length > 0);
+        if (candidates.some(term => text.includes(term.trim()))) {
+            matched.push(npcId);
+        }
+    }
+    return matched;
+}
+
+function getAllActiveNpcs(graph) {
+    if (!graph?.npcs) return [];
+    const list = [];
+    for (const npcId of graph.npcs.keys()) {
+        if (npcId === '__USER__' || graph.archivedNpcs?.has(npcId)) continue;
+        list.push(npcId);
+    }
+    return list;
+}
+
+function normalizeSelectedSet(entries, selectedSheetKeys) {
+    if (!Array.isArray(selectedSheetKeys)) {
+        return new Set(entries.map(([k]) => k));
+    }
+    return new Set(selectedSheetKeys.map(k => String(k)));
+}
+
+/**
+ * 模式 1：0 Token 极速直导
+ * 将龙血数据库表格直接映射到哈罗图谱的时间锚点、主角/NPC 状态覆写、关系与幂等事实事件
+ */
+export async function applyShujukuDirectImport(graph, tableData, options = {}) {
+    if (!graph) throw new Error('图谱实例无效');
+    if (!isShujukuTableData(tableData)) throw new Error('无效的龙血数据库表格数据');
+
+    const {
+        selectedSheetKeys = null,
+        knowerMode = 'mentioned',
+        protagonistName = '',
+        currentFloor = 0
+    } = options;
+
+    const entries = getSheetEntries(tableData);
+    const selectedSet = normalizeSelectedSet(entries, selectedSheetKeys);
+    const floor = Number.isFinite(Number(currentFloor)) ? Math.max(0, Math.floor(Number(currentFloor))) : 0;
+
+    let storyTime = '';
+    let location = '';
+    let protagonistUpdatedFields = 0;
+    let npcsRegistered = 0;
+    let npcsUpdated = 0;
+    let relationsUpserted = 0;
+    let factsImported = 0;
+    let factsSkippedDuplicate = 0;
+    const warnings = [];
+
+    const byCategory = {
+        global: [],
+        protagonist: [],
+        skills: [],
+        inventory: [],
+        npcs: [],
+        chronicle: [],
+        quests: [],
+        other: []
+    };
+    for (const [key, sheet] of entries) {
+        if (!selectedSet.has(key)) continue;
+        const cat = classifyShujukuSheet(key, sheet);
+        byCategory[cat].push([key, sheet]);
+    }
+
+    // 1. 全局数据表：时间锚点 + 兜底地点
+    for (const [, sheet] of byCategory.global) {
+        const { headers, rows } = getSheetHeadersAndRows(sheet);
+        if (!rows.length) continue;
+        const latestRow = rows[rows.length - 1];
+        const t = findCellByPatterns(headers, latestRow, [/当前时间/, /时间/, /日期/]);
+        const loc = findCellByPatterns(headers, latestRow, [/主角当前所在地点/, /所在地点/, /当前地点/, /地点/, /位置/]);
+        if (t) storyTime = t;
+        if (loc) location = loc;
+    }
+
+    if (storyTime) {
+        if (typeof graph.updateTimeAnchor === 'function') {
+            graph.updateTimeAnchor(storyTime, floor);
+        } else {
+            const existing = graph.timeAnchor && typeof graph.timeAnchor === 'object' ? graph.timeAnchor : {};
+            graph.timeAnchor = {
+                baseLabel: existing.baseLabel || storyTime,
+                baseFloor: Number.isFinite(existing.baseFloor) ? existing.baseFloor : floor,
+                currentLabel: storyTime,
+                currentFloor: floor,
+                autoCreated: false
+            };
+        }
+    }
+
+    // 2. 主角信息 + 背包物品 + 技能
+    const protagPatch = {};
+    let resolvedProtagName = String(protagonistName || '').trim();
+    const protagBioEntries = [];
+
+    for (const [sheetKey, sheet] of byCategory.protagonist) {
+        const sheetUid = sheet.uid || sheetKey;
+        const { headers, rows } = getSheetHeadersAndRows(sheet);
+        if (!rows.length) continue;
+        const row = rows[rows.length - 1];
+        const rowId = getRowStableId(headers, row, rows.length - 1);
+
+        const nameVal = findCellByPatterns(headers, row, [/^(人物名称|主角名称|姓名|名字|名称)$/]);
+        if (nameVal && !resolvedProtagName) resolvedProtagName = nameVal;
+
+        const pLoc = findCellByPatterns(headers, row, [/当前地点/, /所在地点/, /地点/, /位置/]);
+        const pOutfit = findCellByPatterns(headers, row, [/外貌特征/, /外貌/, /衣着/, /穿着/, /服饰/]);
+        const pPers = findCellByPatterns(headers, row, [/性格特点/, /性格/, /个性/]);
+        const pState = findCellByPatterns(headers, row, [/当前状态/, /状态/, /职业\/身份/, /职业/, /身份/]);
+        const pMood = findCellByPatterns(headers, row, [/情绪/, /心情/]);
+        const pGoal = findCellByPatterns(headers, row, [/目标/, /意图/, /愿望/]);
+
+        if (pLoc) protagPatch.location = pLoc;
+        if (pOutfit) protagPatch.outfit = pOutfit;
+        if (pPers) protagPatch.personality = pPers;
+        if (pState) protagPatch.state = pState;
+        if (pMood) protagPatch.mood = pMood;
+        if (pGoal) protagPatch.goal = pGoal;
+
+        const bio = findCellByPatterns(headers, row, [/过往经历/, /背景故事/, /经历/, /生平/]);
+        if (bio) {
+            protagBioEntries.push({
+                eventId: `acu:protag_bio:${sheetUid}:${rowId}`,
+                content: `${resolvedProtagName || '主角'}过往经历：${bio}`
+            });
+        }
+    }
+
+    if (!protagPatch.location && location) {
+        protagPatch.location = location;
+    }
+
+    const itemParts = [];
+    for (const [, sheet] of byCategory.inventory) {
+        const { headers, rows } = getSheetHeadersAndRows(sheet);
+        for (const row of rows) {
+            const itemName = findCellByPatterns(headers, row, [/物品名称/, /道具名称/, /名称/, /物品/]) || String(row[1] ?? '').trim();
+            if (!itemName) continue;
+            const qty = findCellByPatterns(headers, row, [/数量/]);
+            const desc = findCellByPatterns(headers, row, [/描述\/效果/, /描述/, /效果/, /备注/]);
+            let piece = itemName;
+            if (qty) piece += `×${qty}`;
+            if (desc) piece += `(${desc})`;
+            itemParts.push(piece);
+        }
+    }
+    if (itemParts.length > 0) {
+        protagPatch.items = itemParts.join('、').slice(0, 120);
+    }
+
+    if (Object.keys(protagPatch).length > 0 && typeof graph.setManualStatusOverridesBatch === 'function') {
+        const res = graph.setManualStatusOverridesBatch('__USER__', protagPatch, floor);
+        if (res?.ok && Array.isArray(res.updatedFields)) {
+            protagonistUpdatedFields += res.updatedFields.length;
+        }
+    }
+
+    for (const bioEntry of protagBioEntries) {
+        if (graph.events.has(bioEntry.eventId)) {
+            factsSkippedDuplicate++;
+            continue;
+        }
+        await graph.ingestEvent({
+            event: {
+                id: bioEntry.eventId,
+                messageId: -1,
+                timestamp: storyTime || '',
+                location: protagPatch.location || location || '',
+                participants: [],
+                summary: bioEntry.content.slice(0, 120),
+                worldbookSeed: { knowers: [] }
+            },
+            facts: [{
+                id: `${bioEntry.eventId}:fact`,
+                content: bioEntry.content,
+                entities: [],
+                timestamp: storyTime || ''
+            }],
+            epistemicGrants: []
+        }, { skipEmbedding: true });
+        factsImported++;
+    }
+
+    for (const [sheetKey, sheet] of byCategory.skills) {
+        const sheetUid = sheet.uid || sheetKey;
+        const { headers, rows } = getSheetHeadersAndRows(sheet);
+        for (let rIdx = 0; rIdx < rows.length; rIdx++) {
+            const row = rows[rIdx];
+            const rowId = getRowStableId(headers, row, rIdx);
+            const readable = formatRowReadable(headers, row);
+            if (!readable) continue;
+            const eventId = `acu:protag:${sheetUid}:${rowId}`;
+            if (graph.events.has(eventId)) {
+                factsSkippedDuplicate++;
+                continue;
+            }
+            const content = `${resolvedProtagName || '主角'}技能/能力：${readable}`;
+            await graph.ingestEvent({
+                event: {
+                    id: eventId,
+                    messageId: -1,
+                    timestamp: storyTime || '',
+                    location: protagPatch.location || location || '',
+                    participants: [],
+                    summary: content.slice(0, 120),
+                    worldbookSeed: { knowers: [] }
+                },
+                facts: [{
+                    id: `${eventId}:fact`,
+                    content,
+                    entities: [],
+                    timestamp: storyTime || ''
+                }],
+                epistemicGrants: []
+            }, { skipEmbedding: true });
+            factsImported++;
+        }
+    }
+
+    // 3. 重要角色表：登记 NPC + 状态覆写 + 关系 + 角色背景事实
+    for (const [sheetKey, sheet] of byCategory.npcs) {
+        const sheetUid = sheet.uid || sheetKey;
+        const { headers, rows } = getSheetHeadersAndRows(sheet);
+        for (let rIdx = 0; rIdx < rows.length; rIdx++) {
+            const row = rows[rIdx];
+            const rowId = getRowStableId(headers, row, rIdx);
+            const name = findCellByPatterns(headers, row, [/^(姓名|名字|人物名称|角色名|名称)$/]) || String(row[1] ?? '').trim();
+            if (!name) continue;
+
+            let npcId = typeof graph.resolveNpcId === 'function' ? graph.resolveNpcId(name) : name;
+            const isNew = !graph.npcs?.has(npcId);
+            if (isNew) {
+                npcId = graph.registerNpc(name, name);
+                npcsRegistered++;
+            } else if (graph.archivedNpcs?.has(npcId)) {
+                warnings.push(`角色「${name}」已归档，已跳过状态与关系覆写`);
+                continue;
+            }
+
+            const npcPatch = {};
+            const nLoc = findCellByPatterns(headers, row, [/位置/, /地点/, /所在/]);
+            const nState = findCellByPatterns(headers, row, [/当前状态/, /状态/, /动作/, /一句话介绍/, /职业\/身份/, /职业/, /身份/]);
+            const nMood = findCellByPatterns(headers, row, [/情绪/, /心情/]);
+            const nOutfit = findCellByPatterns(headers, row, [/外貌特征/, /外貌/, /衣着/, /穿着/, /服饰/]);
+            const nGoal = findCellByPatterns(headers, row, [/目标/, /意图/]);
+            const nItems = findCellByPatterns(headers, row, [/持有的重要物品/, /持有物品/, /重要物品/, /物品/, /装备/]);
+            const nPers = findCellByPatterns(headers, row, [/性格特点/, /性格/, /特点/]);
+
+            if (nLoc) npcPatch.location = nLoc;
+            if (nState) npcPatch.state = nState;
+            if (nMood) npcPatch.mood = nMood;
+            if (nOutfit) npcPatch.outfit = nOutfit;
+            if (nGoal) npcPatch.goal = nGoal;
+            if (nItems) npcPatch.items = nItems;
+            if (nPers) npcPatch.personality = nPers;
+
+            if (Object.keys(npcPatch).length > 0 && typeof graph.setManualStatusOverridesBatch === 'function') {
+                const res = graph.setManualStatusOverridesBatch(npcId, npcPatch, floor);
+                if (res?.ok) npcsUpdated++;
+            }
+
+            const relText = findCellByPatterns(headers, row, [/关系|态度|好感|印象|立场/]);
+            if (relText && typeof graph.upsertManualRelation === 'function') {
+                const relRes = graph.upsertManualRelation(npcId, '__USER__', relText, floor);
+                if (relRes?.ok) relationsUpserted++;
+            }
+
+            const bioText = findCellByPatterns(headers, row, [/过往经历/, /背景/, /一句话介绍/]);
+            if (bioText) {
+                const eventId = `acu:npc:${sheetUid}:${rowId}`;
+                if (graph.events.has(eventId)) {
+                    factsSkippedDuplicate++;
+                } else {
+                    const content = `${name}：${bioText}`;
+                    const factId = `${eventId}:fact`;
+                    await graph.ingestEvent({
+                        event: {
+                            id: eventId,
+                            messageId: -1,
+                            timestamp: storyTime || '',
+                            location: nLoc || '',
+                            participants: [npcId],
+                            summary: content.slice(0, 120),
+                            worldbookSeed: { knowers: [npcId] }
+                        },
+                        facts: [{
+                            id: factId,
+                            content,
+                            entities: [npcId],
+                            timestamp: storyTime || ''
+                        }],
+                        epistemicGrants: [{
+                            npcId,
+                            factId,
+                            sourceType: 'WORLD_BOOK'
+                        }]
+                    }, { skipEmbedding: true });
+                    factsImported++;
+                }
+            }
+        }
+    }
+
+    // 4. 纪要表 / 任务与事件表 / 其他自定义表
+    const narrativeSheets = [...byCategory.chronicle, ...byCategory.quests, ...byCategory.other];
+    for (const [sheetKey, sheet] of narrativeSheets) {
+        const sheetUid = sheet.uid || sheetKey;
+        const { headers, rows } = getSheetHeadersAndRows(sheet);
+        for (let rIdx = 0; rIdx < rows.length; rIdx++) {
+            const row = rows[rIdx];
+            const rowId = getRowStableId(headers, row, rIdx);
+            const readable = formatRowReadable(headers, row);
+            if (!readable) continue;
+
+            const eventId = `acu:row:${sheetUid}:${rowId}`;
+            if (graph.events.has(eventId)) {
+                factsSkippedDuplicate++;
+                continue;
+            }
+
+            const rowTime = findCellByPatterns(headers, row, [/时间跨度/, /当前时间/, /时间/, /时限/]) || storyTime || '';
+            const rowLoc = findCellByPatterns(headers, row, [/地点/, /位置/, /所在/]) || '';
+
+            let knowers = [];
+            if (knowerMode === 'all_npcs') {
+                knowers = getAllActiveNpcs(graph);
+            } else if (knowerMode === 'mentioned') {
+                knowers = findMentionedNpcs(readable, graph);
+            } else {
+                knowers = [];
+            }
+
+            const factId = `${eventId}:fact`;
+            const content = `[${sheet.name}] ${readable}`;
+            await graph.ingestEvent({
+                event: {
+                    id: eventId,
+                    messageId: -1,
+                    timestamp: rowTime,
+                    location: rowLoc,
+                    participants: knowers,
+                    summary: content.slice(0, 120),
+                    worldbookSeed: { knowers }
+                },
+                facts: [{
+                    id: factId,
+                    content,
+                    entities: knowers,
+                    timestamp: rowTime
+                }],
+                epistemicGrants: knowers.map(npcId => ({
+                    npcId,
+                    factId,
+                    sourceType: 'WORLD_BOOK'
+                }))
+            }, { skipEmbedding: true });
+            factsImported++;
+        }
+    }
+
+    graph.rebuildDerivedIndexes?.();
+
+    return {
+        ok: true,
+        mode: 'direct',
+        storyTime,
+        location,
+        protagonistUpdatedFields,
+        npcsRegistered,
+        npcsUpdated,
+        relationsUpserted,
+        factsImported,
+        factsSkippedDuplicate,
+        warnings
+    };
+}
+
+/**
+ * 模式 2：将纪要 / 任务 / 自定义表打包为兼容 backfill.js 的批次，供 AI 拆解与补全知情边界
+ */
+export function buildShujukuAiBatches(tableData, options = {}) {
+    if (!isShujukuTableData(tableData)) return [];
+
+    const {
+        selectedSheetKeys = null,
+        graph = null,
+        maxCharsPerBatch = 3200
+    } = options;
+
+    const charLimit = Math.max(100, Number(maxCharsPerBatch) || 3200);
+    const entries = getSheetEntries(tableData);
+    const selectedSet = normalizeSelectedSet(entries, selectedSheetKeys);
+
+    const items = [];
+    for (const [sheetKey, sheet] of entries) {
+        if (!selectedSet.has(sheetKey)) continue;
+        const category = classifyShujukuSheet(sheetKey, sheet);
+        if (category !== 'chronicle' && category !== 'quests' && category !== 'other') continue;
+
+        const sheetUid = sheet.uid || sheetKey;
+        const { headers, rows } = getSheetHeadersAndRows(sheet);
+        for (let rIdx = 0; rIdx < rows.length; rIdx++) {
+            const row = rows[rIdx];
+            const rowId = getRowStableId(headers, row, rIdx);
+            const acuAiKey = `acu_ai:${sheetUid}:${rowId}`;
+            const directKey = `acu:row:${sheetUid}:${rowId}`;
+
+            if (graph?.events) {
+                if (graph.events.has(acuAiKey) || graph.events.has(directKey)) continue;
+                let alreadyMatched = false;
+                for (const ev of graph.events.values()) {
+                    if (ev?.acuAiKey === acuAiKey) {
+                        alreadyMatched = true;
+                        break;
+                    }
+                }
+                if (alreadyMatched) continue;
+            }
+
+            const readable = formatRowReadable(headers, row);
+            if (!readable) continue;
+
+            const rowTime = findCellByPatterns(headers, row, [/时间跨度/, /当前时间/, /时间/, /时限/]);
+            const rowLoc = findCellByPatterns(headers, row, [/地点/, /位置/, /所在/]);
+            const text = `[龙血数据库·${sheet.name} #${rowId}]\n${readable}`;
+
+            items.push({
+                key: acuAiKey,
+                acuAiKey,
+                sheetKey,
+                sheetUid,
+                sheetName: sheet.name,
+                rowId,
+                category,
+                storyTime: rowTime,
+                location: rowLoc,
+                refs: [],
+                text
+            });
+        }
+    }
+
+    const batches = [];
+    let currentBatch = [];
+    let currentChars = 0;
+
+    for (const item of items) {
+        const len = item.text.length;
+        if (currentBatch.length > 0 && currentChars + len > charLimit) {
+            batches.push(currentBatch);
+            currentBatch = [];
+            currentChars = 0;
+        }
+        currentBatch.push(item);
+        currentChars += len;
+    }
+    if (currentBatch.length > 0) {
+        batches.push(currentBatch);
+    }
+
+    return batches;
+}

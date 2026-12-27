@@ -50,6 +50,197 @@ let relRenderLimit = REL_PAGE_SIZE;
 let relAddOpen = false;
 let relEditingKey = '';
 let relReverseAddingKey = '';
+let shujukuDraft = {
+    source: '',
+    rawJson: '',
+    isolationKey: '',
+    preview: null,
+    selectedKeys: new Set(),
+    mode: 'direct',
+    knowerMode: 'mentioned',
+    running: false,
+    progressText: '',
+    resultText: '',
+    resultError: false
+};
+
+const SHUJUKU_CATEGORY_LABELS = {
+    global: '全局/时间地点',
+    protagonist: '主角档案',
+    skills: '技能/功法',
+    inventory: '背包/物品',
+    npcs: '人物/关系',
+    chronicle: '事件纪要',
+    quests: '任务/委托',
+    other: '其他/自定义'
+};
+
+function formatShujukuSourceLabel(preview) {
+    if (!preview) return '';
+    if (preview.source === 'online') return '实时 API';
+    if (preview.source === 'chat') {
+        const floor = Number(preview.snapshotFloor);
+        return Number.isFinite(floor) && floor >= 0 ? `聊天离线快照·第 ${floor} 楼` : '聊天离线快照';
+    }
+    return 'JSON 文件';
+}
+
+function updateShujukuSourceBadge(panel) {
+    if (!panel) return;
+    const badge = panel.querySelector?.('[data-wb="shujukuSourceBadge"]');
+    if (!badge) return;
+    const detected = actions?.detectShujukuSources?.() || {};
+    const online = Boolean(detected.onlineAvailable);
+    badge.textContent = online ? '🟢 检测到在线 API' : '支持 JSON / 离线快照';
+    badge.classList?.toggle?.('eg-badge-ep', online);
+    badge.classList?.toggle?.('eg-badge-mono', !online);
+}
+
+function renderShujukuPreview(panel) {
+    if (!panel) return;
+    const box = panel.querySelector?.('[data-wb="shujukuPreviewBox"]');
+    const resultBox = panel.querySelector?.('[data-wb="shujukuResultBox"]');
+    const progressEl = panel.querySelector?.('[data-wb="shujukuProgress"]');
+
+    if (resultBox) {
+        if (shujukuDraft.resultText) {
+            resultBox.hidden = false;
+            resultBox.textContent = shujukuDraft.resultText;
+            resultBox.classList?.toggle?.('is-error', Boolean(shujukuDraft.resultError));
+        } else {
+            resultBox.hidden = true;
+            resultBox.textContent = '';
+            resultBox.classList?.remove?.('is-error');
+        }
+    }
+
+    if (progressEl) {
+        if (shujukuDraft.running || shujukuDraft.progressText) {
+            progressEl.hidden = false;
+            progressEl.textContent = shujukuDraft.progressText || '正在导入…';
+        } else {
+            progressEl.hidden = true;
+            progressEl.textContent = '';
+        }
+    }
+
+    if (!box) return;
+    const preview = shujukuDraft.preview;
+    if (!preview) {
+        box.hidden = true;
+        return;
+    }
+    box.hidden = false;
+
+    const summaryEl = box.querySelector?.('[data-wb="shujukuSummary"]');
+    if (summaryEl) {
+        const gp = preview.globalPreview || {};
+        const pp = preview.protagonistPreview || {};
+        const timeLoc = [gp.storyTime, gp.location].filter(Boolean).join(' · ') || '未识别时间/地点';
+        const protagLabel = pp.name ? `${pp.name}（技能 ${pp.abilitiesCount || 0} / 物品 ${pp.itemsCount || 0}）` : '未识别主角';
+        const npcCount = Array.isArray(preview.npcsPreview) ? preview.npcsPreview.length : 0;
+        const chronicleCount = Number(preview.chronicleCount) || 0;
+        const questCount = Number(preview.questCount) || 0;
+        summaryEl.innerHTML = [
+            `<span class="eg-badge eg-badge-ep">来源：${escapeHtml(formatShujukuSourceLabel(preview))}</span>`,
+            `<span class="eg-badge eg-badge-mono">时间/地点：${escapeHtml(timeLoc)}</span>`,
+            `<span class="eg-badge eg-badge-mono">主角：${escapeHtml(protagLabel)}</span>`,
+            `<span class="eg-badge eg-badge-mono">角色 ${npcCount}</span>`,
+            `<span class="eg-badge eg-badge-mono">纪要 ${chronicleCount}</span>`,
+            `<span class="eg-badge eg-badge-mono">任务 ${questCount}</span>`
+        ].join('');
+    }
+
+    const isoWrap = box.querySelector?.('[data-wb="shujukuIsolationWrap"]');
+    const isoSelect = box.querySelector?.('[data-wb="shujukuIsolationSelect"]');
+    const isoKeys = Array.isArray(preview.availableIsolationKeys) ? preview.availableIsolationKeys : [];
+    if (isoWrap && isoSelect) {
+        if (isoKeys.length > 1) {
+            isoWrap.hidden = false;
+            const currentIso = shujukuDraft.isolationKey || preview.isolationKey || isoKeys[0];
+            isoSelect.innerHTML = isoKeys.map(k => `<option value="${escapeHtml(k)}" ${k === currentIso ? 'selected' : ''}>${escapeHtml(k)}</option>`).join('');
+            isoSelect.value = currentIso;
+        } else {
+            isoWrap.hidden = true;
+            isoSelect.innerHTML = '';
+        }
+    }
+
+    const warnEl = box.querySelector?.('[data-wb="shujukuWarnings"]');
+    if (warnEl) {
+        const warns = Array.isArray(preview.warnings) ? preview.warnings.filter(Boolean) : [];
+        if (warns.length > 0) {
+            warnEl.hidden = false;
+            warnEl.textContent = `⚠ ${warns.join('；')}`;
+        } else {
+            warnEl.hidden = true;
+            warnEl.textContent = '';
+        }
+    }
+
+    const sheetListEl = box.querySelector?.('[data-wb="shujukuSheetList"]');
+    if (sheetListEl) {
+        const sheets = Array.isArray(preview.sheets) ? preview.sheets : [];
+        sheetListEl.innerHTML = sheets.map(sheet => {
+            const key = String(sheet.key || '');
+            const checked = shujukuDraft.selectedKeys.has(key);
+            const catLabel = SHUJUKU_CATEGORY_LABELS[sheet.category] || sheet.category || '其他';
+            return `
+            <div class="eg-shujuku-sheet-item">
+              <label>
+                <input type="checkbox" data-wb="shujukuSheetCheck" data-sheet-key="${escapeHtml(key)}" ${checked ? 'checked' : ''}>
+                <span>${escapeHtml(sheet.name || key)}</span>
+              </label>
+              <span class="eg-shujuku-sheet-meta">
+                <span class="eg-badge eg-badge-mono">${escapeHtml(catLabel)}</span>
+                <span>${Number(sheet.rowCount) || 0} 行</span>
+              </span>
+            </div>`;
+        }).join('');
+    }
+
+    const modeSelect = box.querySelector?.('[data-wb="shujukuModeSelect"]');
+    if (modeSelect) modeSelect.value = shujukuDraft.mode;
+    const knowerWrap = box.querySelector?.('[data-wb="shujukuKnowerWrap"]');
+    if (knowerWrap) knowerWrap.hidden = shujukuDraft.mode !== 'direct';
+    const knowerSelect = box.querySelector?.('[data-wb="shujukuKnowerMode"]');
+    if (knowerSelect) knowerSelect.value = shujukuDraft.knowerMode;
+
+    const runBtn = box.querySelector?.('[data-action="shujukuRunImport"]');
+    if (runBtn) {
+        runBtn.disabled = shujukuDraft.running || shujukuDraft.selectedKeys.size === 0;
+        runBtn.textContent = shujukuDraft.running ? '正在导入…' : '确认导入到哈罗';
+    }
+    const closeBtn = box.querySelector?.('[data-action="shujukuClosePreview"]');
+    if (closeBtn) closeBtn.disabled = shujukuDraft.running;
+}
+
+function loadShujukuPreviewIntoPanel({ source, rawJson = '', isolationKey = '' } = {}) {
+    const panel = root();
+    if (!actions?.previewShujukuImport) {
+        setNotice('当前版本暂不支持龙血数据库导入', 'error', 0);
+        return false;
+    }
+    const res = actions.previewShujukuImport({ source, rawJson, isolationKey });
+    if (!res?.ok) {
+        shujukuDraft.preview = null;
+        shujukuDraft.resultText = res?.error || '未检测到可导入的龙血数据库内容';
+        shujukuDraft.resultError = true;
+        renderShujukuPreview(panel);
+        setNotice(shujukuDraft.resultText, 'error', 0);
+        return false;
+    }
+    shujukuDraft.source = source;
+    shujukuDraft.rawJson = rawJson;
+    shujukuDraft.isolationKey = res.isolationKey || isolationKey || '';
+    shujukuDraft.preview = res;
+    shujukuDraft.selectedKeys = new Set((res.sheets || []).map(s => String(s.key)));
+    shujukuDraft.progressText = '';
+    shujukuDraft.resultText = '';
+    shujukuDraft.resultError = false;
+    renderShujukuPreview(panel);
+    return true;
+}
 
 function getSavedBoolFlag(key, defaultVal) {
     try {
@@ -361,7 +552,7 @@ function panelHtml(state = {}) {
     const pluginHiddenCount = Number(inspector.pluginHiddenCount) || 0;
     const timelineLabel = inspector.timeAnchor?.currentLabel ? ` · 时间轴：${escapeHtml(inspector.timeAnchor.currentLabel)}` : '';
     const chatLabel = inspector.chatId || state.chatName || (state.hasChat ? '当前聊天' : '未打开聊天');
-    const version = "v0.8.14-dev.4";
+    const version = "v0.8.14-dev.5";
     const snapRelCount = typeof actions?.getStatusSnapshot === 'function'
         ? (actions.getStatusSnapshot()?.relations?.length || 0)
         : 0;
@@ -724,6 +915,14 @@ function backfillTabHtml(state = {}) {
           <span style="font-size:13px;opacity:.85;">已启用向量检索时，可为历史记忆补充语义向量索引</span>
           <button class="eg-btn eg-btn-ghost" data-action="reindex" type="button" ${!state.hasChat || state.running ? 'disabled' : ''}>为旧记忆补齐向量</button>
         </div>
+
+        <div class="eg-panel-card eg-card eg-shujuku-shortcut">
+          <div>
+            <strong>🐉 从龙血玄黄数据库导入</strong>
+            <div class="eg-toggle-sub">支持在线 API 实时读取、聊天遗留快照捞取与导出 JSON 载入</div>
+          </div>
+          <button class="eg-btn eg-btn-ghost" type="button" data-action="gotoShujukuImport">🐉 从龙血数据库导入 →</button>
+        </div>
       </div>
     </div>`;
 }
@@ -827,6 +1026,64 @@ function settingsTabHtml(state = {}) {
             </div>
           </div>
         </div>
+
+        ${(() => {
+            const detected = actions?.detectShujukuSources?.() || {};
+            const online = Boolean(detected.onlineAvailable);
+            return `
+        <div class="eg-panel-card eg-card eg-shujuku-card">
+          <h3>
+            <span>🐉 从龙血玄黄·数据库（shujuku）导入</span>
+            <span class="eg-badge ${online ? 'eg-badge-ep' : 'eg-badge-mono'}" data-wb="shujukuSourceBadge">${online ? '🟢 检测到在线 API' : '支持 JSON / 离线快照'}</span>
+          </h3>
+          <div class="eg-toggle-sub">将龙血数据库中的时间地点、主角档案、人物状态、关系与纪要/任务迁移到哈罗三层记忆库（支持 0 Token 极速直导与 AI 补全知情边界）。</div>
+          <div class="eg-shujuku-actions">
+            <button class="eg-btn eg-btn-accent-soft" type="button" data-action="shujukuLoadOnline">⚡ 实时读取龙血数据库</button>
+            <button class="eg-btn eg-btn-ghost" type="button" data-action="shujukuLoadChat">💬 从当前聊天捞取遗留快照</button>
+            <button class="eg-btn eg-btn-ghost" type="button" data-action="shujukuLoadJsonFile">📂 上传龙血导出 JSON</button>
+            <input type="file" accept=".json" data-wb="shujukuFileInput" hidden>
+          </div>
+
+          <div class="eg-shujuku-preview" data-wb="shujukuPreviewBox" hidden>
+            <div class="eg-shujuku-summary" data-wb="shujukuSummary"></div>
+            <div class="eg-field" data-wb="shujukuIsolationWrap" hidden>
+              <span>数据隔离标签</span>
+              <select class="eg-text-pole" data-wb="shujukuIsolationSelect"></select>
+            </div>
+            <div class="eg-shujuku-warn" data-wb="shujukuWarnings" hidden></div>
+            <div class="eg-shujuku-sheet-head">
+              <span>待导入表勾选清单</span>
+              <span style="display:flex;gap:6px;flex-wrap:wrap;">
+                <button class="eg-btn eg-btn-ghost" type="button" data-action="shujukuSelectAll">全选</button>
+                <button class="eg-btn eg-btn-ghost" type="button" data-action="shujukuSelectNone">取消全选</button>
+              </span>
+            </div>
+            <div class="eg-shujuku-sheet-list" data-wb="shujukuSheetList"></div>
+            <div class="eg-field">
+              <span>导入模式</span>
+              <select class="eg-text-pole" data-wb="shujukuModeSelect">
+                <option value="direct">⚡ 极速直导（0 Token，秒级落盘）</option>
+                <option value="ai">🧠 AI 智能补知情边界（走现有整理 API，自动拆秘密/在场/关系）</option>
+              </select>
+            </div>
+            <div class="eg-field" data-wb="shujukuKnowerWrap">
+              <span>知情者分配策略</span>
+              <select class="eg-text-pole" data-wb="shujukuKnowerMode">
+                <option value="mentioned">按行内提及角色自动分配（推荐）</option>
+                <option value="all_npcs">全部现有角色均已知</option>
+                <option value="narrator">仅主角与旁白背景</option>
+              </select>
+            </div>
+            <div class="eg-hint-text" data-wb="shujukuProgress" hidden></div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button class="eg-btn eg-btn-accent" type="button" data-action="shujukuRunImport">确认导入到哈罗</button>
+              <button class="eg-btn eg-btn-ghost" type="button" data-action="shujukuClosePreview">取消预览</button>
+            </div>
+          </div>
+
+          <div class="eg-shujuku-result" data-wb="shujukuResultBox" hidden></div>
+        </div>`;
+        })()}
       </div>
     </div>`;
 }
@@ -3331,6 +3588,74 @@ async function handleClick(event) {
         } else if (action === 'importFile') {
             root()?.querySelector('[data-wb="importFileInput"]')?.click();
             return;
+        } else if (action === 'gotoShujukuImport') {
+            switchTab('settings');
+            const card = root()?.querySelector('.eg-shujuku-card');
+            card?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+            return;
+        } else if (action === 'shujukuLoadOnline') {
+            loadShujukuPreviewIntoPanel({ source: 'online' });
+            return;
+        } else if (action === 'shujukuLoadChat') {
+            loadShujukuPreviewIntoPanel({ source: 'chat' });
+            return;
+        } else if (action === 'shujukuLoadJsonFile') {
+            root()?.querySelector('[data-wb="shujukuFileInput"]')?.click();
+            return;
+        } else if (action === 'shujukuSelectAll') {
+            const sheets = shujukuDraft.preview?.sheets || [];
+            shujukuDraft.selectedKeys = new Set(sheets.map(s => String(s.key)));
+            renderShujukuPreview(root());
+            return;
+        } else if (action === 'shujukuSelectNone') {
+            shujukuDraft.selectedKeys = new Set();
+            renderShujukuPreview(root());
+            return;
+        } else if (action === 'shujukuClosePreview') {
+            shujukuDraft.preview = null;
+            shujukuDraft.progressText = '';
+            renderShujukuPreview(root());
+            return;
+        } else if (action === 'shujukuRunImport') {
+            if (shujukuDraft.running) return;
+            if (!actions?.runShujukuImport) throw new Error('当前版本暂不支持龙血数据库导入');
+            if (shujukuDraft.selectedKeys.size === 0) {
+                setNotice('请至少勾选一张需要导入的表', 'error', 0);
+                return;
+            }
+            shujukuDraft.running = true;
+            shujukuDraft.progressText = '正在准备导入…';
+            shujukuDraft.resultText = '';
+            shujukuDraft.resultError = false;
+            renderShujukuPreview(root());
+            try {
+                const res = await actions.runShujukuImport({
+                    source: shujukuDraft.source || 'online',
+                    rawJson: shujukuDraft.rawJson,
+                    isolationKey: shujukuDraft.isolationKey || undefined,
+                    selectedSheetKeys: [...shujukuDraft.selectedKeys],
+                    mode: shujukuDraft.mode,
+                    knowerMode: shujukuDraft.knowerMode
+                }, progress => {
+                    shujukuDraft.progressText = progress?.message || '正在导入…';
+                    renderShujukuPreview(root());
+                });
+                const modeLabel = shujukuDraft.mode === 'direct' ? '极速直导' : 'AI 智能补知情边界';
+                const aiPart = res?.aiBatchesTotal
+                    ? `，AI 批次 ${res.aiBatchesSucceeded || 0}/${res.aiBatchesTotal}${res.aiBatchesFailed ? `（失败 ${res.aiBatchesFailed}）` : ''}`
+                    : '';
+                shujukuDraft.resultText = `✓ 导入完成（${modeLabel}）：新增角色 ${res?.npcsRegistered || 0}、更新角色 ${res?.npcsUpdated || 0}、导入记忆 ${res?.factsImported || 0} 条（去重跳过 ${res?.factsSkippedDuplicate || 0} 条）、写入关系 ${res?.relationsUpserted || 0} 条${aiPart}`;
+                shujukuDraft.resultError = false;
+                setNotice('✓ 龙血数据库导入完成', 'ok');
+            } catch (err) {
+                shujukuDraft.resultText = `导入失败：${err?.message || String(err)}`;
+                shujukuDraft.resultError = true;
+                setNotice(shujukuDraft.resultText, 'error', 0);
+            } finally {
+                shujukuDraft.running = false;
+                shujukuDraft.progressText = '';
+                renderShujukuPreview(root());
+            }
         } else if (action === 'unhidePluginFloors') {
             if (!actions?.unhidePluginFloors) throw new Error('当前版本暂不支持恢复插件隐藏楼层');
             const res = await actions.unhidePluginFloors();
@@ -3493,11 +3818,57 @@ function bindPanel() {
                 if (!actions?.importGraphFile) throw new Error('当前版本暂不支持导入备份');
                 const text = await file.text();
                 const res = await actions.importGraphFile(text);
+                if (res && res.ok === false && res.isShujukuFormat) {
+                    loadShujukuPreviewIntoPanel({ source: 'json', rawJson: text });
+                    setNotice('检测到这是龙血数据库导出的 JSON，已自动载入下方预览，勾选需要导入的表即可！', 'ok');
+                    refreshMemoryPanel();
+                    return;
+                }
                 setNotice(`✓ 已导入 ${res.npcs} 位角色 / ${res.facts} 条记忆`, 'ok');
                 refreshMemoryPanel();
             } catch (err) {
                 setNotice(err?.message || String(err), 'error', 0);
             }
+            return;
+        }
+        if (target.matches('[data-wb="shujukuFileInput"]')) {
+            const file = target.files?.[0];
+            target.value = '';
+            if (!file) return;
+            try {
+                const text = await file.text();
+                loadShujukuPreviewIntoPanel({ source: 'json', rawJson: text });
+            } catch (err) {
+                setNotice(err?.message || String(err), 'error', 0);
+            }
+            return;
+        }
+        if (target.matches('[data-wb="shujukuIsolationSelect"]')) {
+            loadShujukuPreviewIntoPanel({
+                source: shujukuDraft.source || 'chat',
+                rawJson: shujukuDraft.rawJson,
+                isolationKey: target.value
+            });
+            return;
+        }
+        if (target.matches('[data-wb="shujukuSheetCheck"]')) {
+            const key = String(target.dataset?.sheetKey || '');
+            if (key) {
+                if (target.checked) shujukuDraft.selectedKeys.add(key);
+                else shujukuDraft.selectedKeys.delete(key);
+                const runBtn = panel.querySelector?.('[data-action="shujukuRunImport"]');
+                if (runBtn) runBtn.disabled = shujukuDraft.running || shujukuDraft.selectedKeys.size === 0;
+            }
+            return;
+        }
+        if (target.matches('[data-wb="shujukuModeSelect"]')) {
+            shujukuDraft.mode = target.value === 'ai' ? 'ai' : 'direct';
+            const knowerWrap = panel.querySelector?.('[data-wb="shujukuKnowerWrap"]');
+            if (knowerWrap) knowerWrap.hidden = shujukuDraft.mode !== 'direct';
+            return;
+        }
+        if (target.matches('[data-wb="shujukuKnowerMode"]')) {
+            shujukuDraft.knowerMode = target.value || 'mentioned';
             return;
         }
         if (target.matches('[name="egm-mode"]')) {
@@ -3947,6 +4318,8 @@ export function refreshMemoryPanel() {
 
     renderWorkbench(state);
     renderRelationsTab(panel, state);
+    updateShujukuSourceBadge(panel);
+    renderShujukuPreview(panel);
     switchTab(activeTab);
 }
 
