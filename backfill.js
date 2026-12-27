@@ -58,8 +58,8 @@ export function summaryBook(ctx) {
     return (meta?.book || (meta?.ownerChatId ? '' : ctx.chatMetadata?.world_info) || '').trim();
 }
 
-export const NARRATIVE_STRIP_RE = /<(ta_graph_delta|ta_graph_retcon|graph_op|ta_npc_inner|tw_npc_inner|ta_inner|ta_plan|ta_resolve|thinking|think|thought)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi;
-export const QUERY_NOISE_TAG_RE = /<(ta_graph_delta|ta_graph_retcon|graph_op|ta_npc_inner|tw_npc_inner|ta_inner|ta_plan|ta_resolve|thinking|think|thought|ta_status|ta_choices|ta_hub|ta_record|UpdateVariable|JSONPatch)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)|\[第\d+楼历史隔离：[^\]]*\]|【本角色未注意到该段细节】|【未察觉细节】/gi;
+export const NARRATIVE_STRIP_RE = /<(ta_graph_delta|ta_graph_retcon|graph_op|ta_npc_inner|tw_npc_inner|ta_inner|ta_plan|ta_resolve|thinking|think|thought|bbs_start|bbs_end|bbs_items|bbs_vars)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi;
+export const QUERY_NOISE_TAG_RE = /<(ta_graph_delta|ta_graph_retcon|graph_op|ta_npc_inner|tw_npc_inner|ta_inner|ta_plan|ta_resolve|thinking|think|thought|ta_status|ta_choices|ta_hub|ta_record|UpdateVariable|JSONPatch|bbs_start|bbs_end|bbs_items|bbs_vars)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)|\[第\d+楼历史隔离：[^\]]*\]|【本角色未注意到该段细节】|【未察觉细节】/gi;
 
 export const DEFAULT_BACKFILL_STORY_FILTER = Object.freeze({
     includeTags: '',
@@ -73,9 +73,10 @@ export const DEFAULT_ASSISTANT_NOISE_TAGS = Object.freeze([
     'ta_plan', 'ta_status', 'ta_hub', 'ta_record', 'ta_user_record', 'ta_choices', 'ta_npc_inner', 'ta_noise_pad', 'ta_source',
     'tw_plan', 'tw_status', 'tw_hub', 'tw_record', 'tw_user_record', 'tw_choices', 'tw_npc_inner', 'tw_noise_pad', 'tw_source',
     'UpdateVariable', 'JSONPatch', 'VariableUpdate', 'style', 'script',
+    'bbs_start', 'bbs_end', 'bbs_items', 'bbs_vars',
 ]);
 
-const DEFAULT_ASSISTANT_STRIP_RE = /<(ta_graph_delta|ta_graph_retcon|graph_op|thinking|think|thought|ta_resolve|(?:ta|tw)_(?:plan|status|hub|record|user_record|choices|npc_inner|noise_pad|source)|UpdateVariable|JSONPatch|VariableUpdate|style|script)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi;
+const DEFAULT_ASSISTANT_STRIP_RE = /<(ta_graph_delta|ta_graph_retcon|graph_op|thinking|think|thought|ta_resolve|(?:ta|tw)_(?:plan|status|hub|record|user_record|choices|npc_inner|noise_pad|source)|UpdateVariable|JSONPatch|VariableUpdate|style|script|bbs_start|bbs_end|bbs_items|bbs_vars)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi;
 
 const VALID_TAG_NAME_RE = /^[\p{L}\p{N}_][\p{L}\p{N}_:.-]*$/u;
 const ALLOWED_REGEX_FLAGS_RE = /^[gimsu]*$/;
@@ -1314,6 +1315,22 @@ export function estimateBatchTokens(batch, { overheadTokens = 900, perSourceOver
     return Math.ceil(total);
 }
 
+function isSourceCoveredByBaiBaiImport(s, graph) {
+    if (!Array.isArray(s?.refs) || !s.refs.length || !graph?.events || !graph?.coveredFloors) return false;
+    return s.refs.every(ref => {
+        if (!Array.isArray(ref)) return false;
+        const [floor, stamp] = ref;
+        if (!Number.isInteger(floor) || floor < 0 || !stamp) return false;
+        if (!graph.coveredFloors.has(floor)) return false;
+        for (const ev of graph.events.values()) {
+            if (!ev || ev.backfill || !ev.baibaiImport) continue;
+            if (ev.messageId !== floor) continue;
+            if (ev.floorStamp && ev.floorStamp === stamp) return true;
+        }
+        return false;
+    });
+}
+
 export function nextBatch(sources, graph, maxCountOrOptions = 2, maxChars = 3600) {
     const batch = [];
     if (maxCountOrOptions && typeof maxCountOrOptions === 'object') {
@@ -1325,6 +1342,7 @@ export function nextBatch(sources, graph, maxCountOrOptions = 2, maxChars = 3600
         for (const s of sources) {
             const receipt = graph.events.get(s.key)?.backfill;
             if (receipt?.stamp === s.stamp && receipt.usable !== false) continue;
+            if (isSourceCoveredByBaiBaiImport(s, graph)) continue;
             const itemTokens = estimateTokens(s.text) + perSourceOverheadTokens;
             if (batch.length && (batch.length >= maxCount || usedTokens + itemTokens > maxTokens)) break;
             batch.push(s);
@@ -1337,6 +1355,7 @@ export function nextBatch(sources, graph, maxCountOrOptions = 2, maxChars = 3600
     for (const s of sources) {
         const receipt = graph.events.get(s.key)?.backfill;
         if (receipt?.stamp === s.stamp && receipt.usable !== false) continue;
+        if (isSourceCoveredByBaiBaiImport(s, graph)) continue;
         if (batch.length && (batch.length >= maxCount || chars + s.text.length > maxChars)) break;
         batch.push(s);
         chars += s.text.length;

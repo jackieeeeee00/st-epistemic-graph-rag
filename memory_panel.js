@@ -63,6 +63,14 @@ let shujukuDraft = {
     resultText: '',
     resultError: false
 };
+let baibaiDraft = {
+    conflictMode: 'skip_covered',
+    includeVars: false,
+    preview: null,
+    running: false,
+    resultText: '',
+    resultError: false
+};
 
 const SHUJUKU_CATEGORY_LABELS = {
     global: '全局/时间地点',
@@ -240,6 +248,123 @@ function loadShujukuPreviewIntoPanel({ source, rawJson = '', isolationKey = '' }
     shujukuDraft.resultError = false;
     renderShujukuPreview(panel);
     return true;
+}
+
+function resetBaiBaiDraft() {
+    baibaiDraft = {
+        conflictMode: 'skip_covered',
+        includeVars: false,
+        preview: null,
+        running: false,
+        resultText: '',
+        resultError: false
+    };
+}
+
+function formatBaiBaiSourceBadge(detected) {
+    const total = Number(detected?.totalLeaves) || 0;
+    if (total > 0 && detected?.sourceMode === 'api') {
+        return { text: `🟢 STBaiBaiBook API · ${total} 叶子`, active: true };
+    }
+    if (total > 0 && detected?.sourceMode === 'chat_extra') {
+        return { text: `📦 消息缓存 · ${total} 叶子`, active: true };
+    }
+    return { text: '当前聊天未检测到柏宝书叶子', active: false };
+}
+
+function updateBaiBaiSourceBadge(panel) {
+    if (!panel) return;
+    const badge = panel.querySelector?.('[data-wb="baibaiSourceBadge"]');
+    if (!badge) return;
+    const detected = actions?.detectBaiBaiImport?.() || {};
+    const info = formatBaiBaiSourceBadge(detected);
+    badge.textContent = info.text;
+    badge.classList?.toggle?.('eg-badge-ep', info.active);
+    badge.classList?.toggle?.('eg-badge-mono', !info.active);
+}
+
+function readBaiBaiOptionsFromPanel(panel) {
+    const radios = panel?.querySelectorAll?.('[name="eg-baibai-conflict"]') || [];
+    const checkedRadio = [...radios].find(r => r.checked);
+    const conflictMode = checkedRadio?.value || baibaiDraft.conflictMode || 'skip_covered';
+    const varsEl = panel?.querySelector?.('#eg_baibai_include_vars');
+    const includeVars = varsEl ? Boolean(varsEl.checked) : Boolean(baibaiDraft.includeVars);
+    return { conflictMode, includeVars };
+}
+
+function renderBaiBaiPreview(panel) {
+    if (!panel) return;
+    const previewBox = panel.querySelector?.('[data-wb="baibaiPreviewBox"]');
+    const resultBox = panel.querySelector?.('[data-wb="baibaiResultBox"]');
+    const previewBtn = panel.querySelector?.('[data-action="previewBaiBaiImport"]');
+    const runBtn = panel.querySelector?.('[data-action="runBaiBaiImport"]');
+
+    const radios = panel.querySelectorAll?.('[name="eg-baibai-conflict"]') || [];
+    for (const r of radios) {
+        r.checked = r.value === baibaiDraft.conflictMode;
+    }
+    const varsEl = panel.querySelector?.('#eg_baibai_include_vars');
+    if (varsEl) varsEl.checked = Boolean(baibaiDraft.includeVars);
+
+    if (previewBtn) {
+        previewBtn.disabled = baibaiDraft.running;
+    }
+    if (runBtn) {
+        runBtn.disabled = baibaiDraft.running;
+        runBtn.textContent = baibaiDraft.running ? '导入中…' : '确认导入当前聊天';
+    }
+
+    if (resultBox) {
+        if (baibaiDraft.resultText) {
+            resultBox.hidden = false;
+            resultBox.textContent = baibaiDraft.resultText;
+            resultBox.classList?.toggle?.('is-error', Boolean(baibaiDraft.resultError));
+        } else {
+            resultBox.hidden = true;
+            resultBox.textContent = '';
+            resultBox.classList?.remove?.('is-error');
+        }
+    }
+
+    if (!previewBox) return;
+    const preview = baibaiDraft.preview;
+    if (!preview) {
+        previewBox.hidden = true;
+        return;
+    }
+    previewBox.hidden = false;
+
+    const omittedCount = Array.isArray(preview.omittedFloors) ? preview.omittedFloors.length : 0;
+    const staleCount = Array.isArray(preview.staleSwipeFloors) ? preview.staleSwipeFloors.length : 0;
+    const missingAiCount = Array.isArray(preview.missingAiFloors) ? preview.missingAiFloors.length : 0;
+    const sourceLabel = preview.sourceMode === 'api'
+        ? `STBaiBaiBook API${preview.pluginVersion ? ` v${preview.pluginVersion}` : ''}`
+        : (preview.sourceMode === 'chat_extra' ? '消息缓存（extra.bbs_leaf）' : '未检测到叶子');
+
+    const summaryEl = previewBox.querySelector?.('[data-wb="baibaiPreviewSummary"]');
+    if (summaryEl) {
+        summaryEl.innerHTML = [
+            `<span class="eg-badge eg-badge-ep">来源：${escapeHtml(sourceLabel)}</span>`,
+            `<span class="eg-badge eg-badge-mono">可导入/总叶子：${Number(preview.importableLeaves) || 0}/${Number(preview.totalLeaves) || 0}</span>`,
+            `<span class="eg-badge eg-badge-mono">前史种子：${Number(preview.seedLeaves) || 0}</span>`,
+            `<span class="eg-badge eg-badge-mono">跳过已覆盖：${Number(preview.skippedCoveredFloors) || 0} 楼</span>`,
+            `<span class="eg-badge eg-badge-mono">跳过番外/串页：${omittedCount}/${staleCount} 楼</span>`,
+            `<span class="eg-badge eg-badge-mono">预计新增：角色 ${Number(preview.estimatedNpcs) || 0} · 事实 ${Number(preview.estimatedFacts) || 0} · 知情边 ${Number(preview.estimatedGrants) || 0} · 状态 ${Number(preview.estimatedStatusUpdates) || 0} · 关系 ${Number(preview.estimatedRelations) || 0}</span>`,
+            `<span class="eg-badge eg-badge-mono">待哈罗补缺 AI 楼：${missingAiCount} 楼</span>`
+        ].join('');
+    }
+
+    const warnEl = previewBox.querySelector?.('[data-wb="baibaiPreviewWarnings"]');
+    if (warnEl) {
+        const warns = Array.isArray(preview.warnings) ? preview.warnings.filter(Boolean) : [];
+        if (warns.length > 0) {
+            warnEl.hidden = false;
+            warnEl.innerHTML = warns.map(w => `<div>⚠ ${escapeHtml(w)}</div>`).join('');
+        } else {
+            warnEl.hidden = true;
+            warnEl.innerHTML = '';
+        }
+    }
 }
 
 function getSavedBoolFlag(key, defaultVal) {
@@ -552,7 +677,7 @@ function panelHtml(state = {}) {
     const pluginHiddenCount = Number(inspector.pluginHiddenCount) || 0;
     const timelineLabel = inspector.timeAnchor?.currentLabel ? ` · 时间轴：${escapeHtml(inspector.timeAnchor.currentLabel)}` : '';
     const chatLabel = inspector.chatId || state.chatName || (state.hasChat ? '当前聊天' : '未打开聊天');
-    const version = "v0.8.14-dev.5";
+    const version = "v0.9.0-dev.1";
     const snapRelCount = typeof actions?.getStatusSnapshot === 'function'
         ? (actions.getStatusSnapshot()?.relations?.length || 0)
         : 0;
@@ -1082,6 +1207,48 @@ function settingsTabHtml(state = {}) {
           </div>
 
           <div class="eg-shujuku-result" data-wb="shujukuResultBox" hidden></div>
+        </div>`;
+        })()}
+
+        ${(() => {
+            const baibaiDetected = actions?.detectBaiBaiImport?.() || {};
+            const baibaiBadge = formatBaiBaiSourceBadge(baibaiDetected);
+            const conflictMode = baibaiDraft.conflictMode || 'skip_covered';
+            const includeVars = Boolean(baibaiDraft.includeVars);
+            return `
+        <div class="eg-panel-card eg-card eg-shujuku-card eg-baibai-card">
+          <h3>
+            <span>📖 从柏宝书导入（当前聊天在线读取）</span>
+            <span class="eg-badge ${baibaiBadge.active ? 'eg-badge-ep' : 'eg-badge-mono'}" data-wb="baibaiSourceBadge">${escapeHtml(baibaiBadge.text)}</span>
+          </h3>
+          <div class="eg-toggle-sub">仅在线读取当前聊天有效叶子（不导入 L1/L2 压缩总结，跳过番外楼与串页旧叶子）。</div>
+          <div class="eg-baibai-options">
+            <label class="eg-baibai-radio">
+              <input type="radio" name="eg-baibai-conflict" value="skip_covered" ${conflictMode === 'skip_covered' ? 'checked' : ''}>
+              <span>仅补空白楼层（推荐）</span>
+            </label>
+            <label class="eg-baibai-radio">
+              <input type="radio" name="eg-baibai-conflict" value="overwrite_baibai" ${conflictMode === 'overwrite_baibai' ? 'checked' : ''}>
+              <span>覆盖此前柏宝书导入（保留哈罗已有记忆与手改状态）</span>
+            </label>
+            <label class="eg-baibai-radio">
+              <input type="radio" name="eg-baibai-conflict" value="replace_all" ${conflictMode === 'replace_all' ? 'checked' : ''}>
+              <span>清空本聊图谱后重导</span>
+            </label>
+          </div>
+          <label class="eg-baibai-check" for="eg_baibai_include_vars">
+            <input type="checkbox" id="eg_baibai_include_vars" ${includeVars ? 'checked' : ''}>
+            <span>附带导入自定义变量终态摘要（仅背景，不生成知情边）</span>
+          </label>
+          <div class="eg-shujuku-actions">
+            <button class="eg-btn eg-btn-ghost" type="button" data-action="previewBaiBaiImport">🔍 扫描预览</button>
+            <button class="eg-btn eg-btn-accent" type="button" data-action="runBaiBaiImport">确认导入当前聊天</button>
+          </div>
+          <div class="eg-shujuku-preview" data-wb="baibaiPreviewBox" hidden>
+            <div class="eg-shujuku-summary" data-wb="baibaiPreviewSummary"></div>
+            <div class="eg-shujuku-warn" data-wb="baibaiPreviewWarnings" hidden></div>
+          </div>
+          <div class="eg-shujuku-result" data-wb="baibaiResultBox" hidden></div>
         </div>`;
         })()}
       </div>
@@ -3656,6 +3823,60 @@ async function handleClick(event) {
                 shujukuDraft.progressText = '';
                 renderShujukuPreview(root());
             }
+        } else if (action === 'previewBaiBaiImport') {
+            if (!actions?.previewBaiBaiImport) throw new Error('当前版本暂不支持柏宝书导入');
+            const opts = readBaiBaiOptionsFromPanel(root());
+            baibaiDraft.conflictMode = opts.conflictMode;
+            baibaiDraft.includeVars = opts.includeVars;
+            const res = actions.previewBaiBaiImport(opts);
+            baibaiDraft.preview = res;
+            baibaiDraft.resultText = '';
+            baibaiDraft.resultError = false;
+            updateBaiBaiSourceBadge(root());
+            renderBaiBaiPreview(root());
+            return;
+        } else if (action === 'runBaiBaiImport') {
+            if (baibaiDraft.running) return;
+            if (!actions?.runBaiBaiImport) throw new Error('当前版本暂不支持柏宝书导入');
+            const opts = readBaiBaiOptionsFromPanel(root());
+            baibaiDraft.conflictMode = opts.conflictMode;
+            baibaiDraft.includeVars = opts.includeVars;
+            if (opts.conflictMode === 'replace_all') {
+                const confirmFn = typeof globalThis.confirm === 'function'
+                    ? globalThis.confirm
+                    : (typeof window !== 'undefined' && typeof window.confirm === 'function' ? window.confirm : null);
+                if (confirmFn && !confirmFn('确认清空当前聊天的所有哈罗记忆（含手动状态与关系覆写）并重新导入柏宝书数据？')) {
+                    return;
+                }
+            }
+            baibaiDraft.running = true;
+            baibaiDraft.resultText = '';
+            baibaiDraft.resultError = false;
+            renderBaiBaiPreview(root());
+            try {
+                const res = await actions.runBaiBaiImport(opts);
+                const skippedCount = Array.isArray(res?.skippedFloors) ? res.skippedFloors.length : 0;
+                const skippedPart = skippedCount > 0 ? `，跳过已覆盖 ${skippedCount} 楼` : '';
+                const vectorHint = res?.needsVectorReindex && res?.vectorApiEnabled
+                    ? '；已启用向量检索，请点击「为旧记忆补齐向量」'
+                    : '';
+                baibaiDraft.resultText = `✓ 导入完成：写入 ${res?.importedEvents ?? 0} 个事件、${res?.importedFacts ?? 0} 条记忆、新增 ${res?.importedNpcs ?? 0} 位角色、${res?.importedGrants ?? 0} 条知情边${skippedPart}${vectorHint}`;
+                baibaiDraft.resultError = false;
+                baibaiDraft.preview = actions?.previewBaiBaiImport ? actions.previewBaiBaiImport(opts) : null;
+                setNotice(
+                    res?.needsVectorReindex && res?.vectorApiEnabled
+                        ? '✓ 柏宝书导入完成，请点击「为旧记忆补齐向量」'
+                        : '✓ 柏宝书导入完成',
+                    'ok'
+                );
+            } catch (err) {
+                baibaiDraft.resultText = `导入失败：${err?.message || String(err)}`;
+                baibaiDraft.resultError = true;
+                setNotice(baibaiDraft.resultText, 'error', 0);
+            } finally {
+                baibaiDraft.running = false;
+                renderBaiBaiPreview(root());
+            }
         } else if (action === 'unhidePluginFloors') {
             if (!actions?.unhidePluginFloors) throw new Error('当前版本暂不支持恢复插件隐藏楼层');
             const res = await actions.unhidePluginFloors();
@@ -3869,6 +4090,14 @@ function bindPanel() {
         }
         if (target.matches('[data-wb="shujukuKnowerMode"]')) {
             shujukuDraft.knowerMode = target.value || 'mentioned';
+            return;
+        }
+        if (target.matches('[name="eg-baibai-conflict"]')) {
+            baibaiDraft.conflictMode = target.value || 'skip_covered';
+            return;
+        }
+        if (target.matches('#eg_baibai_include_vars')) {
+            baibaiDraft.includeVars = Boolean(target.checked);
             return;
         }
         if (target.matches('[name="egm-mode"]')) {
@@ -4320,6 +4549,8 @@ export function refreshMemoryPanel() {
     renderRelationsTab(panel, state);
     updateShujukuSourceBadge(panel);
     renderShujukuPreview(panel);
+    updateBaiBaiSourceBadge(panel);
+    renderBaiBaiPreview(panel);
     switchTab(activeTab);
 }
 
@@ -4399,6 +4630,7 @@ export function openMemoryCenter(initialTab = 'memories', options = {}) {
     mergeDraft = null;
     mergePreview = null;
     mergePreviewSeq++;
+    resetBaiBaiDraft();
     resetClearConfirm();
     let createdPopup = null;
     createdPopup = new Popup(panelHtml(actions.getState()), POPUP_TYPE.DISPLAY, '', {

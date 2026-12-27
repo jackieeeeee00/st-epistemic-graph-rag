@@ -889,7 +889,7 @@ async function testMemoryPanelShujukuUi() {
 
     const panel = docStub.getElementById('eg-memory-panel');
     assert.ok(panel, '记忆中心面板应已渲染');
-    assert.ok(panel.innerHTML.includes('v0.8.14-dev.5'), '顶栏版本号应为 v0.8.14-dev.5');
+    assert.ok(panel.innerHTML.includes('v0.9.0-dev.1'), '顶栏版本号应为 v0.9.0-dev.1');
     assert.ok(panel.querySelector('[data-action="gotoShujukuImport"]'), '提取与整理页签底部应有快捷入口');
     assert.ok(panel.querySelector('[data-action="shujukuLoadOnline"]'), '应渲染在线读取按钮');
     assert.ok(panel.querySelector('[data-action="shujukuLoadChat"]'), '应渲染聊天捞取按钮');
