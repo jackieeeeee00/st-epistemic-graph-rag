@@ -1,0 +1,956 @@
+import assert from 'node:assert/strict';
+import vm from 'node:vm';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
+
+import {
+    detectShujukuOnlineApi,
+    isShujukuTableData,
+    extractShujukuFromOnlineApi,
+    parseShujukuJson,
+    extractShujukuFromChat,
+    classifyShujukuSheet,
+    buildShujukuImportPreview,
+    applyShujukuDirectImport,
+    buildShujukuAiBatches
+} from '../shujuku_import.js';
+import { EmbeddingService } from '../embedding_service.js';
+import { LongTermEpistemicGraph } from '../long_term_graph_rag.js';
+import * as backfill from '../backfill.js';
+import * as ghostHide from '../ghost_hide.js';
+import * as backendSync from '../backend_sync.js';
+import * as providerApi from '../provider_api.js';
+import * as worldbookSeed from '../worldbook_seed.js';
+import * as shujukuImport from '../shujuku_import.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = dirname(__filename);
+
+function makeSampleTableData() {
+    return {
+        mate: { type: 'ACU', version: 2 },
+        sheet_0: {
+            uid: 'uid_global',
+            name: '全局数据表',
+            orderNo: 0,
+            content: [
+                ['row_id', '主角当前所在地点', '当前时间', '上轮场景时间', '经过的时间'],
+                ['1', '青石镇酒馆', '第3天·黄昏', '第3天·午后', '2小时']
+            ]
+        },
+        sheet_1: {
+            uid: 'uid_protag',
+            name: '主角信息表',
+            orderNo: 1,
+            content: [
+                ['row_id', '人物名称', '性别/年龄', '外貌特征', '职业/身份', '过往经历', '性格特点'],
+                ['1', '陈默', '男/24', '黑衣短发，左眉有浅疤', '流浪剑客', '曾于北境边军效力三年', '冷静寡言']
+            ]
+        },
+        sheet_2: {
+            uid: 'uid_skills',
+            name: '主角技能表',
+            orderNo: 2,
+            content: [
+                ['row_id', '技能名称', '技能类型', '等级/阶段', '效果描述'],
+                ['1', '听风辨位', '感知', '精通', '夜间可辨别十丈内脚步声']
+            ]
+        },
+        sheet_3: {
+            uid: 'uid_inv',
+            name: '背包物品表',
+            orderNo: 3,
+            content: [
+                ['row_id', '物品名称', '数量', '描述/效果', '类别'],
+                ['1', '铁剑', '1', '百炼精铁所铸', '武器'],
+                ['2', '止血散', '3', '外伤急救药粉', '药品']
+            ]
+        },
+        sheet_4: {
+            uid: 'uid_npcs',
+            name: '重要角色表',
+            orderNo: 4,
+            content: [
+                ['row_id', '姓名', '性别/年龄', '一句话介绍', '外貌特征', '持有的重要物品', '是否离场', '过往经历', '与主角关系', '当前状态', '情绪'],
+                ['1', '苏晚', '女/22', '酒馆老板娘', '绯色长裙', '柜台铜钥匙', '否', '独自经营青石镇酒馆五年', '暗中信任', '擦拭酒杯', '警惕'],
+                ['2', '赵铁柱', '男/35', '镇上铁匠', '粗布围裙', '锻造锤', '是', '年轻时打过猎', '点头之交', '打铁', '平静']
+            ]
+        },
+        sheet_5: {
+            uid: 'uid_chronicle',
+            name: '纪要表',
+            orderNo: 5,
+            content: [
+                ['row_id', '时间跨度', '地点', '纪要', '概览', '编码索引'],
+                ['10', '第2天·夜', '青石镇西巷', '陈默与苏晚在西巷接头，苏晚交出一枚密信并嘱咐勿让赵铁柱察觉。', '西巷密信接头', 'C010'],
+                ['11', '第3天·午后', '镇口集市', '镇口传来北境商队遇袭的消息，众人议论纷纷。', '商队遇袭传闻', 'C011']
+            ]
+        },
+        sheet_6: {
+            uid: 'uid_quests',
+            name: '任务与事件表',
+            orderNo: 6,
+            content: [
+                ['row_id', '任务名称', '任务类型', '发布者', '详细描述', '当前进度', '任务时限', '奖励', '惩罚'],
+                ['20', '查探黑风寨', '主线', '苏晚', '潜入黑风寨查明失踪货物的下落', '进行中', '三日内', '银两五十', '线索中断']
+            ]
+        },
+        sheet_7: {
+            uid: 'uid_custom',
+            name: '势力声望自定义表',
+            orderNo: 7,
+            content: [
+                ['row_id', '势力名称', '声望值', '备注'],
+                ['30', '青石商会', '友善', '曾协助护送药材']
+            ]
+        }
+    };
+}
+
+async function testChannels() {
+    console.log('--- 1. 测试通道 A / B / C ---');
+    const sample = makeSampleTableData();
+
+    // 通道 A：在线 API
+    const mockWin = {
+        AutoCardUpdaterAPI: {
+            exportTableAsJson: () => sample,
+            getTableHistoryContext: () => ({ isolationKey: 'slot_main' })
+        }
+    };
+    const detA = detectShujukuOnlineApi(mockWin);
+    assert.equal(detA.available, true);
+    assert.equal(detA.hasHistoryContext, true);
+    const resA = extractShujukuFromOnlineApi(mockWin);
+    assert.equal(resA.ok, true);
+    assert.equal(resA.source, 'online');
+    assert.equal(resA.isolationKey, 'slot_main');
+    assert.equal(resA.data.sheet_0.name, '全局数据表');
+
+    // 通道 B：JSON 解析与哈罗图谱区分
+    assert.equal(isShujukuTableData(sample), true);
+    assert.equal(isShujukuTableData(JSON.stringify(sample)), true);
+    assert.equal(isShujukuTableData({ npcs: [{ id: '苏晚' }], events: [], facts: [] }), false);
+    const resB = parseShujukuJson(JSON.stringify(sample));
+    assert.equal(resB.ok, true);
+    assert.equal(resB.source, 'json');
+
+    // 通道 C-1：V2 storageFrame 回放 + 多隔离槽 + sql_batch 告警
+    const v2Base = {
+        mate: { type: 'ACU', version: 2 },
+        sheet_0: {
+            uid: 'u0',
+            name: '全局数据表',
+            content: [['row_id', '主角当前所在地点', '当前时间'], ['1', '初始村', '第1天']]
+        },
+        sheet_4: {
+            uid: 'u4',
+            name: '重要角色表',
+            content: [['row_id', '姓名', '是否离场'], ['1', '苏晚', '否'], ['2', '路人甲', '否']]
+        },
+        sheet_9: {
+            uid: 'u9',
+            name: '临时表',
+            content: [['row_id', '内容'], ['1', '将被隐藏']]
+        }
+    };
+    const slotBBase = {
+        mate: { type: 'ACU', version: 2 },
+        sheet_0: { uid: 'ub0', name: '全局数据表', content: [['row_id', '主角当前所在地点', '当前时间'], ['1', '平行世界', '第99天']] }
+    };
+    const chatV2 = [
+        {
+            mes: 'floor 0',
+            TavernDB_ACU_IsolatedData: {
+                default: {
+                    storageFrame: {
+                        checkpoint: { kind: 'full', data: v2Base }
+                    }
+                },
+                alt_slot: {
+                    storageFrame: {
+                        checkpoint: { kind: 'full', data: slotBBase }
+                    }
+                }
+            }
+        },
+        {
+            mes: 'floor 1',
+            TavernDB_ACU_IsolatedData: {
+                default: {
+                    storageFrame: {
+                        sheetCheckpoints: {
+                            sheet_9: { timeline: { kind: 'sheet_hide' } }
+                        },
+                        logs: [
+                            { kind: 'row_upsert', sheetKey: 'sheet_0', row: ['1', '王都客栈', '第2天·晨'] },
+                            { kind: 'row_delete', sheetKey: 'sheet_4', rowId: '2' },
+                            { kind: 'sql_batch', sql: 'UPDATE ...' }
+                        ]
+                    }
+                }
+            }
+        }
+    ];
+    const resCV2 = extractShujukuFromChat(chatV2, { isolationKey: 'default' });
+    assert.equal(resCV2.ok, true);
+    assert.equal(resCV2.isolationKey, 'default');
+    assert.deepEqual(resCV2.availableIsolationKeys, ['default', 'alt_slot']);
+    assert.equal(resCV2.snapshotFloor, 1);
+    assert.equal(resCV2.data.sheet_0.content[1][1], '王都客栈');
+    assert.equal(resCV2.data.sheet_4.content.length, 2); // header + 苏晚（路人甲被删除）
+    assert.equal(resCV2.data.sheet_9, undefined); // sheet_hide 生效
+    assert.ok(resCV2.warnings.some(w => w.includes('SQL 增量日志')));
+
+    // 切换隔离槽 alt_slot
+    const resCV2Alt = extractShujukuFromChat(chatV2, { isolationKey: 'alt_slot' });
+    assert.equal(resCV2Alt.ok, true);
+    assert.equal(resCV2Alt.data.sheet_0.content[1][1], '平行世界');
+
+    // 通道 C-2：V1 independentData + incrementalData.rowDeltas 回放
+    const chatV1 = [
+        {
+            mes: 'floor 0',
+            TavernDB_ACU_IsolatedData: JSON.stringify({
+                '': {
+                    independentData: {
+                        sheet_0: { uid: 'u0', name: '全局数据表', content: [['row_id', '地点', '时间'], ['1', '旧港', '第1天']] },
+                        sheet_4: { uid: 'u4', name: '重要角色表', content: [['row_id', '姓名'], ['1', '阿七'], ['2', '阿八']] }
+                    }
+                }
+            })
+        },
+        {
+            mes: 'floor 1',
+            TavernDB_ACU_IsolatedData: {
+                '': {
+                    incrementalData: {
+                        sheet_4: {
+                            rowDeltas: [
+                                { op: 'upsert', row: ['1', '阿七（改）'] },
+                                { op: 'delete', rowId: '2' }
+                            ]
+                        }
+                    }
+                }
+            }
+        }
+    ];
+    const resCV1 = extractShujukuFromChat(chatV1);
+    assert.equal(resCV1.ok, true);
+    assert.equal(resCV1.snapshotFloor, 1);
+    assert.equal(resCV1.data.sheet_4.content[1][1], '阿七（改）');
+    assert.equal(resCV1.data.sheet_4.content.length, 2);
+
+    // 通道 C-3：旧版兼容字段 TavernDB_ACU_Data / SummaryData
+    const chatLegacy = [
+        {
+            mes: 'floor 0',
+            TavernDB_ACU_Data: {
+                sheet_0: { uid: 'u0', name: '全局数据表', content: [['row_id', '地点', '时间'], ['1', '边城', '第5天']] }
+            },
+            TavernDB_ACU_SummaryData: {
+                sheet_5: { uid: 'u5', name: '纪要表', content: [['row_id', '纪要'], ['1', '抵达边城']] }
+            }
+        }
+    ];
+    const resLegacy = extractShujukuFromChat(chatLegacy);
+    assert.equal(resLegacy.ok, true);
+    assert.equal(resLegacy.snapshotFloor, 0);
+    assert.equal(resLegacy.data.sheet_0.content[1][1], '边城');
+    assert.equal(resLegacy.data.sheet_5.content[1][1], '抵达边城');
+
+    console.log('[PASS] 通道 A / B / C 与多隔离槽回放全部通过');
+}
+
+async function testPreviewAndDirectImport() {
+    console.log('--- 2. 测试 Preview 与模式 1（0 Token 极速直导） ---');
+    const sample = makeSampleTableData();
+    const preview = buildShujukuImportPreview(sample);
+    assert.equal(preview.ok, true);
+    assert.equal(preview.sheets.length, 8);
+    assert.equal(preview.globalPreview.storyTime, '第3天·黄昏');
+    assert.equal(preview.globalPreview.location, '青石镇酒馆');
+    assert.equal(preview.protagonistPreview.name, '陈默');
+    assert.equal(preview.protagonistPreview.abilitiesCount, 1);
+    assert.equal(preview.protagonistPreview.itemsCount, 2);
+    assert.equal(preview.npcsPreview.length, 2);
+    assert.equal(preview.npcsPreview[0].present, true);
+    assert.equal(preview.npcsPreview[0].hasRelation, true);
+    assert.equal(preview.npcsPreview[1].present, false);
+    assert.equal(preview.chronicleCount, 2);
+    assert.equal(preview.questCount, 1);
+    assert.equal(preview.otherRowCount, 1);
+    assert.equal(classifyShujukuSheet('sheet_7', sample.sheet_7), 'other');
+
+    // 模式 1：mentioned
+    const g = new LongTermEpistemicGraph(new EmbeddingService({ enableRemoteVector: false }));
+    const receipt1 = await applyShujukuDirectImport(g, sample, {
+        knowerMode: 'mentioned',
+        currentFloor: 12
+    });
+    assert.equal(receipt1.ok, true);
+    assert.equal(receipt1.storyTime, '第3天·黄昏');
+    assert.equal(receipt1.location, '青石镇酒馆');
+    assert.ok(receipt1.protagonistUpdatedFields >= 4);
+    assert.equal(receipt1.npcsRegistered, 2);
+    assert.equal(receipt1.npcsUpdated, 2);
+    assert.equal(receipt1.relationsUpserted, 2);
+    assert.equal(receipt1.factsSkippedDuplicate, 0);
+
+    // 验证主角状态与 120 字以内物品拼接
+    const snap = g.getEffectiveStatusSnapshot();
+    const userOv = g.statusOverrides.get('__USER__');
+    assert.equal(userOv.location.value, '青石镇酒馆');
+    assert.ok(userOv.items.value.includes('铁剑×1'));
+    assert.ok(userOv.items.value.length <= 120);
+
+    // 验证 NPC 状态与手动关系
+    const suWanOv = g.statusOverrides.get('苏晚');
+    assert.equal(suWanOv.mood.value, '警惕');
+    assert.ok(snap.relations.some(r => r.from === '苏晚' && r.to === '__USER__' && r.label === '暗中信任'));
+
+    // 验证 mentioned 知情边界：row 10 提到苏晚和赵铁柱，row 11 未提具体 NPC 名
+    assert.equal(g.knowledgeEdges.get('苏晚').has('acu:row:uid_chronicle:10:fact'), true);
+    assert.equal(g.knowledgeEdges.get('赵铁柱').has('acu:row:uid_chronicle:10:fact'), true);
+    assert.equal(g.knowledgeEdges.get('苏晚').has('acu:row:uid_chronicle:11:fact'), false);
+
+    // 二次重复直导：100% 幂等去重
+    const receipt2 = await applyShujukuDirectImport(g, sample, {
+        knowerMode: 'mentioned',
+        currentFloor: 12
+    });
+    assert.equal(receipt2.factsImported, 0);
+    assert.ok(receipt2.factsSkippedDuplicate >= 8);
+
+    // 测试 all_npcs 与 narrator 模式
+    const gAll = new LongTermEpistemicGraph(new EmbeddingService({ enableRemoteVector: false }));
+    await applyShujukuDirectImport(gAll, sample, { knowerMode: 'all_npcs' });
+    assert.equal(gAll.knowledgeEdges.get('苏晚').has('acu:row:uid_chronicle:11:fact'), true);
+    assert.equal(gAll.knowledgeEdges.get('赵铁柱').has('acu:row:uid_chronicle:11:fact'), true);
+
+    const gNarr = new LongTermEpistemicGraph(new EmbeddingService({ enableRemoteVector: false }));
+    await applyShujukuDirectImport(gNarr, sample, { knowerMode: 'narrator' });
+    assert.equal(gNarr.knowledgeEdges.get('苏晚').has('acu:row:uid_chronicle:10:fact'), false);
+
+    console.log('[PASS] Preview 与模式 1 极速直导（含 100% 幂等去重与 3 种知情模式）全部通过');
+}
+
+async function testAiBatchesAndIndexIntegration() {
+    console.log('--- 3. 测试模式 2（AI 分批打包 + index.js 接线与状态栏同步） ---');
+    const sample = makeSampleTableData();
+
+    // 验证 buildShujukuAiBatches 分批与已导入跳过
+    const gBatchTest = new LongTermEpistemicGraph(new EmbeddingService({ enableRemoteVector: false }));
+    const batches1 = buildShujukuAiBatches(sample, { graph: gBatchTest, maxCharsPerBatch: 150 });
+    assert.ok(batches1.length >= 2, '小字符上限应拆成多批');
+    assert.ok(batches1[0][0].text.includes('[龙血数据库·'));
+
+    // 模拟已有 acu_ai 事件后应自动跳过
+    await gBatchTest.ingestEvent({
+        event: { id: 'acu_ai:uid_chronicle:10', messageId: -1, participants: [], summary: '已导' },
+        facts: [{ id: 'acu_ai:uid_chronicle:10:f', content: '已导' }],
+        epistemicGrants: []
+    }, { skipEmbedding: true });
+    const batches2 = buildShujukuAiBatches(sample, { graph: gBatchTest });
+    const allKeys2 = batches2.flat().map(b => b.key);
+    assert.ok(!allKeys2.includes('acu_ai:uid_chronicle:10'), '已导入行应自动跳过');
+
+    // 在 vm 沙箱中加载真实 index.js 并测试 wandActions
+    let indexSrc = readFileSync(join(__dirname, '../index.js'), 'utf-8');
+    indexSrc = indexSrc.replace(/^\s*import\s+[\s\S]*?from\s+['"][^'"]+['"];?\s*$/gm, '');
+    indexSrc = indexSrc.replace(/export\s+(async\s+)?function\s+/g, '$1function ');
+    indexSrc = indexSrc.replace(/export\s+const\s+/g, 'const ');
+    indexSrc = indexSrc.replace(/export\s+\{[^}]*\};?/g, '');
+
+    let capturedActions = null;
+    let statusBarRenders = 0;
+    let persistedCount = 0;
+    const graphInstance = new LongTermEpistemicGraph(new EmbeddingService({ enableRemoteVector: false }));
+    const context = {
+        chatId: 'shujuku-test-chat',
+        name2: '苏晚',
+        characters: [{ name: '苏晚' }],
+        chat: [
+            { is_user: false, name: '苏晚', mes: '第0楼：青石镇酒馆。' },
+            {
+                is_user: false,
+                name: '苏晚',
+                mes: '第1楼',
+                TavernDB_ACU_IsolatedData: {
+                    default: { storageFrame: { checkpoint: { kind: 'full', data: sample } } }
+                }
+            }
+        ],
+        chatMetadata: {},
+        loadWorldInfo: async () => null,
+        saveMetadata: async () => {},
+        saveChat: async () => {}
+    };
+    const settings = {
+        'st-epistemic-graph-rag': {
+            enabled: true,
+            statusBarEnabled: true,
+            summaryApi: { mode: 'openai-compatible', baseUrl: 'https://mock.local/v1', model: 'mock-gpt' }
+        }
+    };
+    providerApi.setSessionApiKey('summary', settings['st-epistemic-graph-rag'].summaryApi, 'mock-key');
+
+    let readyPromise;
+    function jquery(arg) {
+        if (typeof arg === 'function') { readyPromise = Promise.resolve().then(arg); return; }
+        return { length: 0, on() { return this; }, val() { return this; }, text() { return this; }, prop() { return false; }, attr() { return this; }, insertAdjacentHTML() {} };
+    }
+
+    const mockGenerateSummary = async (_cfg, { prompt }) => {
+        const decodedPrompt = prompt.replace(/\\u([0-9a-fA-F]{4})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+        // 根据 prompt 中的 SOURCE 数量返回带知情边界与秘密标记的 JSON
+        const sourceCount = (decodedPrompt.match(/SOURCE \d+/g) || []).length || 1;
+        const items = [];
+        for (let i = 0; i < sourceCount; i++) {
+            if (i === 0 && decodedPrompt.includes('西巷接头')) {
+                items.push({
+                    sourceIndex: i,
+                    storyTime: '第2天·夜',
+                    location: '青石镇西巷',
+                    participants: ['苏晚'],
+                    facts: [{
+                        id: 'f0',
+                        content: '苏晚在西巷秘密交出一枚密信并叮嘱勿让赵铁柱察觉。',
+                        quote: '苏晚交出一枚密信',
+                        isSecret: true,
+                        isCore: true,
+                        entities: ['苏晚']
+                    }],
+                    grants: [
+                        { npcId: '苏晚', factId: 'f0', sourceType: 'ACTOR', quote: '苏晚交出一枚密信' }
+                    ]
+                });
+            } else {
+                items.push({
+                    sourceIndex: i,
+                    storyTime: '第3天·午后',
+                    location: '青石镇',
+                    participants: [],
+                    facts: [],
+                    grants: []
+                });
+            }
+        }
+        return JSON.stringify({ items });
+    };
+
+    const sandbox = {
+        ...backfill,
+        ...ghostHide,
+        ...backendSync,
+        ...providerApi,
+        ...worldbookSeed,
+        ...shujukuImport,
+        generateSummary: mockGenerateSummary,
+        AutoCardUpdaterAPI: {
+            exportTableAsJson: () => sample,
+            getTableHistoryContext: () => ({ isolationKey: 'default' })
+        },
+        mountMemoryWand: (actions) => { capturedActions = actions; return true; },
+        refreshMemoryPanel: () => {},
+        openMemoryCenter: () => true,
+        toggleMemoryCenter: () => true,
+        isMemoryCenterOpen: () => false,
+        createHaroFab: () => ({ mount: () => true, unmount: () => {}, setVisible: () => {}, sync: () => {} }),
+        createStatusBarController: () => ({
+            mount: () => true,
+            update: () => { statusBarRenders++; },
+            collapse: () => {},
+            destroy: () => {}
+        }),
+        ensureDisplayHideRegex: () => false,
+        importGraphJsonImpl: async () => ({}),
+        exportGraphJsonImpl: () => '{}',
+        buildExportFilename: () => 'test.json',
+        runBatchEpisodeConsolidation: async () => ({}),
+        listWorldbookSeedEntries: () => [],
+        previewWorldbookSeed: () => ({}),
+        importWorldbookSeed: async () => ({}),
+        console, URL, Map, Set, JSON, Math, Number, Array, String, Boolean, Promise, RegExp, Object, Error, AbortController,
+        setTimeout, clearTimeout, setInterval, clearInterval,
+        requestAnimationFrame: (fn) => { fn(); return 1; },
+        toastr: undefined,
+        document: { getElementById: () => null, querySelector: () => null },
+        jQuery: jquery,
+        extension_settings: settings,
+        eventSource: { on: () => {}, removeListener: () => {} },
+        event_types: { CHAT_CHANGED: 'chat_changed', SETTINGS_UPDATED: 'settings_updated' },
+        extension_prompt_types: { IN_CHAT: 1 },
+        setExtensionPrompt: () => {},
+        saveSettings: async () => {},
+        saveSettingsDebounced: () => {},
+        getContext: () => context,
+        GraphStorage: class {
+            async loadGraph() { return null; }
+            async saveGraph() { persistedCount++; }
+            async saveGraphWithUid() { persistedCount++; }
+            async loadGraphByMeta() { return null; }
+            async deleteGraph() {}
+        },
+        EmbeddingService,
+        LongTermEpistemicGraph: class extends LongTermEpistemicGraph {
+            constructor() { return graphInstance; }
+        },
+        STATUS_FIELDS: ['location', 'state', 'mood', 'outfit', 'goal', 'items', 'personality']
+    };
+    sandbox.globalThis = sandbox;
+    sandbox.window = sandbox;
+
+    vm.runInNewContext(indexSrc, sandbox, { filename: 'index.js' });
+    await readyPromise;
+    await new Promise(r => setTimeout(r, 30));
+
+    assert.ok(capturedActions, 'wandActions 应成功挂载');
+
+    // 1. detectShujukuSources
+    const sourcesInfo = capturedActions.detectShujukuSources();
+    assert.equal(sourcesInfo.onlineAvailable, true);
+    assert.equal(sourcesInfo.chatAvailable, true);
+    assert.deepEqual(sourcesInfo.chatIsolationKeys, ['default']);
+
+    // 2. importGraphFile 识别龙血 JSON 并友好提示
+    const wrongBtnRes = await capturedActions.importGraphFile(JSON.stringify(sample));
+    assert.equal(wrongBtnRes.ok, false);
+    assert.equal(wrongBtnRes.isShujukuFormat, true);
+
+    // 3. previewShujukuImport
+    const previewRes = capturedActions.previewShujukuImport({ source: 'chat', isolationKey: 'default' });
+    assert.equal(previewRes.ok, true);
+    assert.equal(previewRes.sheets.length, 8);
+
+    // 4. runShujukuImport({ mode: 'ai' })
+    const progressEvents = [];
+    const aiReceipt = await capturedActions.runShujukuImport(
+        { source: 'online', mode: 'ai' },
+        (p) => progressEvents.push(p)
+    );
+    assert.equal(aiReceipt.ok, true);
+    assert.equal(aiReceipt.mode, 'ai');
+    assert.equal(aiReceipt.aiBatchesTotal, 1);
+    assert.equal(aiReceipt.aiBatchesSucceeded, 1);
+    assert.equal(aiReceipt.aiBatchesFailed, 0);
+    assert.ok(progressEvents.length >= 2);
+    assert.ok(statusBarRenders >= 2, '应触发状态栏同步渲染');
+    assert.ok(persistedCount >= 2, '应持久化图谱');
+
+    // 验证秘密事实知情边界：苏晚知情、赵铁柱不知情
+    const secretFactId = 'acu_ai:uid_chronicle:10/0';
+    assert.equal(graphInstance.facts.get(secretFactId)?.isSecret, true);
+    assert.equal(graphInstance.knowledgeEdges.get('苏晚')?.has(secretFactId), true);
+    assert.equal(graphInstance.knowledgeEdges.get('赵铁柱')?.has(secretFactId), false);
+
+    console.log('[PASS] 模式 2 AI 补全知情边界、状态栏同步与 importGraphFile 识别全部通过');
+}
+
+async function testMemoryPanelShujukuUi() {
+    console.log('--- 4. 测试 memory_panel.js 龙血导入 UI 接线与跨端样式 ---');
+    const styleCss = readFileSync(join(__dirname, '../style.css'), 'utf8');
+    for (const cls of [
+        '.eg-shujuku-card',
+        '.eg-shujuku-actions',
+        '.eg-shujuku-preview',
+        '.eg-shujuku-sheet-list',
+        '.eg-shujuku-sheet-item',
+        '.eg-shujuku-warn',
+        '.eg-shujuku-result'
+    ]) {
+        assert.ok(styleCss.includes(cls), `style.css 应包含 ${cls}`);
+    }
+    assert.ok(styleCss.includes('font-size: 16px !important'), 'style.css 应包含移动端防缩放规则');
+
+    const VOID_TAGS = new Set(['input', 'img', 'br', 'hr', 'meta', 'link']);
+    const decodeEntities = s => String(s || '')
+        .replace(/&quot;/g, '"')
+        .replace(/&#39;/g, "'")
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&amp;/g, '&');
+
+    class MiniElement {
+        constructor(tagName, attrs = {}) {
+            this.tagName = tagName.toUpperCase();
+            this.attrs = {};
+            this.children = [];
+            this.parentElement = null;
+            this.listeners = new Map();
+            this._text = '';
+            this.isConnected = true;
+            this.disabled = false;
+            this.checked = false;
+            this.hidden = false;
+            this._value = undefined;
+            this.style = {};
+            this.dataset = new Proxy({}, {
+                get: (_, prop) => this.attrs['data-' + String(prop).replace(/[A-Z]/g, m => '-' + m.toLowerCase())],
+                set: (_, prop, val) => {
+                    this.attrs['data-' + String(prop).replace(/[A-Z]/g, m => '-' + m.toLowerCase())] = String(val);
+                    return true;
+                }
+            });
+            this.classList = {
+                _list: () => (this.attrs.class || '').split(/\s+/).filter(Boolean),
+                add: (...cls) => {
+                    const set = new Set(this.classList._list());
+                    cls.forEach(c => set.add(c));
+                    this.attrs.class = [...set].join(' ');
+                },
+                remove: (...cls) => {
+                    const set = new Set(this.classList._list());
+                    cls.forEach(c => set.delete(c));
+                    this.attrs.class = [...set].join(' ');
+                },
+                toggle: (c, force) => {
+                    const has = this.classList._list().includes(c);
+                    const want = force === undefined ? !has : Boolean(force);
+                    if (want) this.classList.add(c);
+                    else this.classList.remove(c);
+                    return want;
+                },
+                contains: c => this.classList._list().includes(c)
+            };
+            for (const [k, v] of Object.entries(attrs)) this.setAttribute(k, v);
+        }
+        get id() { return this.attrs.id || ''; }
+        set id(v) { this.attrs.id = String(v); }
+        get className() { return this.attrs.class || ''; }
+        set className(v) { this.attrs.class = String(v); }
+        get value() {
+            if (this.tagName === 'SELECT') {
+                if (this._value !== undefined) return this._value;
+                const opts = this.querySelectorAll('option');
+                const sel = opts.find(o => o.attrs.selected !== undefined) || opts[0];
+                return sel ? sel.value : '';
+            }
+            return this._value !== undefined ? this._value : (this.attrs.value ?? '');
+        }
+        set value(v) {
+            this._value = String(v ?? '');
+            this.attrs.value = this._value;
+        }
+        get textContent() {
+            return !this.children.length ? this._text : this._text + this.children.map(c => c.textContent).join('');
+        }
+        set textContent(v) {
+            this.children = [];
+            this._text = String(v ?? '');
+        }
+        get innerHTML() { return this._rawHtml || this.textContent; }
+        set innerHTML(html) {
+            this._rawHtml = String(html ?? '');
+            this.children = [];
+            this._text = '';
+            parseHtmlInto(this._rawHtml, this);
+        }
+        setAttribute(k, v) {
+            const name = k.toLowerCase();
+            this.attrs[name] = String(v);
+            if (name === 'hidden') this.hidden = true;
+            if (name === 'disabled') this.disabled = true;
+            if (name === 'checked') this.checked = true;
+            if (name === 'value') this._value = String(v);
+        }
+        getAttribute(k) { return this.attrs[k.toLowerCase()]; }
+        appendChild(child) {
+            child.parentElement = this;
+            this.children.push(child);
+            return child;
+        }
+        addEventListener(type, fn) {
+            if (!this.listeners.has(type)) this.listeners.set(type, []);
+            this.listeners.get(type).push(fn);
+        }
+        dispatchEvent(evt) {
+            evt.target = evt.target || this;
+            evt.preventDefault = evt.preventDefault || (() => {});
+            const fns = this.listeners.get(evt.type) || [];
+            return fns.map(fn => fn.call(this, evt));
+        }
+        click() {
+            const panel = findRoot(this);
+            if (panel) return panel.dispatchEvent({ type: 'click', target: this });
+        }
+        scrollIntoView() {}
+        matches(selector) {
+            return selector.split(',').map(s => s.trim()).some(part => matchSingle(this, part));
+        }
+        closest(selector) {
+            let cur = this;
+            while (cur) {
+                if (cur.matches?.(selector)) return cur;
+                cur = cur.parentElement;
+            }
+            return null;
+        }
+        querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+        querySelectorAll(selector) {
+            const out = [];
+            const walk = node => {
+                for (const c of node.children) {
+                    if (c.matches(selector)) out.push(c);
+                    walk(c);
+                }
+            };
+            walk(this);
+            return out;
+        }
+    }
+
+    function findRoot(el) {
+        let cur = el;
+        while (cur?.parentElement) cur = cur.parentElement;
+        return cur;
+    }
+
+    function matchSingle(el, sel) {
+        const parts = sel.trim().split(/\s+/);
+        if (parts.length > 1) {
+            if (!matchCompound(el, parts[parts.length - 1])) return false;
+            let p = el.parentElement;
+            let idx = parts.length - 2;
+            while (p && idx >= 0) {
+                if (matchCompound(p, parts[idx])) idx--;
+                p = p.parentElement;
+            }
+            return idx < 0;
+        }
+        return matchCompound(el, sel);
+    }
+
+    function matchCompound(el, sel) {
+        if (!el || !el.tagName) return false;
+        let rest = sel.trim();
+        const tagMatch = rest.match(/^[a-zA-Z0-9_-]+/);
+        if (tagMatch) {
+            if (el.tagName !== tagMatch[0].toUpperCase()) return false;
+            rest = rest.slice(tagMatch[0].length);
+        }
+        const idMatch = rest.match(/#[a-zA-Z0-9_-]+/g);
+        if (idMatch) {
+            for (const m of idMatch) {
+                if (el.id !== m.slice(1)) return false;
+                rest = rest.replace(m, '');
+            }
+        }
+        const attrMatches = [...rest.matchAll(/\[([^\]=]+)(?:="([^"]*)")?\]/g)];
+        for (const m of attrMatches) {
+            const attrName = m[1].toLowerCase();
+            if (!(attrName in el.attrs)) return false;
+            if (m[2] !== undefined && el.attrs[attrName] !== m[2]) return false;
+            rest = rest.replace(m[0], '');
+        }
+        const clsMatches = [...rest.matchAll(/\.[a-zA-Z0-9_-]+/g)];
+        for (const m of clsMatches) {
+            if (!el.classList.contains(m[0].slice(1))) return false;
+        }
+        return true;
+    }
+
+    function parseHtmlInto(html, rootEl) {
+        const stack = [rootEl];
+        const tagRegex = /<!--[\s\S]*?-->|<\/([a-zA-Z0-9-]+)>|<([a-zA-Z0-9-]+)([^>]*)>|([^<]+)/g;
+        let m;
+        while ((m = tagRegex.exec(html)) !== null) {
+            const parent = stack[stack.length - 1];
+            if (m[0].startsWith('<!--')) continue;
+            if (m[1]) {
+                if (stack.length > 1) stack.pop();
+            } else if (m[2]) {
+                const tag = m[2].toLowerCase();
+                const attrStr = m[3] || '';
+                const attrs = {};
+                const attrRe = /([a-zA-Z0-9_:-]+)(?:="([^"]*)"|='([^']*)')?/g;
+                let am;
+                while ((am = attrRe.exec(attrStr)) !== null) {
+                    attrs[am[1]] = am[2] ?? am[3] ?? '';
+                }
+                const el = new MiniElement(tag, attrs);
+                parent.appendChild(el);
+                if (!VOID_TAGS.has(tag) && !attrStr.trim().endsWith('/')) {
+                    stack.push(el);
+                }
+            } else if (m[4]) {
+                const txt = decodeEntities(m[4]);
+                if (txt.trim()) {
+                    if (!parent.children.length) parent._text += txt;
+                }
+            }
+        }
+    }
+
+    let panelSrc = readFileSync(join(__dirname, '../memory_panel.js'), 'utf8');
+    panelSrc = panelSrc.replace(/^\s*import\s+[\s\S]*?from\s+['"][^'"]+['"];?\s*$/gm, '');
+    panelSrc = panelSrc.replace(/export\s+function\s+/g, 'function ');
+    panelSrc = panelSrc.replace(/export\s+async\s+function\s+/g, 'async function ');
+    panelSrc = panelSrc.replace(/export\s+const\s+/g, 'const ');
+
+    const bodyEl = new MiniElement('body');
+    const docStub = {
+        body: bodyEl,
+        activeElement: null,
+        getElementById: id => bodyEl.querySelector(`#${id}`),
+        querySelector: sel => bodyEl.querySelector(sel),
+        querySelectorAll: sel => bodyEl.querySelectorAll(sel),
+        createElement: tag => new MiniElement(tag)
+    };
+
+    class PopupStub {
+        constructor(content, _type, _input, options = {}) {
+            this.content = content;
+            this.options = options;
+            const wrapper = new MiniElement('div');
+            wrapper.close = () => {};
+            this.dlg = wrapper;
+            if (typeof content === 'string') {
+                wrapper.innerHTML = content;
+                bodyEl.appendChild(wrapper);
+            }
+        }
+        show() {
+            this.options?.onOpen?.();
+            return Promise.resolve();
+        }
+    }
+
+    const sandbox = {
+        console,
+        setTimeout,
+        clearTimeout,
+        Promise,
+        Popup: PopupStub,
+        POPUP_TYPE: { TEXT: 1, DISPLAY: 2 },
+        HARO_CLOSED_DATA_URL: 'data:image/png;base64,closed',
+        HARO_OPEN_DATA_URL: 'data:image/png;base64,open',
+        document: docStub,
+        window: { addEventListener() {}, removeEventListener() {} },
+        localStorage: { getItem: () => null, setItem() {} },
+        requestAnimationFrame: fn => fn()
+    };
+    vm.createContext(sandbox);
+    vm.runInContext(panelSrc, sandbox);
+
+    const sample = makeSampleTableData();
+    const previewData = buildShujukuImportPreview(sample);
+    const runCalls = [];
+    const mockActions = {
+        getState: () => ({
+            hasChat: true,
+            chatName: 'UI测试聊天',
+            factCount: 2,
+            settings: { recentWindowSize: 16, topK: 8, maxPromptChars: 3200 },
+            summaryApi: { mode: 'tavern' },
+            vectorApi: { mode: 'disabled' },
+            apiKeyState: {},
+            inspector: { chatId: 'UI测试聊天', factCount: 2, npcs: [{ id: '苏晚', name: '苏晚' }], coveredFloorCount: 0, pluginHiddenCount: 0 }
+        }),
+        getStatusSnapshot: () => ({ relations: [] }),
+        detectShujukuSources: () => ({
+            onlineAvailable: true,
+            chatAvailable: true,
+            chatIsolationKeys: ['slot_a', 'slot_b'],
+            chatSnapshotFloor: 3
+        }),
+        previewShujukuImport: ({ source, isolationKey }) => ({
+            ...previewData,
+            source,
+            isolationKey: isolationKey || 'slot_a',
+            availableIsolationKeys: ['slot_a', 'slot_b'],
+            snapshotFloor: source === 'chat' ? 3 : -1,
+            warnings: ['离线提示测试']
+        }),
+        runShujukuImport: async (opts, onProgress) => {
+            runCalls.push(opts);
+            onProgress?.({ stage: 'direct', current: 1, total: 1, message: '正在执行直导…' });
+            return {
+                ok: true,
+                npcsRegistered: 2,
+                npcsUpdated: 2,
+                factsImported: 3,
+                factsSkippedDuplicate: 0,
+                relationsUpserted: 2
+            };
+        },
+        importGraphFile: async text => {
+            if (text.includes('sheet_0')) {
+                return { ok: false, isShujukuFormat: true, message: 'shujuku' };
+            }
+            return { npcs: 1, facts: 1 };
+        }
+    };
+
+    sandbox.mountMemoryWand(mockActions);
+    await sandbox.openMemoryCenter('settings');
+
+    const panel = docStub.getElementById('eg-memory-panel');
+    assert.ok(panel, '记忆中心面板应已渲染');
+    assert.ok(panel.innerHTML.includes('v0.8.14-dev.5'), '顶栏版本号应为 v0.8.14-dev.5');
+    assert.ok(panel.querySelector('[data-action="gotoShujukuImport"]'), '提取与整理页签底部应有快捷入口');
+    assert.ok(panel.querySelector('[data-action="shujukuLoadOnline"]'), '应渲染在线读取按钮');
+    assert.ok(panel.querySelector('[data-action="shujukuLoadChat"]'), '应渲染聊天捞取按钮');
+    assert.ok(panel.querySelector('[data-action="shujukuLoadJsonFile"]'), '应渲染 JSON 上传按钮');
+    assert.equal(panel.querySelector('[data-wb="shujukuSourceBadge"]').textContent, '🟢 检测到在线 API');
+
+    // 点击实时读取按钮载入预览
+    await panel.dispatchEvent({ type: 'click', target: panel.querySelector('[data-action="shujukuLoadOnline"]') })[0];
+    const previewBox = panel.querySelector('[data-wb="shujukuPreviewBox"]');
+    assert.equal(previewBox.hidden, false, '加载后应展示预览区');
+    const checks = panel.querySelectorAll('[data-wb="shujukuSheetCheck"]');
+    assert.equal(checks.length, 8, '应渲染 8 张表的勾选框');
+
+    // 切换模式 ai -> 隐藏知情策略；切回 direct -> 显示知情策略并选择 all_npcs
+    const modeSelect = panel.querySelector('[data-wb="shujukuModeSelect"]');
+    const knowerWrap = panel.querySelector('[data-wb="shujukuKnowerWrap"]');
+    modeSelect.value = 'ai';
+    await panel.dispatchEvent({ type: 'change', target: modeSelect })[0];
+    assert.equal(knowerWrap.hidden, true, 'AI 模式下应隐藏知情者策略');
+
+    modeSelect.value = 'direct';
+    await panel.dispatchEvent({ type: 'change', target: modeSelect })[0];
+    assert.equal(knowerWrap.hidden, false, '直导模式下应显示知情者策略');
+
+    const knowerSelect = panel.querySelector('[data-wb="shujukuKnowerMode"]');
+    knowerSelect.value = 'all_npcs';
+    await panel.dispatchEvent({ type: 'change', target: knowerSelect })[0];
+
+    // 取消勾选最后一张表，点击确认导入
+    checks[7].checked = false;
+    await panel.dispatchEvent({ type: 'change', target: checks[7] })[0];
+    await Promise.all(panel.dispatchEvent({ type: 'click', target: panel.querySelector('[data-action="shujukuRunImport"]') }));
+
+    assert.equal(runCalls.length, 1, '应触发一次 runShujukuImport');
+    assert.equal(runCalls[0].mode, 'direct');
+    assert.equal(runCalls[0].knowerMode, 'all_npcs');
+    assert.equal(runCalls[0].selectedSheetKeys.length, 7, '取消勾选 1 张表后应只传 7 张');
+    assert.ok(panel.querySelector('[data-wb="shujukuResultBox"]').textContent.includes('新增角色 2'), '完成后应展示结果回执');
+
+    // 关闭预览后测试原有 importFileInput 智能分流
+    await panel.dispatchEvent({ type: 'click', target: panel.querySelector('[data-action="shujukuClosePreview"]') })[0];
+    assert.equal(previewBox.hidden, true, '取消预览后应隐藏');
+
+    const importFileInput = panel.querySelector('[data-wb="importFileInput"]');
+    importFileInput.files = [{ text: async () => JSON.stringify(sample) }];
+    await Promise.all(panel.dispatchEvent({ type: 'change', target: importFileInput }));
+    assert.equal(previewBox.hidden, false, '误传龙血 JSON 时应自动分流载入龙血预览');
+    assert.ok(panel.querySelector('[data-state="notice"]').textContent.includes('龙血数据库导出的 JSON'), '应弹出友好分流提示');
+
+    console.log('[PASS] memory_panel.js 龙血导入 UI 接线与跨端样式全部通过');
+}
+
+async function main() {
+    await testChannels();
+    await testPreviewAndDirectImport();
+    await testAiBatchesAndIndexIntegration();
+    await testMemoryPanelShujukuUi();
+    console.log('\n=== verify_shujuku_import: ALL PASSED ===');
+}
+
+main().catch(err => {
+    console.error(err);
+    process.exit(1);
+});

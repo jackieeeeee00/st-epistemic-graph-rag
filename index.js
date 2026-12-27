@@ -44,6 +44,17 @@ import { generateSummary, normalizeProviderConfig, setSessionApiKey, getSavedApi
 import { ensureDisplayHideRegex } from './display_regex.js';
 import { createHaroFab } from './haro_fab.js';
 import { createStatusBarController } from './status_bar.js';
+import {
+    detectShujukuOnlineApi,
+    isShujukuTableData,
+    extractShujukuFromOnlineApi,
+    parseShujukuJson,
+    extractShujukuFromChat,
+    classifyShujukuSheet,
+    buildShujukuImportPreview,
+    applyShujukuDirectImport,
+    buildShujukuAiBatches
+} from './shujuku_import.js';
 
 const statusBarController = typeof createStatusBarController === 'function'
     ? createStatusBarController({
@@ -3833,6 +3844,13 @@ const wandActions = {
         if (!chatId || chatId !== activeGraphChatId) throw Error('请先打开聊天');
         const text = String(jsonText || '').trim();
         if (!text) throw Error('导入内容为空');
+        if (typeof isShujukuTableData === 'function' && isShujukuTableData(text)) {
+            return {
+                ok: false,
+                isShujukuFormat: true,
+                message: '检测到这是龙血玄黄数据库导出的 JSON，请在下方「从龙血数据库导入」区域导入以预览并选择映射模式。'
+            };
+        }
         const res = await enqueueGraphWrite(chatId, async () => {
             const imported = await importGraphJson(text, graph);
             await persistCurrentGraph(chatId);
@@ -3841,6 +3859,238 @@ const wandActions = {
         if (!res) throw Error('当前聊天已切换，导入已取消');
         updateStatus();
         return res;
+    },
+    detectShujukuSources() {
+        const online = detectShujukuOnlineApi(globalThis);
+        const ctx = getContext();
+        const chatRes = extractShujukuFromChat(ctx?.chat || []);
+        return {
+            onlineAvailable: online.available,
+            hasHistoryContext: online.hasHistoryContext,
+            chatAvailable: chatRes.ok,
+            chatIsolationKeys: chatRes.availableIsolationKeys || [],
+            chatSnapshotFloor: chatRes.snapshotFloor ?? -1,
+            chatWarnings: chatRes.warnings || []
+        };
+    },
+    previewShujukuImport({ source = 'online', rawJson = '', isolationKey } = {}) {
+        const ctx = getContext();
+        let extracted;
+        if (source === 'online') {
+            extracted = extractShujukuFromOnlineApi(globalThis);
+        } else if (source === 'chat') {
+            extracted = extractShujukuFromChat(ctx?.chat || [], { isolationKey });
+        } else if (source === 'json') {
+            extracted = parseShujukuJson(rawJson);
+        } else {
+            return { ok: false, error: `未知导入通道：${source}`, sheets: [], warnings: [] };
+        }
+        if (!extracted?.ok) {
+            return {
+                ok: false,
+                source: extracted?.source || source,
+                error: extracted?.error || '读取龙血数据库失败',
+                warnings: extracted?.warnings || [],
+                availableIsolationKeys: extracted?.availableIsolationKeys || [],
+                snapshotFloor: extracted?.snapshotFloor ?? -1,
+                sheets: []
+            };
+        }
+        const protagonistProfile = resolveProtagonistProfile(ctx, ctx?.chat);
+        const preview = buildShujukuImportPreview(extracted.data, { protagonistName: protagonistProfile.name });
+        return {
+            ...preview,
+            source: extracted.source,
+            isolationKey: extracted.isolationKey || '',
+            availableIsolationKeys: extracted.availableIsolationKeys || [],
+            snapshotFloor: extracted.snapshotFloor ?? -1,
+            warnings: [...(extracted.warnings || []), ...(preview.warnings || [])]
+        };
+    },
+    async runShujukuImport({ source = 'online', rawJson = '', isolationKey, selectedSheetKeys = null, mode = 'direct', knowerMode = 'mentioned' } = {}, onProgress = null) {
+        if (backfillJob) throw Error('回填期间不能导入龙血数据库');
+        const chatId = currentChatId();
+        if (!chatId || chatId !== activeGraphChatId) throw Error('请先打开聊天');
+
+        const ctx = getContext();
+        let extracted;
+        if (source === 'online') {
+            extracted = extractShujukuFromOnlineApi(globalThis);
+        } else if (source === 'chat') {
+            extracted = extractShujukuFromChat(ctx?.chat || [], { isolationKey });
+        } else if (source === 'json') {
+            extracted = parseShujukuJson(rawJson);
+        } else {
+            throw Error(`未知导入通道：${source}`);
+        }
+        if (!extracted?.ok || !extracted.data) {
+            throw Error(extracted?.error || '读取龙血数据库失败');
+        }
+
+        const tableData = extracted.data;
+        const protagonistProfile = resolveProtagonistProfile(ctx, ctx?.chat);
+        const currentFloor = Math.max(0, (Array.isArray(ctx?.chat) ? ctx.chat.length : 1) - 1);
+
+        if (mode === 'direct') {
+            onProgress?.({ stage: 'direct', current: 1, total: 1, message: '正在执行 0 Token 极速直导…' });
+            const receipt = await enqueueGraphWrite(chatId, async () => {
+                const res = await applyShujukuDirectImport(graph, tableData, {
+                    selectedSheetKeys,
+                    knowerMode,
+                    protagonistName: protagonistProfile.name,
+                    currentFloor
+                });
+                await persistCurrentGraph(chatId);
+                return res;
+            });
+            if (!receipt) throw Error('当前聊天已切换，导入已取消');
+            renderStatusBar();
+            updateStatus();
+            return {
+                ...receipt,
+                source: extracted.source,
+                isolationKey: extracted.isolationKey || '',
+                warnings: [...(extracted.warnings || []), ...(receipt.warnings || [])]
+            };
+        }
+
+        // mode === 'ai': 先对结构化表走 0 Token 直导建立基座，再对纪要/任务/自定义表走 AI 智能补知情边界
+        const allSheetKeys = Object.keys(tableData).filter(k => k !== 'mate' && tableData[k] && typeof tableData[k] === 'object' && typeof tableData[k].name === 'string');
+        const selectedSet = Array.isArray(selectedSheetKeys) ? new Set(selectedSheetKeys.map(String)) : new Set(allSheetKeys);
+        const structuredCategories = new Set(['global', 'protagonist', 'skills', 'inventory', 'npcs']);
+        const structuredKeys = [...selectedSet].filter(k => tableData[k] && structuredCategories.has(classifyShujukuSheet(k, tableData[k])));
+
+        onProgress?.({ stage: 'direct', current: 0, total: 1, message: '第 1 步：正在直导主角、NPC 与全局状态基座…' });
+        const directReceipt = await enqueueGraphWrite(chatId, async () => {
+            const res = await applyShujukuDirectImport(graph, tableData, {
+                selectedSheetKeys: structuredKeys,
+                knowerMode,
+                protagonistName: protagonistProfile.name,
+                currentFloor
+            });
+            await persistCurrentGraph(chatId);
+            return res;
+        });
+        if (!directReceipt) throw Error('当前聊天已切换，导入已取消');
+        renderStatusBar();
+        updateStatus();
+
+        const batches = buildShujukuAiBatches(tableData, {
+            selectedSheetKeys: [...selectedSet],
+            graph
+        });
+        if (!batches.length) {
+            return {
+                ...directReceipt,
+                mode: 'ai',
+                source: extracted.source,
+                isolationKey: extracted.isolationKey || '',
+                aiBatchesTotal: 0,
+                aiBatchesSucceeded: 0,
+                aiBatchesFailed: 0,
+                aiErrors: [],
+                warnings: [...(extracted.warnings || []), ...(directReceipt.warnings || [])]
+            };
+        }
+
+        const rules = buildBackfillExtractionRules({
+            protagonistName: protagonistProfile.name,
+            protagonistPersona: protagonistProfile.persona
+        });
+        const apiCfg = getSettings().summaryApi || { mode: 'tavern' };
+        const sysPrompt = buildBackfillSystemPrompt(rules, {
+            mode: apiCfg.mode,
+            customSystemPrefix: apiCfg.customSystemPrefix
+        });
+
+        let aiBatchesSucceeded = 0;
+        let aiBatchesFailed = 0;
+        let aiFactsImported = 0;
+        const aiErrors = [];
+
+        for (let bIdx = 0; bIdx < batches.length; bIdx++) {
+            const batch = batches[bIdx];
+            onProgress?.({
+                stage: 'ai',
+                current: bIdx + 1,
+                total: batches.length,
+                message: `第 2 步：AI 智能补全知情边界（第 ${bIdx + 1}/${batches.length} 批）…`
+            });
+            try {
+                const prompt = buildEscapedBackfillPrompt(batch, {
+                    protagonistName: protagonistProfile.name,
+                    protagonistPersona: protagonistProfile.persona
+                });
+                const rawOut = await generateSummary(apiCfg, {
+                    systemPrompt: sysPrompt,
+                    prompt,
+                    op: 'backfill',
+                    timeoutMs: resolveSummaryTimeoutMs(getSettings())
+                }, ctx);
+                const decoded = decodeBatch(rawOut, batch, {
+                    fallbackStoryTime: graph.timeAnchor?.currentLabel || directReceipt.storyTime || '',
+                    hasKnownFact: (npc, id) => {
+                        const resolvedNpc = graph.resolveNpcId(npc);
+                        const fact = graph.resolveFactRef(id);
+                        return Boolean(fact && graph.knowledgeEdges.get(resolvedNpc)?.has(fact.id));
+                    }
+                });
+                const batchSaved = await enqueueGraphWrite(chatId, async () => {
+                    let count = 0;
+                    for (const item of decoded) {
+                        if (!item?.event) continue;
+                        item.event.messageId = -1;
+                        item.event.acuAiKey = item.event.id;
+                        for (const f of (item.facts || [])) {
+                            if (f && typeof f === 'object') f.messageId = -1;
+                        }
+                        if (Array.isArray(item.event.participants)) {
+                            item.event.participants = item.event.participants.filter(
+                                p => !isProtagonistOrUserIdentity(p, protagonistProfile.userNames, graph)
+                            );
+                        }
+                        if (Array.isArray(item.epistemicGrants)) {
+                            item.epistemicGrants = item.epistemicGrants
+                                .filter(g => !isProtagonistOrUserIdentity(g?.npcId, protagonistProfile.userNames, graph))
+                                .map(g => (g && typeof g === 'object' ? { ...g, learnedAtMsg: -1 } : g));
+                        }
+                        const wbKnowers = (item.epistemicGrants || [])
+                            .filter(g => g?.sourceType === 'WORLD_BOOK' && g.npcId)
+                            .map(g => g.npcId);
+                        if (wbKnowers.length > 0 && !item.event.worldbookSeed) {
+                            item.event.worldbookSeed = { knowers: wbKnowers };
+                        }
+                        await graph.ingestEvent(item);
+                        count += Array.isArray(item.facts) ? item.facts.length : 0;
+                    }
+                    await persistCurrentGraph(chatId);
+                    return count;
+                });
+                if (batchSaved === null || batchSaved === undefined) {
+                    throw Error('当前聊天已切换，导入已取消');
+                }
+                aiFactsImported += batchSaved;
+                aiBatchesSucceeded++;
+                renderStatusBar();
+                updateStatus();
+            } catch (err) {
+                aiBatchesFailed++;
+                aiErrors.push({ batchIndex: bIdx, error: err?.message || String(err) });
+            }
+        }
+
+        return {
+            ...directReceipt,
+            mode: 'ai',
+            source: extracted.source,
+            isolationKey: extracted.isolationKey || '',
+            factsImported: directReceipt.factsImported + aiFactsImported,
+            aiBatchesTotal: batches.length,
+            aiBatchesSucceeded,
+            aiBatchesFailed,
+            aiErrors,
+            warnings: [...(extracted.warnings || []), ...(directReceipt.warnings || [])]
+        };
     },
     async clearGraph() {
         if (backfillJob) throw Error('回填期间不能清空图谱');
