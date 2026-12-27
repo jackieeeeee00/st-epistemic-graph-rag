@@ -817,6 +817,9 @@ function parseHtmlFragment(html) {
     assert.doesNotMatch(foldTitleRule, /flex-shrink:\s*0/, '.eg-fold-title 不得再使用会冲破父盒子的 flex-shrink: 0');
     assert.match(foldRightRule, /margin-left:\s*auto/, '.eg-fold-right 应保持 margin-left: auto 换行后右对齐');
 
+    const searchBoxReinforcedRule = styleCss.match(/#eg-memory-panel\s+\.eg-search-box\s+input[^{]*\{([^}]*)\}/)?.[1] || '';
+    assert.match(searchBoxReinforcedRule, /padding-left:\s*30px\s*!important/, 'style.css 必须强化 #eg-memory-panel .eg-search-box input 的 padding-left: 30px !important 防止图标压字');
+
     await panel.dispatch('click', overview.querySelector('[data-action="toggleAllStatusFold"]'));
     assert.equal(fakeLocalStorage.getItem('epistemic_graph_panel_all_status_collapsed'), '1', '点击折叠后应持久化到 localStorage');
     const overviewCollapsed = panel.querySelector('[data-wb="allStatusOverview"]');
