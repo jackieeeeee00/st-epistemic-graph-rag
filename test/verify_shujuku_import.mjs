@@ -889,7 +889,7 @@ async function testMemoryPanelShujukuUi() {
 
     const panel = docStub.getElementById('eg-memory-panel');
     assert.ok(panel, '记忆中心面板应已渲染');
-    assert.ok(panel.innerHTML.includes('v0.9.0-dev.1'), '顶栏版本号应为 v0.9.0-dev.1');
+    assert.ok(panel.innerHTML.includes('v0.9.0-dev.2'), '顶栏版本号应为 v0.9.0-dev.2');
     assert.ok(panel.querySelector('[data-action="gotoShujukuImport"]'), '提取与整理页签底部应有快捷入口');
     assert.ok(panel.querySelector('[data-action="shujukuLoadOnline"]'), '应渲染在线读取按钮');
     assert.ok(panel.querySelector('[data-action="shujukuLoadChat"]'), '应渲染聊天捞取按钮');
@@ -942,11 +942,93 @@ async function testMemoryPanelShujukuUi() {
     console.log('[PASS] memory_panel.js 龙血导入 UI 接线与跨端样式全部通过');
 }
 
+async function testLiveBugRegressions() {
+    console.log('--- 5. 测试 v0.9.0-dev.2 真机 Bug 回归（__USER__ 污染、时间锚点回滚、在场状态） ---');
+    const g = new LongTermEpistemicGraph({ chatId: 'live-reg-1' });
+    g.ensureBaselineTimeAnchor([]);
+    assert.equal(g.timeAnchor.currentLabel, '第1天·初始');
+
+    // Bug 1: setManualStatusOverride('__USER__', ...) 与 registerNpc('__USER__') 严禁污染 this.npcs
+    g.setManualStatusOverride('__USER__', 'mood', '镇定');
+    g.registerNpc('__USER__', '主角');
+    g.ensureNpc('__USER__');
+    assert.equal(g.npcs.has('__USER__'), false, 'setManualStatusOverride/registerNpc 不得把 __USER__ 写入 graph.npcs');
+    const snapBefore = g.getEffectiveStatusSnapshot({ protagonistName: '林东', userNames: ['林东', '__USER__'] });
+    assert.equal(snapBefore.npcs.some(n => n.id === '__USER__'), false, 'snapshot.npcs 不得包含 __USER__');
+    assert.equal(snapBefore.protagonist?.mood, '镇定', '主角状态应正常保留在 protagonist 字段');
+
+    // deserialize 自动清理历史脏 __USER__
+    const pollutedData = g.serialize();
+    pollutedData.npcs.push(['__USER__', { id: '__USER__', name: '__USER__', aliases: [] }]);
+    pollutedData.npcs.push(['苏晚', { id: '苏晚', name: '苏晚', aliases: [] }]);
+    const gRestored = new LongTermEpistemicGraph({ chatId: 'live-reg-1' });
+    gRestored.deserialize(pollutedData);
+    assert.equal(gRestored.npcs.has('__USER__'), false, 'deserialize 必须自动清理历史脏 __USER__');
+    assert.equal(gRestored.npcs.has('苏晚'), true, 'deserialize 应保留正常 NPC');
+
+    // Bug 2: 龙血直导后 storyTime 不被冲回 '第1天·初始'，且在场 NPC 自动写入 messagePresence
+    const regTable = {
+        sheet_0: {
+            uid: 'sheet_0',
+            name: '全局数据表',
+            content: [
+                ['row_id', '当前时间', '主角当前所在地点'],
+                ['1', '第3天 22:40 雨夜', '旧港码头']
+            ]
+        },
+        sheet_1: {
+            uid: 'sheet_1',
+            name: '主角信息表',
+            content: [
+                ['row_id', '人物名称', '当前状态'],
+                ['1', '林东', '警觉']
+            ]
+        },
+        sheet_2: {
+            uid: 'sheet_2',
+            name: '重要角色表',
+            content: [
+                ['row_id', '姓名', '位置', '当前状态', '是否离场'],
+                ['1', '苏晚', '旧港码头', '待命', '否'],
+                ['2', '顾沉', '安全屋', '休整', '是']
+            ]
+        },
+        sheet_3: {
+            uid: 'sheet_3',
+            name: '纪要表',
+            content: [
+                ['row_id', '事件摘要'],
+                ['1', '林东与苏晚在码头碰头'],
+                ['2', '顾沉留在安全屋接应']
+            ]
+        }
+    };
+
+    const importRes = await applyShujukuDirectImport(g, regTable, {
+        knowerMode: 'mentioned',
+        protagonistName: '林东',
+        currentFloor: 0
+    });
+    assert.equal(importRes.ok, true);
+    assert.equal(g.npcs.has('__USER__'), false, '龙血直导后 graph.npcs 仍不得包含 __USER__');
+
+    // 即使再次调用 recomputeCurrentStoryTime() 也不得被冲回 '第1天·初始'
+    g.recomputeCurrentStoryTime();
+    const snapAfter = g.getEffectiveStatusSnapshot({ protagonistName: '林东', userNames: ['林东', '__USER__'] });
+    assert.equal(snapAfter.storyTime, '第3天 22:40 雨夜', '导入后的 storyTime 必须保持为 第3天 22:40 雨夜');
+    assert.equal(snapAfter.npcs.some(n => n.id === '__USER__'), false, '导入后 snapshot.npcs 不得包含 __USER__');
+    assert.ok(snapAfter.presentNpcIds.includes('苏晚'), '是否离场=否 的角色必须在 presentNpcIds 中为在场');
+    assert.ok(!snapAfter.presentNpcIds.includes('顾沉'), '是否离场=是 的角色不得标为在场');
+
+    console.log('[PASS] v0.9.0-dev.2 真机 Bug 回归断言全部通过');
+}
+
 async function main() {
     await testChannels();
     await testPreviewAndDirectImport();
     await testAiBatchesAndIndexIntegration();
     await testMemoryPanelShujukuUi();
+    await testLiveBugRegressions();
     console.log('\n=== verify_shujuku_import: ALL PASSED ===');
 }
 

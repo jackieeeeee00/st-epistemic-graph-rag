@@ -703,6 +703,7 @@ export class LongTermEpistemicGraph {
 
     registerNpc(npcId, name = npcId, aliases = []) {
         const resolved = this.resolveNpcId(npcId);
+        if (resolved === '__USER__') return '__USER__';
         const cleanAliases = Array.isArray(aliases)
             ? [...new Set(aliases.filter(a => typeof a === 'string' && a.trim()).map(a => a.trim()))]
             : [];
@@ -1957,7 +1958,9 @@ export class LongTermEpistemicGraph {
             }
         }
 
-        this.recomputeCurrentStoryTime();
+        if (!(Number.isInteger(eventRecord.messageId) && eventRecord.messageId < 0 && this.timeAnchor && this.timeAnchor.autoCreated === false)) {
+            this.recomputeCurrentStoryTime();
+        }
         return this.applyGrants(epistemicGrants.map(g => ({ learnedAtMsg: eventRecord.messageId, ...g })));
     }
 
@@ -2028,13 +2031,18 @@ export class LongTermEpistemicGraph {
             }
         }
 
+        const hasNonNegativeLatest = timedItems.some(item => item.messageId >= 0);
         const latest = timedItems.length ? timedItems[timedItems.length - 1] : null;
-        if (latest) {
+        if (latest && (hasNonNegativeLatest || this.timeAnchor.autoCreated === true || !this.timeAnchor.currentLabel || this.timeAnchor.currentLabel === '第1天·初始')) {
             this.timeAnchor.currentLabel = latest.label;
             this.timeAnchor.currentFloor = latest.messageId;
-        } else {
-            this.timeAnchor.currentLabel = this.timeAnchor.baseLabel;
-            this.timeAnchor.currentFloor = this.timeAnchor.baseFloor;
+        } else if (!latest) {
+            if (this.timeAnchor.autoCreated === false && this.timeAnchor.currentLabel && this.timeAnchor.currentLabel !== '第1天·初始') {
+                // 保留手动/导入设置的非初始 currentLabel 与 baseLabel，绝不重置为 '第1天·初始'
+            } else {
+                this.timeAnchor.currentLabel = this.timeAnchor.baseLabel;
+                this.timeAnchor.currentFloor = this.timeAnchor.baseFloor;
+            }
         }
         return this.timeAnchor;
     }
@@ -2057,7 +2065,10 @@ export class LongTermEpistemicGraph {
         if (!rawNpc) {
             return { ok: false, reason: 'invalid_npc' };
         }
-        const resolvedNpc = this.ensureNpc(this.resolveNpcId(rawNpc));
+        const candidateId = this.resolveNpcId(rawNpc);
+        const resolvedNpc = (rawNpc === '__USER__' || candidateId === '__USER__')
+            ? '__USER__'
+            : this.ensureNpc(candidateId);
         const effectiveFloor = (floor !== null && floor !== undefined && Number.isFinite(Number(floor)))
             ? Math.max(0, Math.floor(Number(floor)))
             : this._getMaxNonNegativeEventFloor();
@@ -2474,7 +2485,7 @@ export class LongTermEpistemicGraph {
 
         const npcs = [];
         for (const npcId of allNpcIds) {
-            if (!npcId || this.isNpcArchived(npcId) || userIdSet.has(npcId)) continue;
+            if (!npcId || npcId === '__USER__' || this.isNpcArchived(npcId) || userIdSet.has(npcId)) continue;
             const npcObj = this.npcs.get(npcId);
             if (npcObj?.name && userIdSet.has(npcObj.name)) continue;
             const st = statusByNpc.get(npcId) || { location: '', state: '', mood: '', outfit: '', goal: '' };
@@ -5606,6 +5617,7 @@ export class LongTermEpistemicGraph {
                 ...(Array.isArray(npc.abilities) ? { abilities: [...npc.abilities] } : {})
             } : npc
         ]));
+        this.npcs.delete('__USER__');
         this.archivedNpcs = new Set();
         for (const rawId of Array.isArray(data.archivedNpcs) ? data.archivedNpcs : []) {
             const resolved = this.resolveNpcId(rawId);

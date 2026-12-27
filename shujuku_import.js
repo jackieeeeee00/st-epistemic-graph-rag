@@ -819,7 +819,7 @@ export async function applyShujukuDirectImport(graph, tableData, options = {}) {
         } else {
             const existing = graph.timeAnchor && typeof graph.timeAnchor === 'object' ? graph.timeAnchor : {};
             graph.timeAnchor = {
-                baseLabel: existing.baseLabel || storyTime,
+                baseLabel: (existing.baseLabel && existing.baseLabel !== '第1天·初始') ? existing.baseLabel : storyTime,
                 baseFloor: Number.isFinite(existing.baseFloor) ? existing.baseFloor : floor,
                 currentLabel: storyTime,
                 currentFloor: floor,
@@ -958,6 +958,7 @@ export async function applyShujukuDirectImport(graph, tableData, options = {}) {
     }
 
     // 3. 重要角色表：登记 NPC + 状态覆写 + 关系 + 角色背景事实
+    const presentNpcIds = [];
     for (const [sheetKey, sheet] of byCategory.npcs) {
         const sheetUid = sheet.uid || sheetKey;
         const { headers, rows } = getSheetHeadersAndRows(sheet);
@@ -975,6 +976,12 @@ export async function applyShujukuDirectImport(graph, tableData, options = {}) {
             } else if (graph.archivedNpcs?.has(npcId)) {
                 warnings.push(`角色「${name}」已归档，已跳过状态与关系覆写`);
                 continue;
+            }
+
+            const leaveVal = findCellByPatterns(headers, row, [/是否离场/, /离场/]);
+            const present = !/^(是|true|1|离场|已离场)$/i.test(leaveVal);
+            if (present && npcId && npcId !== '__USER__' && !presentNpcIds.includes(npcId)) {
+                presentNpcIds.push(npcId);
             }
 
             const npcPatch = {};
@@ -1095,6 +1102,32 @@ export async function applyShujukuDirectImport(graph, tableData, options = {}) {
                 }))
             }, { skipEmbedding: true });
             factsImported++;
+        }
+    }
+
+    if (presentNpcIds.length > 0 && graph.messagePresence instanceof Map) {
+        const existingSet = graph.messagePresence.get(floor);
+        if (!existingSet || existingSet.size === 0) {
+            graph.messagePresence.set(floor, new Set(presentNpcIds));
+        } else {
+            for (const pid of presentNpcIds) {
+                existingSet.add(pid);
+            }
+        }
+    }
+
+    if (storyTime) {
+        if (typeof graph.updateTimeAnchor === 'function') {
+            graph.updateTimeAnchor(storyTime, floor);
+        } else {
+            const existing = graph.timeAnchor && typeof graph.timeAnchor === 'object' ? graph.timeAnchor : {};
+            graph.timeAnchor = {
+                baseLabel: (existing.baseLabel && existing.baseLabel !== '第1天·初始') ? existing.baseLabel : storyTime,
+                baseFloor: Number.isFinite(existing.baseFloor) ? existing.baseFloor : floor,
+                currentLabel: storyTime,
+                currentFloor: floor,
+                autoCreated: false
+            };
         }
     }
 
