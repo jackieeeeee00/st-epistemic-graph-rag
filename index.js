@@ -55,6 +55,11 @@ import {
     applyShujukuDirectImport,
     buildShujukuAiBatches
 } from './shujuku_import.js';
+import {
+    detectBaiBaiBookSource,
+    previewBaiBaiImport,
+    importBaiBaiToGraph
+} from './baibai_importer.js';
 
 const statusBarController = typeof createStatusBarController === 'function'
     ? createStatusBarController({
@@ -600,6 +605,11 @@ function activeCardTitleForFilter(ctx = getContext()) {
     if (s.speakerMode !== 'follow' || ctx?.groupId) return '';
     const candidate = typeof ctx?.name2 === 'string' ? ctx.name2.trim() : '';
     return looksLikeCardTitleLabel(candidate) ? candidate : '';
+}
+
+function buildCardTitleFilter(ctx = getContext()) {
+    const title = activeCardTitleForFilter(ctx);
+    return (name) => Boolean(title && typeof name === 'string' && name.trim().toLowerCase() === title.toLowerCase()) || looksLikeCardTitleLabel(name);
 }
 
 const SALVAGED_DELTA_KNOWN_KEYS = [
@@ -4091,6 +4101,66 @@ const wandActions = {
             aiErrors,
             warnings: [...(extracted.warnings || []), ...(directReceipt.warnings || [])]
         };
+    },
+    detectBaiBaiImport(options = {}) {
+        const ctx = getContext();
+        const detected = detectBaiBaiBookSource(ctx, options);
+        const totalLeaves = Array.isArray(detected.leaves) ? detected.leaves.length : 0;
+        const seedLeaves = Array.isArray(detected.leaves) ? detected.leaves.filter(l => l.isSeed).length : 0;
+        return {
+            available: totalLeaves > 0,
+            sourceMode: detected.sourceMode,
+            pluginVersion: detected.pluginVersion ?? null,
+            totalLeaves,
+            seedLeaves,
+            omittedFloors: [...(detected.omittedFloors || [])],
+            staleSwipeFloors: [...(detected.staleSwipeFloors || [])],
+            missingAiFloors: [...(detected.missingAiFloors || [])],
+            warnings: [...(detected.warnings || [])]
+        };
+    },
+    previewBaiBaiImport({ conflictMode = 'skip_covered', conflictStrategy, includeVars = false, api } = {}) {
+        const ctx = getContext();
+        const protagonistProfile = resolveProtagonistProfile(ctx, ctx?.chat);
+        const isFilteredCardTitle = buildCardTitleFilter(ctx);
+        const resolvedConflictMode = conflictMode || conflictStrategy || 'skip_covered';
+        return previewBaiBaiImport(ctx, graph, {
+            conflictStrategy: resolvedConflictMode,
+            includeVars: Boolean(includeVars),
+            api,
+            protagonistName: protagonistProfile.name,
+            isFilteredCardTitle
+        });
+    },
+    async runBaiBaiImport({ conflictMode = 'skip_covered', conflictStrategy, includeVars = false, api } = {}) {
+        if (backfillJob) throw Error('请等待当前记忆提取完成');
+        const chatId = currentChatId();
+        if (!chatId || chatId !== activeGraphChatId) throw Error('请先打开聊天');
+        const resolvedConflictMode = conflictMode || conflictStrategy || 'skip_covered';
+        const res = await enqueueGraphWrite(chatId, async () => {
+            if (backfillJob) throw Error('请等待当前记忆提取完成');
+            await ensureChatGraphSynced(chatId);
+            const ctx = getContext();
+            const protagonistProfile = resolveProtagonistProfile(ctx, ctx?.chat);
+            const isFilteredCardTitle = buildCardTitleFilter(ctx);
+            const imported = await importBaiBaiToGraph(ctx, graph, {
+                conflictStrategy: resolvedConflictMode,
+                includeVars: Boolean(includeVars),
+                api,
+                protagonistName: protagonistProfile.name,
+                isFilteredCardTitle,
+                skipEmbedding: true
+            });
+            await persistCurrentGraph(chatId);
+            return {
+                ...imported,
+                vectorApiEnabled: Boolean(embedder?.enabled)
+            };
+        });
+        if (!res) throw Error('当前聊天已切换，导入已取消');
+        renderStatusBar();
+        updateStatus();
+        return res;
     },
     async clearGraph() {
         if (backfillJob) throw Error('回填期间不能清空图谱');

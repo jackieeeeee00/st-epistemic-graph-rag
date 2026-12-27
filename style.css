@@ -4176,3 +4176,42 @@ button.eg-knower-tag:hover,
     padding: 8px;
   }
 }
+
+/* 柏宝书（ST-BaiBai-Book）在线只读导入 */
+.eg-baibai-options {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 10px;
+  min-width: 0;
+}
+
+.eg-baibai-radio,
+.eg-baibai-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--eg-border, rgba(148, 163, 184, 0.2));
+  background: rgba(255, 255, 255, 0.03);
+  font-size: 12.5px;
+  line-height: 1.45;
+  cursor: pointer;
+  min-width: 0;
+  box-sizing: border-box;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.eg-baibai-check {
+  margin-top: 8px;
+  border-style: dashed;
+}
+
+.eg-baibai-radio input[type="radio"],
+.eg-baibai-check input[type="checkbox"] {
+  margin-top: 2px;
+  flex: 0 0 auto;
+  accent-color: var(--eg-acc);
+}

@@ -620,6 +620,24 @@ export class LongTermEpistemicGraph {
         this.consolidationAttempts = new Map();
     }
 
+    clear() {
+        this.npcs.clear();
+        this.archivedNpcs.clear();
+        this.entities.clear();
+        this.events.clear();
+        this.facts.clear();
+        this.knowledgeEdges.clear();
+        this.messagePresence.clear();
+        this.coveredFloors.clear();
+        this.factSeq = 0;
+        this.swipeBranches.clear();
+        this.timeAnchor = null;
+        this.statusOverrides.clear();
+        this.relationOverrides.clear();
+        this.consolidationCooldownKeys?.clear();
+        this.consolidationAttempts?.clear();
+    }
+
     nextShortId() {
         return 'f' + (++this.factSeq);
     }
