@@ -53,7 +53,8 @@ import {
     classifyShujukuSheet,
     buildShujukuImportPreview,
     applyShujukuDirectImport,
-    buildShujukuAiBatches
+    buildShujukuAiBatches,
+    inferLatestFloorPresenceFromChat
 } from './shujuku_import.js';
 import {
     detectBaiBaiBookSource,
@@ -3710,6 +3711,35 @@ const wandActions = {
             return res;
         });
     },
+    async inferPresenceFromLatestFloor() {
+        const chatId = currentChatId();
+        if (!chatId || chatId !== activeGraphChatId || backfillJob) {
+            return { ok: false, reason: backfillJob ? 'backfill_running' : 'invalid_chat' };
+        }
+        const ctx = getContext();
+        return enqueueGraphWrite(chatId, async () => {
+            if (!chatId || chatId !== activeGraphChatId || backfillJob) {
+                return { ok: false, reason: backfillJob ? 'backfill_running' : 'invalid_chat' };
+            }
+            const inferred = inferLatestFloorPresenceFromChat(ctx?.chat, graph);
+            if (!inferred?.ok) return inferred;
+            const baseMaxFloor = typeof graph._getMaxPresenceOrEventFloor === 'function'
+                ? graph._getMaxPresenceOrEventFloor()
+                : 0;
+            const targetFloor = Math.max(inferred.floor, baseMaxFloor);
+            graph.messagePresence.set(targetFloor, new Set(inferred.presentNpcIds));
+            await persistCurrentGraph(chatId);
+            if (mounted && currentChatId() === chatId) {
+                renderStatusBar();
+                updateStatus();
+            }
+            return {
+                ok: true,
+                floor: targetFloor,
+                presentNpcIds: [...inferred.presentNpcIds]
+            };
+        });
+    },
     async setStatusBarEnabled(enabled) {
         const nextEnabled = Boolean(enabled);
         await wandActions.saveConfig({ statusBarEnabled: nextEnabled });
@@ -3976,7 +4006,7 @@ const wandActions = {
             warnings: [...(extracted.warnings || []), ...(preview.warnings || [])]
         };
     },
-    async runShujukuImport({ source = 'online', rawJson = '', isolationKey, selectedSheetKeys = null, mode = 'direct', knowerMode = 'mentioned', syncPresence = false } = {}, onProgress = null) {
+    async runShujukuImport({ source = 'online', rawJson = '', isolationKey, selectedSheetKeys = null, mode = 'direct', knowerMode = 'mentioned', presenceMode = undefined, syncPresence = undefined } = {}, onProgress = null) {
         if (backfillJob) throw Error('回填期间不能导入龙血数据库');
         const chatId = currentChatId();
         if (!chatId || chatId !== activeGraphChatId) throw Error('请先打开聊天');
@@ -3999,6 +4029,9 @@ const wandActions = {
         const tableData = extracted.data;
         const protagonistProfile = resolveProtagonistProfile(ctx, ctx?.chat);
         const currentFloor = Math.max(0, (Array.isArray(ctx?.chat) ? ctx.chat.length : 1) - 1);
+        const effectivePresenceMode = (presenceMode === 'auto_latest' || presenceMode === 'all_absent' || presenceMode === 'table_flag')
+            ? presenceMode
+            : (typeof syncPresence === 'boolean' ? (syncPresence ? 'table_flag' : 'all_absent') : 'auto_latest');
 
         if (mode === 'direct') {
             onProgress?.({ stage: 'direct', current: 1, total: 1, message: '正在执行 0 Token 极速直导…' });
@@ -4008,7 +4041,9 @@ const wandActions = {
                     knowerMode,
                     protagonistName: protagonistProfile.name,
                     currentFloor,
-                    syncPresence: Boolean(syncPresence)
+                    presenceMode: effectivePresenceMode,
+                    rawChat: ctx?.chat,
+                    syncPresence: typeof syncPresence === 'boolean' ? syncPresence : effectivePresenceMode === 'table_flag'
                 });
                 await persistCurrentGraph(chatId);
                 return res;
@@ -4037,7 +4072,9 @@ const wandActions = {
                 knowerMode,
                 protagonistName: protagonistProfile.name,
                 currentFloor,
-                syncPresence: Boolean(syncPresence)
+                presenceMode: effectivePresenceMode,
+                rawChat: ctx?.chat,
+                syncPresence: typeof syncPresence === 'boolean' ? syncPresence : effectivePresenceMode === 'table_flag'
             });
             await persistCurrentGraph(chatId);
             return res;

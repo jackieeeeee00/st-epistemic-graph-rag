@@ -778,6 +778,7 @@ function parseHtmlFragment(html) {
     };
 
     let mockPresentIds = ['Eileen'];
+    let inferCalls = 0;
     const actions = {
         getState: () => state,
         inspectAllFacts: () => ({ items: manyFacts }),
@@ -799,6 +800,11 @@ function parseHtmlFragment(html) {
         async clearAllPresence() {
             mockPresentIds = [];
             return { ok: true, clearedCount: 1 };
+        },
+        async inferPresenceFromLatestFloor() {
+            inferCalls++;
+            mockPresentIds = ['Eileen'];
+            return { ok: true, floor: 5, presentNpcIds: ['Eileen'] };
         },
         onPanelStateChange() {}
     };
@@ -850,12 +856,23 @@ function parseHtmlFragment(html) {
     const loadedCards = panel.querySelectorAll('.eg-memory-card').length;
     assert.equal(loadedCards, 65, `.eg-memory-workbench 触底滚动后应追载至全部 65 张卡片，实际=${loadedCards}`);
 
-    // 4c. 全员状态速览「全员设为离场」按钮与单角色卡「在场/离场」一键切换按钮
+    // 4c. 全员状态速览「全员设为离场」按钮、「按最新楼层识别在场」按钮与单角色卡「在场/离场」一键切换按钮
     const clearAllBtn = panel.querySelector('[data-action="clearAllPresence"]');
     assert.ok(clearAllBtn, '存在在场角色时全员状态速览应渲染「全员设为离场」按钮');
+    assert.ok(panel.querySelector('[data-action="inferPresenceFromLatest"]'), '全员状态速览应渲染「按最新楼层识别在场」按钮');
     await panel.dispatch('click', clearAllBtn);
     assert.deepEqual(mockPresentIds, [], '点击「全员设为离场」后应清空在场名单');
     assert.equal(panel.querySelector('[data-action="clearAllPresence"]'), null, '全员离场后应隐藏「全员设为离场」按钮');
+
+    const inferBtn = panel.querySelector('[data-action="inferPresenceFromLatest"]');
+    assert.ok(inferBtn, '即使当前 0 人在场，仍必须显示「按最新楼层识别在场」按钮');
+    await panel.dispatch('click', inferBtn);
+    assert.equal(inferCalls, 1, '点击「按最新楼层识别在场」应调用一次 inferPresenceFromLatestFloor');
+    assert.deepEqual(mockPresentIds, ['Eileen'], '点击「按最新楼层识别在场」后应自动恢复在场名单');
+    const clearAllBtnAgain = panel.querySelector('[data-action="clearAllPresence"]');
+    assert.ok(clearAllBtnAgain, '识别出在场角色后应重新显示「全员设为离场」按钮');
+    await panel.dispatch('click', clearAllBtnAgain);
+    assert.deepEqual(mockPresentIds, []);
 
     assert.equal(sandbox.openMemoryCenter('memories', { npcId: 'Eileen' }), true);
     const toggleBtn = panel.querySelector('[data-action="toggleNpcPresence"]');

@@ -13,7 +13,8 @@ import {
     classifyShujukuSheet,
     buildShujukuImportPreview,
     applyShujukuDirectImport,
-    buildShujukuAiBatches
+    buildShujukuAiBatches,
+    inferLatestFloorPresenceFromChat
 } from '../shujuku_import.js';
 import { EmbeddingService } from '../embedding_service.js';
 import { LongTermEpistemicGraph } from '../long_term_graph_rag.js';
@@ -546,6 +547,17 @@ async function testAiBatchesAndIndexIntegration() {
     assert.equal(graphInstance.knowledgeEdges.get('苏晚')?.has(secretFactId), true);
     assert.equal(graphInstance.knowledgeEdges.get('赵铁柱')?.has(secretFactId), false);
 
+    // 5. wandActions.inferPresenceFromLatestFloor
+    context.chat.push({
+        is_user: false,
+        is_system: false,
+        mes: '<thinking>赵铁柱还在睡</thinking>\n苏晚推开酒馆大门，对林东点了点头。'
+    });
+    const inferActionRes = await capturedActions.inferPresenceFromLatestFloor();
+    assert.equal(inferActionRes.ok, true);
+    assert.deepEqual(Array.from(inferActionRes.presentNpcIds || []), ['苏晚'], 'inferPresenceFromLatestFloor 应忽略 thinking 并只识别苏晚');
+    assert.deepEqual(Array.from(graphInstance.getEffectiveStatusSnapshot().presentNpcIds || []), ['苏晚']);
+
     console.log('[PASS] 模式 2 AI 补全知情边界、状态栏同步与 importGraphFile 识别全部通过');
 }
 
@@ -873,7 +885,9 @@ async function testMemoryPanelShujukuUi() {
                 npcsUpdated: 2,
                 factsImported: 3,
                 factsSkippedDuplicate: 0,
-                relationsUpserted: 2
+                relationsUpserted: 2,
+                presenceMode: opts?.presenceMode || 'auto_latest',
+                inferredPresentNpcIds: opts?.presenceMode === 'auto_latest' ? ['艾琳', '酒馆老板'] : []
             };
         },
         importGraphFile: async text => {
@@ -889,7 +903,7 @@ async function testMemoryPanelShujukuUi() {
 
     const panel = docStub.getElementById('eg-memory-panel');
     assert.ok(panel, '记忆中心面板应已渲染');
-    assert.ok(panel.innerHTML.includes('v0.9.0-dev.4'), '顶栏版本号应为 v0.9.0-dev.4');
+    assert.ok(panel.innerHTML.includes('v0.9.0-dev.5'), '顶栏版本号应为 v0.9.0-dev.5');
     const backfillTab = panel.querySelector('[data-tabpanel="backfill"]');
     const settingsTab = panel.querySelector('[data-tabpanel="settings"]');
     assert.ok(backfillTab?.querySelector('.eg-shujuku-card'), '提取与整理页签应直接包含龙血数据库导入卡片');
@@ -923,9 +937,9 @@ async function testMemoryPanelShujukuUi() {
     knowerSelect.value = 'all_npcs';
     await panel.dispatchEvent({ type: 'change', target: knowerSelect })[0];
 
-    const syncPresenceCheck = panel.querySelector('[data-wb="shujukuSyncPresence"]');
-    assert.ok(syncPresenceCheck, '预览区应渲染同步在场状态复选框');
-    assert.equal(syncPresenceCheck.checked, false, '同步在场状态复选框默认必须不勾选');
+    const presenceSelect = panel.querySelector('[data-wb="shujukuPresenceMode"]');
+    assert.ok(presenceSelect, '预览区应渲染在场角色识别 3 选 1 下拉框');
+    assert.equal(presenceSelect.value, 'auto_latest', '在场角色识别默认必须为 auto_latest');
 
     // 取消勾选最后一张表，点击确认导入
     checks[7].checked = false;
@@ -935,9 +949,11 @@ async function testMemoryPanelShujukuUi() {
     assert.equal(runCalls.length, 1, '应触发一次 runShujukuImport');
     assert.equal(runCalls[0].mode, 'direct');
     assert.equal(runCalls[0].knowerMode, 'all_npcs');
-    assert.equal(runCalls[0].syncPresence, false, '默认未勾选时 syncPresence 必须为 false');
+    assert.equal(runCalls[0].presenceMode, 'auto_latest', '默认应传 presenceMode: auto_latest');
     assert.equal(runCalls[0].selectedSheetKeys.length, 7, '取消勾选 1 张表后应只传 7 张');
-    assert.ok(panel.querySelector('[data-wb="shujukuResultBox"]').textContent.includes('新增角色 2'), '完成后应展示结果回执');
+    const resultText = panel.querySelector('[data-wb="shujukuResultBox"]').textContent;
+    assert.ok(resultText.includes('新增角色 2'), '完成后应展示结果回执');
+    assert.ok(resultText.includes('已自动从最新楼层识别 2 位在场角色：艾琳、酒馆老板'), '完成后应展示识别出的在场角色名');
 
     // 关闭预览后测试原有 importFileInput 智能分流
     await panel.dispatchEvent({ type: 'click', target: panel.querySelector('[data-action="shujukuClosePreview"]') })[0];
@@ -1073,7 +1089,67 @@ async function testLiveBugRegressions() {
     assert.equal(cleared.ok, true);
     assert.deepEqual(gSync.getEffectiveStatusSnapshot().presentNpcIds, [], 'clearCurrentPresence 后不得回退捞出 0 楼旧在场角色');
 
-    console.log('[PASS] v0.9.0-dev.4 真机 Bug 回归与手动在场切换断言全部通过');
+    // 6 位角色导入 + 最新楼层正文自动识别在场人物（含 presenceMode 3 选 1 回归）
+    const sixNpcTable = {
+        sheet_2: {
+            uid: 'sheet_six_npcs',
+            name: '重要角色表',
+            content: [
+                ['row_id', '姓名', '位置', '当前状态', '是否离场'],
+                ['1', '艾琳', '酒馆', '擦拭短剑', '否'],
+                ['2', '酒馆老板', '酒馆', '擦杯子', ''],
+                ['3', '老船长', '码头', '出海', '是'],
+                ['4', '苏晚', '安全屋', '待命', '否'],
+                ['5', '顾沉', '档案馆', '查资料', ''],
+                ['6', '白芷', '药铺', '配药', '']
+            ]
+        }
+    };
+    const mockChat = [
+        { is_user: true, is_system: false, mes: '我走进了老港酒馆。' },
+        {
+            is_user: false,
+            is_system: false,
+            mes: '<thinking>苏晚和顾沉此时都在各自据点，不在酒馆。</thinking>\n艾琳靠在吧台边，低声说道：“老船长昨天已经提前离港了。”酒馆老板擦了擦玻璃杯，朝你点点头。\n<StatusPlaceHolderImpl/>'
+        },
+        {
+            is_user: false,
+            is_system: false,
+            extra: { epistemic_graph_ooc: true },
+            mes: 'OOC 调试楼层：白芷和苏晚都在场。'
+        }
+    ];
+
+    const gAuto = new LongTermEpistemicGraph({ chatId: 'auto-latest-6' });
+    const autoRes = await applyShujukuDirectImport(gAuto, sixNpcTable, {
+        currentFloor: 2,
+        rawChat: mockChat,
+        presenceMode: 'auto_latest'
+    });
+    assert.equal(autoRes.presenceMode, 'auto_latest');
+    assert.deepEqual(autoRes.inferredPresentNpcIds, ['艾琳', '酒馆老板'], 'auto_latest 应精准只将 艾琳 与 酒馆老板 标为在场（老船长已离场排除，苏晚/顾沉在 thinking 中排除，OOC 楼排除）');
+    assert.deepEqual(gAuto.getEffectiveStatusSnapshot().presentNpcIds, ['艾琳', '酒馆老板']);
+
+    const gAllAbsent = new LongTermEpistemicGraph({ chatId: 'all-absent-6' });
+    const absentRes = await applyShujukuDirectImport(gAllAbsent, sixNpcTable, {
+        currentFloor: 2,
+        rawChat: mockChat,
+        presenceMode: 'all_absent'
+    });
+    assert.equal(absentRes.presenceMode, 'all_absent');
+    assert.deepEqual(absentRes.inferredPresentNpcIds, []);
+    assert.deepEqual(gAllAbsent.getEffectiveStatusSnapshot().presentNpcIds, [], 'all_absent 模式下全部角色必须保持离场');
+
+    const gTableFlag = new LongTermEpistemicGraph({ chatId: 'table-flag-6' });
+    const tableRes = await applyShujukuDirectImport(gTableFlag, sixNpcTable, {
+        currentFloor: 2,
+        rawChat: mockChat,
+        presenceMode: 'table_flag'
+    });
+    assert.equal(tableRes.presenceMode, 'table_flag');
+    assert.deepEqual(gTableFlag.getEffectiveStatusSnapshot().presentNpcIds.sort(), ['艾琳', '苏晚'].sort(), 'table_flag 模式应仅按表格 是否离场=否 同步');
+
+    console.log('[PASS] v0.9.0-dev.5 龙血导入与最新楼层在场识别回归断言全部通过');
 }
 
 async function main() {
