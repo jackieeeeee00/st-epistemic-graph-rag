@@ -677,7 +677,7 @@ function panelHtml(state = {}) {
     const pluginHiddenCount = Number(inspector.pluginHiddenCount) || 0;
     const timelineLabel = inspector.timeAnchor?.currentLabel ? ` · 时间轴：${escapeHtml(inspector.timeAnchor.currentLabel)}` : '';
     const chatLabel = inspector.chatId || state.chatName || (state.hasChat ? '当前聊天' : '未打开聊天');
-    const version = "v0.9.0-dev.2";
+    const version = "v0.9.0-dev.3";
     const snapRelCount = typeof actions?.getStatusSnapshot === 'function'
         ? (actions.getStatusSnapshot()?.relations?.length || 0)
         : 0;
@@ -1041,13 +1041,105 @@ function backfillTabHtml(state = {}) {
           <button class="eg-btn eg-btn-ghost" data-action="reindex" type="button" ${!state.hasChat || state.running ? 'disabled' : ''}>为旧记忆补齐向量</button>
         </div>
 
-        <div class="eg-panel-card eg-card eg-shujuku-shortcut">
-          <div>
-            <strong>🐉 从龙血玄黄数据库导入</strong>
-            <div class="eg-toggle-sub">支持在线 API 实时读取、聊天遗留快照捞取与导出 JSON 载入</div>
+        ${(() => {
+            const detected = actions?.detectShujukuSources?.() || {};
+            const online = Boolean(detected.onlineAvailable);
+            return `
+        <div class="eg-panel-card eg-card eg-shujuku-card">
+          <h3>
+            <span>🐉 从龙血玄黄·数据库（shujuku）导入</span>
+            <span class="eg-badge ${online ? 'eg-badge-ep' : 'eg-badge-mono'}" data-wb="shujukuSourceBadge">${online ? '🟢 检测到在线 API' : '支持 JSON / 离线快照'}</span>
+          </h3>
+          <div class="eg-toggle-sub">将龙血数据库中的时间地点、主角档案、人物状态、关系与纪要/任务迁移到哈罗三层记忆库（支持 0 Token 极速直导与 AI 补全知情边界）。</div>
+          <div class="eg-shujuku-actions">
+            <button class="eg-btn eg-btn-accent-soft" type="button" data-action="shujukuLoadOnline">⚡ 实时读取龙血数据库</button>
+            <button class="eg-btn eg-btn-ghost" type="button" data-action="shujukuLoadChat">💬 从当前聊天捞取遗留快照</button>
+            <button class="eg-btn eg-btn-ghost" type="button" data-action="shujukuLoadJsonFile">📂 上传龙血导出 JSON</button>
+            <input type="file" accept=".json" data-wb="shujukuFileInput" hidden>
           </div>
-          <button class="eg-btn eg-btn-ghost" type="button" data-action="gotoShujukuImport">🐉 从龙血数据库导入 →</button>
-        </div>
+
+          <div class="eg-shujuku-preview" data-wb="shujukuPreviewBox" hidden>
+            <div class="eg-shujuku-summary" data-wb="shujukuSummary"></div>
+            <div class="eg-field" data-wb="shujukuIsolationWrap" hidden>
+              <span>数据隔离标签</span>
+              <select class="eg-text-pole" data-wb="shujukuIsolationSelect"></select>
+            </div>
+            <div class="eg-shujuku-warn" data-wb="shujukuWarnings" hidden></div>
+            <div class="eg-shujuku-sheet-head">
+              <span>待导入表勾选清单</span>
+              <span style="display:flex;gap:6px;flex-wrap:wrap;">
+                <button class="eg-btn eg-btn-ghost" type="button" data-action="shujukuSelectAll">全选</button>
+                <button class="eg-btn eg-btn-ghost" type="button" data-action="shujukuSelectNone">取消全选</button>
+              </span>
+            </div>
+            <div class="eg-shujuku-sheet-list" data-wb="shujukuSheetList"></div>
+            <div class="eg-field">
+              <span>导入模式</span>
+              <select class="eg-text-pole" data-wb="shujukuModeSelect">
+                <option value="direct">⚡ 极速直导（0 Token，秒级落盘）</option>
+                <option value="ai">🧠 AI 智能补知情边界（走现有整理 API，自动拆秘密/在场/关系）</option>
+              </select>
+            </div>
+            <div class="eg-field" data-wb="shujukuKnowerWrap">
+              <span>知情者分配策略</span>
+              <select class="eg-text-pole" data-wb="shujukuKnowerMode">
+                <option value="mentioned">按行内提及角色自动分配（推荐）</option>
+                <option value="all_npcs">全部现有角色均已知</option>
+                <option value="narrator">仅主角与旁白背景</option>
+              </select>
+            </div>
+            <div class="eg-hint-text" data-wb="shujukuProgress" hidden></div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button class="eg-btn eg-btn-accent" type="button" data-action="shujukuRunImport">确认导入到哈罗</button>
+              <button class="eg-btn eg-btn-ghost" type="button" data-action="shujukuClosePreview">取消预览</button>
+            </div>
+          </div>
+
+          <div class="eg-shujuku-result" data-wb="shujukuResultBox" hidden></div>
+        </div>`;
+        })()}
+
+        ${(() => {
+            const baibaiDetected = actions?.detectBaiBaiImport?.() || {};
+            const baibaiBadge = formatBaiBaiSourceBadge(baibaiDetected);
+            const conflictMode = baibaiDraft.conflictMode || 'skip_covered';
+            const includeVars = Boolean(baibaiDraft.includeVars);
+            return `
+        <div class="eg-panel-card eg-card eg-shujuku-card eg-baibai-card">
+          <h3>
+            <span>📖 从柏宝书导入（当前聊天在线读取）</span>
+            <span class="eg-badge ${baibaiBadge.active ? 'eg-badge-ep' : 'eg-badge-mono'}" data-wb="baibaiSourceBadge">${escapeHtml(baibaiBadge.text)}</span>
+          </h3>
+          <div class="eg-toggle-sub">仅在线读取当前聊天有效叶子（不导入 L1/L2 压缩总结，跳过番外楼与串页旧叶子）。</div>
+          <div class="eg-baibai-options">
+            <label class="eg-baibai-radio">
+              <input type="radio" name="eg-baibai-conflict" value="skip_covered" ${conflictMode === 'skip_covered' ? 'checked' : ''}>
+              <span>仅补空白楼层（推荐）</span>
+            </label>
+            <label class="eg-baibai-radio">
+              <input type="radio" name="eg-baibai-conflict" value="overwrite_baibai" ${conflictMode === 'overwrite_baibai' ? 'checked' : ''}>
+              <span>覆盖此前柏宝书导入（保留哈罗已有记忆与手改状态）</span>
+            </label>
+            <label class="eg-baibai-radio">
+              <input type="radio" name="eg-baibai-conflict" value="replace_all" ${conflictMode === 'replace_all' ? 'checked' : ''}>
+              <span>清空本聊图谱后重导</span>
+            </label>
+          </div>
+          <label class="eg-baibai-check" for="eg_baibai_include_vars">
+            <input type="checkbox" id="eg_baibai_include_vars" ${includeVars ? 'checked' : ''}>
+            <span>附带导入自定义变量终态摘要（仅背景，不生成知情边）</span>
+          </label>
+          <div class="eg-shujuku-actions">
+            <button class="eg-btn eg-btn-ghost" type="button" data-action="previewBaiBaiImport">🔍 扫描预览</button>
+            <button class="eg-btn eg-btn-accent" type="button" data-action="runBaiBaiImport">确认导入当前聊天</button>
+          </div>
+          <div class="eg-shujuku-preview" data-wb="baibaiPreviewBox" hidden>
+            <div class="eg-shujuku-summary" data-wb="baibaiPreviewSummary"></div>
+            <div class="eg-shujuku-warn" data-wb="baibaiPreviewWarnings" hidden></div>
+          </div>
+          <div class="eg-shujuku-result" data-wb="baibaiResultBox" hidden></div>
+        </div>`;
+        })()}
       </div>
     </div>`;
 }
@@ -1151,106 +1243,6 @@ function settingsTabHtml(state = {}) {
             </div>
           </div>
         </div>
-
-        ${(() => {
-            const detected = actions?.detectShujukuSources?.() || {};
-            const online = Boolean(detected.onlineAvailable);
-            return `
-        <div class="eg-panel-card eg-card eg-shujuku-card">
-          <h3>
-            <span>🐉 从龙血玄黄·数据库（shujuku）导入</span>
-            <span class="eg-badge ${online ? 'eg-badge-ep' : 'eg-badge-mono'}" data-wb="shujukuSourceBadge">${online ? '🟢 检测到在线 API' : '支持 JSON / 离线快照'}</span>
-          </h3>
-          <div class="eg-toggle-sub">将龙血数据库中的时间地点、主角档案、人物状态、关系与纪要/任务迁移到哈罗三层记忆库（支持 0 Token 极速直导与 AI 补全知情边界）。</div>
-          <div class="eg-shujuku-actions">
-            <button class="eg-btn eg-btn-accent-soft" type="button" data-action="shujukuLoadOnline">⚡ 实时读取龙血数据库</button>
-            <button class="eg-btn eg-btn-ghost" type="button" data-action="shujukuLoadChat">💬 从当前聊天捞取遗留快照</button>
-            <button class="eg-btn eg-btn-ghost" type="button" data-action="shujukuLoadJsonFile">📂 上传龙血导出 JSON</button>
-            <input type="file" accept=".json" data-wb="shujukuFileInput" hidden>
-          </div>
-
-          <div class="eg-shujuku-preview" data-wb="shujukuPreviewBox" hidden>
-            <div class="eg-shujuku-summary" data-wb="shujukuSummary"></div>
-            <div class="eg-field" data-wb="shujukuIsolationWrap" hidden>
-              <span>数据隔离标签</span>
-              <select class="eg-text-pole" data-wb="shujukuIsolationSelect"></select>
-            </div>
-            <div class="eg-shujuku-warn" data-wb="shujukuWarnings" hidden></div>
-            <div class="eg-shujuku-sheet-head">
-              <span>待导入表勾选清单</span>
-              <span style="display:flex;gap:6px;flex-wrap:wrap;">
-                <button class="eg-btn eg-btn-ghost" type="button" data-action="shujukuSelectAll">全选</button>
-                <button class="eg-btn eg-btn-ghost" type="button" data-action="shujukuSelectNone">取消全选</button>
-              </span>
-            </div>
-            <div class="eg-shujuku-sheet-list" data-wb="shujukuSheetList"></div>
-            <div class="eg-field">
-              <span>导入模式</span>
-              <select class="eg-text-pole" data-wb="shujukuModeSelect">
-                <option value="direct">⚡ 极速直导（0 Token，秒级落盘）</option>
-                <option value="ai">🧠 AI 智能补知情边界（走现有整理 API，自动拆秘密/在场/关系）</option>
-              </select>
-            </div>
-            <div class="eg-field" data-wb="shujukuKnowerWrap">
-              <span>知情者分配策略</span>
-              <select class="eg-text-pole" data-wb="shujukuKnowerMode">
-                <option value="mentioned">按行内提及角色自动分配（推荐）</option>
-                <option value="all_npcs">全部现有角色均已知</option>
-                <option value="narrator">仅主角与旁白背景</option>
-              </select>
-            </div>
-            <div class="eg-hint-text" data-wb="shujukuProgress" hidden></div>
-            <div style="display:flex;gap:8px;flex-wrap:wrap;">
-              <button class="eg-btn eg-btn-accent" type="button" data-action="shujukuRunImport">确认导入到哈罗</button>
-              <button class="eg-btn eg-btn-ghost" type="button" data-action="shujukuClosePreview">取消预览</button>
-            </div>
-          </div>
-
-          <div class="eg-shujuku-result" data-wb="shujukuResultBox" hidden></div>
-        </div>`;
-        })()}
-
-        ${(() => {
-            const baibaiDetected = actions?.detectBaiBaiImport?.() || {};
-            const baibaiBadge = formatBaiBaiSourceBadge(baibaiDetected);
-            const conflictMode = baibaiDraft.conflictMode || 'skip_covered';
-            const includeVars = Boolean(baibaiDraft.includeVars);
-            return `
-        <div class="eg-panel-card eg-card eg-shujuku-card eg-baibai-card">
-          <h3>
-            <span>📖 从柏宝书导入（当前聊天在线读取）</span>
-            <span class="eg-badge ${baibaiBadge.active ? 'eg-badge-ep' : 'eg-badge-mono'}" data-wb="baibaiSourceBadge">${escapeHtml(baibaiBadge.text)}</span>
-          </h3>
-          <div class="eg-toggle-sub">仅在线读取当前聊天有效叶子（不导入 L1/L2 压缩总结，跳过番外楼与串页旧叶子）。</div>
-          <div class="eg-baibai-options">
-            <label class="eg-baibai-radio">
-              <input type="radio" name="eg-baibai-conflict" value="skip_covered" ${conflictMode === 'skip_covered' ? 'checked' : ''}>
-              <span>仅补空白楼层（推荐）</span>
-            </label>
-            <label class="eg-baibai-radio">
-              <input type="radio" name="eg-baibai-conflict" value="overwrite_baibai" ${conflictMode === 'overwrite_baibai' ? 'checked' : ''}>
-              <span>覆盖此前柏宝书导入（保留哈罗已有记忆与手改状态）</span>
-            </label>
-            <label class="eg-baibai-radio">
-              <input type="radio" name="eg-baibai-conflict" value="replace_all" ${conflictMode === 'replace_all' ? 'checked' : ''}>
-              <span>清空本聊图谱后重导</span>
-            </label>
-          </div>
-          <label class="eg-baibai-check" for="eg_baibai_include_vars">
-            <input type="checkbox" id="eg_baibai_include_vars" ${includeVars ? 'checked' : ''}>
-            <span>附带导入自定义变量终态摘要（仅背景，不生成知情边）</span>
-          </label>
-          <div class="eg-shujuku-actions">
-            <button class="eg-btn eg-btn-ghost" type="button" data-action="previewBaiBaiImport">🔍 扫描预览</button>
-            <button class="eg-btn eg-btn-accent" type="button" data-action="runBaiBaiImport">确认导入当前聊天</button>
-          </div>
-          <div class="eg-shujuku-preview" data-wb="baibaiPreviewBox" hidden>
-            <div class="eg-shujuku-summary" data-wb="baibaiPreviewSummary"></div>
-            <div class="eg-shujuku-warn" data-wb="baibaiPreviewWarnings" hidden></div>
-          </div>
-          <div class="eg-shujuku-result" data-wb="baibaiResultBox" hidden></div>
-        </div>`;
-        })()}
       </div>
     </div>`;
 }
@@ -3756,7 +3748,7 @@ async function handleClick(event) {
             root()?.querySelector('[data-wb="importFileInput"]')?.click();
             return;
         } else if (action === 'gotoShujukuImport') {
-            switchTab('settings');
+            switchTab('backfill');
             const card = root()?.querySelector('.eg-shujuku-card');
             card?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
             return;
@@ -4040,8 +4032,10 @@ function bindPanel() {
                 const text = await file.text();
                 const res = await actions.importGraphFile(text);
                 if (res && res.ok === false && res.isShujukuFormat) {
+                    switchTab('backfill');
                     loadShujukuPreviewIntoPanel({ source: 'json', rawJson: text });
-                    setNotice('检测到这是龙血数据库导出的 JSON，已自动载入下方预览，勾选需要导入的表即可！', 'ok');
+                    root()?.querySelector('.eg-shujuku-card')?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+                    setNotice('检测到这是龙血数据库导出的 JSON，已自动切换至「提取与整理」并载入预览，勾选需要导入的表即可！', 'ok');
                     refreshMemoryPanel();
                     return;
                 }
