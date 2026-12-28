@@ -58,7 +58,7 @@ let shujukuDraft = {
     selectedKeys: new Set(),
     mode: 'direct',
     knowerMode: 'mentioned',
-    syncPresence: false,
+    presenceMode: 'auto_latest',
     running: false,
     progressText: '',
     resultText: '',
@@ -214,8 +214,8 @@ function renderShujukuPreview(panel) {
     if (knowerWrap) knowerWrap.hidden = shujukuDraft.mode !== 'direct';
     const knowerSelect = box.querySelector?.('[data-wb="shujukuKnowerMode"]');
     if (knowerSelect) knowerSelect.value = shujukuDraft.knowerMode;
-    const syncPresenceEl = box.querySelector?.('[data-wb="shujukuSyncPresence"]');
-    if (syncPresenceEl) syncPresenceEl.checked = Boolean(shujukuDraft.syncPresence);
+    const presenceSelect = box.querySelector?.('[data-wb="shujukuPresenceMode"]');
+    if (presenceSelect) presenceSelect.value = shujukuDraft.presenceMode || 'auto_latest';
 
     const runBtn = box.querySelector?.('[data-action="shujukuRunImport"]');
     if (runBtn) {
@@ -246,7 +246,7 @@ function loadShujukuPreviewIntoPanel({ source, rawJson = '', isolationKey = '' }
     shujukuDraft.isolationKey = res.isolationKey || isolationKey || '';
     shujukuDraft.preview = res;
     shujukuDraft.selectedKeys = new Set((res.sheets || []).map(s => String(s.key)));
-    shujukuDraft.syncPresence = false;
+    shujukuDraft.presenceMode = 'auto_latest';
     shujukuDraft.progressText = '';
     shujukuDraft.resultText = '';
     shujukuDraft.resultError = false;
@@ -681,7 +681,7 @@ function panelHtml(state = {}) {
     const pluginHiddenCount = Number(inspector.pluginHiddenCount) || 0;
     const timelineLabel = inspector.timeAnchor?.currentLabel ? ` · 时间轴：${escapeHtml(inspector.timeAnchor.currentLabel)}` : '';
     const chatLabel = inspector.chatId || state.chatName || (state.hasChat ? '当前聊天' : '未打开聊天');
-    const version = "v0.9.0-dev.4";
+    const version = "v0.9.0-dev.5";
     const snapRelCount = typeof actions?.getStatusSnapshot === 'function'
         ? (actions.getStatusSnapshot()?.relations?.length || 0)
         : 0;
@@ -1092,7 +1092,14 @@ function backfillTabHtml(state = {}) {
                 <option value="narrator">仅主角与旁白背景</option>
               </select>
             </div>
-            <label class="eg-baibai-checkbox"><input type="checkbox" data-wb="shujukuSyncPresence"> <span>同步表格「是否离场=否」为当前在场（默认关闭，防止全部历史角色同时标为在场）</span></label>
+            <div class="eg-field">
+              <span>在场角色识别</span>
+              <select class="eg-text-pole" data-wb="shujukuPresenceMode">
+                <option value="auto_latest">🎯 自动从最新楼层正文识别在场人物（推荐）</option>
+                <option value="all_absent">⚪ 全部先设为离场（等下轮对话自动更新）</option>
+                <option value="table_flag">📋 仅按表格「是否离场=否」同步</option>
+              </select>
+            </div>
             <div class="eg-hint-text" data-wb="shujukuProgress" hidden></div>
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
               <button class="eg-btn eg-btn-accent" type="button" data-action="shujukuRunImport">确认导入到哈罗</button>
@@ -1621,13 +1628,12 @@ function renderProfileCardHtml({ isAllView, isProtagonistView, selectedNpcId, cu
               </div>
             </div>
             ${!panelAllStatusCollapsed ? `
-              ${(snap?.storyTime || snap?.location || presentSet.size > 0) ? `
-                <div class="eg-profile-title-wrap">
-                  ${snap?.storyTime ? `<span class="eg-tag">🕒 ${escapeHtml(snap.storyTime)}</span>` : ''}
-                  ${snap?.location ? `<span class="eg-tag">📍 ${escapeHtml(snap.location)}</span>` : ''}
-                  ${presentSet.size > 0 ? `<button type="button" class="eg-btn eg-btn-ghost eg-btn-sm" data-action="clearAllPresence" title="将当前所有角色设为离场，之后可按需点亮真正在场的角色">全员设为离场</button>` : ''}
-                </div>
-              ` : ''}
+              <div class="eg-profile-title-wrap">
+                ${snap?.storyTime ? `<span class="eg-tag">🕒 ${escapeHtml(snap.storyTime)}</span>` : ''}
+                ${snap?.location ? `<span class="eg-tag">📍 ${escapeHtml(snap.location)}</span>` : ''}
+                <button type="button" class="eg-btn eg-btn-ghost eg-btn-sm" data-action="inferPresenceFromLatest" title="扫描当前聊天最新一楼正文，自动标注此刻真正在场的角色">🎯 按最新楼层识别在场</button>
+                ${presentSet.size > 0 ? `<button type="button" class="eg-btn eg-btn-ghost eg-btn-sm" data-action="clearAllPresence" title="将当前所有角色设为离场，之后可按需点亮真正在场的角色">全员设为离场</button>` : ''}
+              </div>
               ${overviewItems.length > 0 ? `<div class="eg-all-status-strip">${overviewItems.join('')}</div>` : ''}
             ` : ''}
           </div>
@@ -3022,6 +3028,27 @@ async function handleClick(event) {
             refreshMemoryPanel();
             return;
         }
+        if (action === 'inferPresenceFromLatest') {
+            if (typeof actions?.inferPresenceFromLatestFloor !== 'function') throw new Error('当前版本暂不支持按最新楼层识别在场');
+            const res = await actions.inferPresenceFromLatestFloor();
+            if (res?.ok === false) {
+                throw new Error(res.reason === 'no_visible_floor' ? '当前聊天暂无可扫描的可见楼层' : '按最新楼层识别在场失败');
+            }
+            const presentIds = Array.isArray(res?.presentNpcIds) ? res.presentNpcIds : [];
+            if (presentIds.length > 0) {
+                const stateAfter = actions?.getState?.() || {};
+                const npcList = Array.isArray(stateAfter?.inspector?.npcs)
+                    ? stateAfter.inspector.npcs
+                    : (Array.isArray(stateAfter?.npcs) ? stateAfter.npcs : []);
+                const npcMap = new Map(npcList.map(n => [n.id, n.name || n.id]));
+                const names = presentIds.map(id => npcMap.get(id) || id);
+                setNotice(`✓ 已按最新楼层识别 ${presentIds.length} 位在场角色：${names.join('、')}`, 'ok');
+            } else {
+                setNotice('最新楼层未匹配到已登记角色，已保持离场', 'ok');
+            }
+            refreshMemoryPanel();
+            return;
+        }
         if (action === 'gotoRelations') {
             const targetId = button.dataset.npcId || '';
             if (targetId) {
@@ -3823,7 +3850,7 @@ async function handleClick(event) {
                     selectedSheetKeys: [...shujukuDraft.selectedKeys],
                     mode: shujukuDraft.mode,
                     knowerMode: shujukuDraft.knowerMode,
-                    syncPresence: Boolean(shujukuDraft.syncPresence)
+                    presenceMode: shujukuDraft.presenceMode || 'auto_latest'
                 }, progress => {
                     shujukuDraft.progressText = progress?.message || '正在导入…';
                     renderShujukuPreview(root());
@@ -3832,7 +3859,18 @@ async function handleClick(event) {
                 const aiPart = res?.aiBatchesTotal
                     ? `，AI 批次 ${res.aiBatchesSucceeded || 0}/${res.aiBatchesTotal}${res.aiBatchesFailed ? `（失败 ${res.aiBatchesFailed}）` : ''}`
                     : '';
-                shujukuDraft.resultText = `✓ 导入完成（${modeLabel}）：新增角色 ${res?.npcsRegistered || 0}、更新角色 ${res?.npcsUpdated || 0}、导入记忆 ${res?.factsImported || 0} 条（去重跳过 ${res?.factsSkippedDuplicate || 0} 条）、写入关系 ${res?.relationsUpserted || 0} 条${aiPart}`;
+                const inferredIds = Array.isArray(res?.inferredPresentNpcIds) ? res.inferredPresentNpcIds : [];
+                let presencePart = '';
+                if (inferredIds.length > 0) {
+                    const stateAfter = actions?.getState?.() || {};
+                    const npcList = Array.isArray(stateAfter?.inspector?.npcs)
+                        ? stateAfter.inspector.npcs
+                        : (Array.isArray(stateAfter?.npcs) ? stateAfter.npcs : []);
+                    const npcMap = new Map(npcList.map(n => [n.id, n.name || n.id]));
+                    const names = inferredIds.map(id => npcMap.get(id) || id);
+                    presencePart = `；已自动从最新楼层识别 ${inferredIds.length} 位在场角色：${names.join('、')}`;
+                }
+                shujukuDraft.resultText = `✓ 导入完成（${modeLabel}）：新增角色 ${res?.npcsRegistered || 0}、更新角色 ${res?.npcsUpdated || 0}、导入记忆 ${res?.factsImported || 0} 条（去重跳过 ${res?.factsSkippedDuplicate || 0} 条）、写入关系 ${res?.relationsUpserted || 0} 条${aiPart}${presencePart}`;
                 shujukuDraft.resultError = false;
                 setNotice('✓ 龙血数据库导入完成', 'ok');
             } catch (err) {
@@ -4115,8 +4153,9 @@ function bindPanel() {
             shujukuDraft.knowerMode = target.value || 'mentioned';
             return;
         }
-        if (target.matches('[data-wb="shujukuSyncPresence"]')) {
-            shujukuDraft.syncPresence = Boolean(target.checked);
+        if (target.matches('[data-wb="shujukuPresenceMode"]')) {
+            const v = target.value;
+            shujukuDraft.presenceMode = (v === 'all_absent' || v === 'table_flag') ? v : 'auto_latest';
             return;
         }
         if (target.matches('[name="eg-baibai-conflict"]')) {

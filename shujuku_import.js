@@ -8,6 +8,8 @@
  *   模式 2：AI 智能补知情边界分批打包（buildShujukuAiBatches）
  */
 
+import { QUERY_NOISE_TAG_RE, stripPostInjectedPlaceholders } from './backfill.js';
+
 const CATEGORY_LABELS = {
     global: '全局状态',
     protagonist: '主角信息',
@@ -738,6 +740,131 @@ export function buildShujukuImportPreview(tableData, options = {}) {
     };
 }
 
+function escapeRegExpLiteral(str) {
+    return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function extractCleanFloorStoryText(msg) {
+    const raw = String(msg?.mes || '');
+    if (!raw) return '';
+    return stripPostInjectedPlaceholders(raw.replace(QUERY_NOISE_TAG_RE, '')).trim();
+}
+
+function scanCleanTextForNpcs(cleanText, graph, excludedSet) {
+    if (!cleanText || !graph?.npcs) return [];
+    const results = [];
+    for (const [npcId, npc] of graph.npcs.entries()) {
+        if (!npcId || npcId === '__USER__' || graph.archivedNpcs?.has(npcId) || excludedSet.has(npcId)) continue;
+        const rawCandidates = [npcId, npc?.name, ...(Array.isArray(npc?.aliases) ? npc.aliases : [])];
+        const termSet = new Set();
+        for (const item of rawCandidates) {
+            if (typeof item !== 'string') continue;
+            const trimmed = item.trim();
+            if (!trimmed) continue;
+            if (trimmed.length === 1 && !/[\p{L}\p{N}]/u.test(trimmed)) continue;
+            termSet.add(trimmed);
+        }
+        if (termSet.size === 0) continue;
+        const terms = [...termSet].sort((a, b) => b.length - a.length);
+        const re = new RegExp(terms.map(escapeRegExpLiteral).join('|'), 'g');
+        let hits = 0;
+        let firstPos = -1;
+        for (const match of cleanText.matchAll(re)) {
+            hits++;
+            if (firstPos === -1) firstPos = match.index ?? 0;
+        }
+        if (hits > 0) {
+            results.push({ npcId, hits, firstPos });
+        }
+    }
+    return results;
+}
+
+/**
+ * 纯本地 0 Token：从最新可见楼层正文中自动扫描并推断当前在场 NPC
+ */
+export function inferLatestFloorPresenceFromChat(rawChat, graph, options = {}) {
+    const opts = options && typeof options === 'object' ? options : {};
+    const { excludedNpcIds = null, maxNpcs = 6 } = opts;
+    if (!Array.isArray(rawChat) || rawChat.length === 0) {
+        return { ok: false, floor: -1, presentNpcIds: [], reason: 'no_visible_floor' };
+    }
+
+    let targetFloor = -1;
+    let targetMsg = null;
+    let isAiFloor = false;
+    let fallbackUserFloor = -1;
+    let fallbackUserMsg = null;
+
+    for (let i = rawChat.length - 1; i >= 0; i--) {
+        const m = rawChat[i];
+        if (!m || typeof m !== 'object' || m.is_system || m.extra?.epistemic_graph_ooc === true) continue;
+        if (!m.is_user) {
+            targetFloor = i;
+            targetMsg = m;
+            isAiFloor = true;
+            break;
+        }
+        if (fallbackUserFloor === -1) {
+            fallbackUserFloor = i;
+            fallbackUserMsg = m;
+        }
+    }
+
+    if (targetFloor === -1) {
+        if (fallbackUserFloor !== -1) {
+            targetFloor = fallbackUserFloor;
+            targetMsg = fallbackUserMsg;
+            isAiFloor = false;
+        } else {
+            return { ok: false, floor: -1, presentNpcIds: [], reason: 'no_visible_floor' };
+        }
+    }
+
+    const excludedSet = excludedNpcIds instanceof Set
+        ? excludedNpcIds
+        : (Array.isArray(excludedNpcIds) ? new Set(excludedNpcIds) : new Set());
+    const limit = Number.isFinite(Number(maxNpcs)) ? Math.max(1, Math.floor(Number(maxNpcs))) : 6;
+
+    const primaryText = extractCleanFloorStoryText(targetMsg);
+    let matches = scanCleanTextForNpcs(primaryText, graph, excludedSet);
+
+    if (matches.length === 0 && isAiFloor && targetFloor > 0) {
+        const prevMsg = rawChat[targetFloor - 1];
+        if (prevMsg && typeof prevMsg === 'object' && !prevMsg.is_system && prevMsg.extra?.epistemic_graph_ooc !== true && prevMsg.is_user) {
+            const fallbackText = extractCleanFloorStoryText(prevMsg);
+            matches = scanCleanTextForNpcs(fallbackText, graph, excludedSet);
+        }
+    }
+
+    matches.sort((a, b) => (b.hits - a.hits) || (a.firstPos - b.firstPos));
+    const presentNpcIds = matches.slice(0, limit).map(m => m.npcId);
+
+    return {
+        ok: true,
+        floor: targetFloor,
+        presentNpcIds,
+        matchedCount: presentNpcIds.length
+    };
+}
+
+function detectRowExplicitAbsence(headers, row) {
+    if (!Array.isArray(headers) || headers.length === 0) return false;
+    const hasPositiveCol = headers.some(h => h && !/^row_id$/i.test(h) && /是否在场|在场状态|当前在场/.test(h));
+    if (hasPositiveCol) {
+        const val = findCellByPatterns(headers, row, [/是否在场|在场状态|当前在场/]);
+        if (!val) return false;
+        return /^(否|false|0|离场|已离场|不在场|离开|no)$/i.test(val);
+    }
+    const hasNegativeCol = headers.some(h => h && !/^row_id$/i.test(h) && /是否离场|离场/.test(h));
+    if (hasNegativeCol) {
+        const val = findCellByPatterns(headers, row, [/是否离场/, /离场/]);
+        if (!val) return false;
+        return /^(是|true|1|离场|已离场|不在场|离开|yes)$/i.test(val);
+    }
+    return false;
+}
+
 function getRowStableId(headers, row, fallbackIndex) {
     const hasRowIdCol = headers.length > 0 && /^row_id$/i.test(headers[0]);
     const rawId = hasRowIdCol ? String(row?.[0] ?? '').trim() : '';
@@ -788,8 +915,21 @@ export async function applyShujukuDirectImport(graph, tableData, options = {}) {
         knowerMode = 'mentioned',
         protagonistName = '',
         currentFloor = 0,
-        syncPresence = false
+        syncPresence,
+        presenceMode: rawPresenceMode,
+        rawChat = null
     } = options;
+
+    let presenceMode;
+    if (rawPresenceMode === 'auto_latest' || rawPresenceMode === 'all_absent' || rawPresenceMode === 'table_flag') {
+        presenceMode = rawPresenceMode;
+    } else if (typeof syncPresence === 'boolean') {
+        presenceMode = syncPresence ? 'table_flag' : 'all_absent';
+    } else if (Array.isArray(rawChat) && rawChat.length > 0) {
+        presenceMode = 'auto_latest';
+    } else {
+        presenceMode = 'all_absent';
+    }
 
     const entries = getSheetEntries(tableData);
     const selectedSet = normalizeSelectedSet(entries, selectedSheetKeys);
@@ -978,6 +1118,7 @@ export async function applyShujukuDirectImport(graph, tableData, options = {}) {
 
     // 3. 重要角色表：登记 NPC + 状态覆写 + 关系 + 角色背景事实
     const presentNpcIds = [];
+    const explicitlyLeftNpcIds = new Set();
     for (const [sheetKey, sheet] of byCategory.npcs) {
         const sheetUid = sheet.uid || sheetKey;
         const { headers, rows } = getSheetHeadersAndRows(sheet);
@@ -997,7 +1138,11 @@ export async function applyShujukuDirectImport(graph, tableData, options = {}) {
                 continue;
             }
 
-            const present = syncPresence === true && detectRowExplicitPresence(headers, row) === true;
+            if (detectRowExplicitAbsence(headers, row)) {
+                explicitlyLeftNpcIds.add(npcId);
+            }
+
+            const present = presenceMode === 'table_flag' && detectRowExplicitPresence(headers, row) === true;
             if (present && npcId && npcId !== '__USER__' && !presentNpcIds.includes(npcId)) {
                 presentNpcIds.push(npcId);
             }
@@ -1123,7 +1268,14 @@ export async function applyShujukuDirectImport(graph, tableData, options = {}) {
         }
     }
 
-    if (syncPresence === true && presentNpcIds.length > 0 && graph.messagePresence instanceof Map) {
+    let inferredPresentNpcIds = [];
+    if (presenceMode === 'auto_latest') {
+        const inferred = inferLatestFloorPresenceFromChat(rawChat, graph, { excludedNpcIds: explicitlyLeftNpcIds });
+        if (inferred.ok && inferred.presentNpcIds.length > 0 && graph.messagePresence instanceof Map) {
+            inferredPresentNpcIds = [...inferred.presentNpcIds];
+            graph.messagePresence.set(inferred.floor, new Set(inferredPresentNpcIds));
+        }
+    } else if (presenceMode === 'table_flag' && presentNpcIds.length > 0 && graph.messagePresence instanceof Map) {
         const existingSet = graph.messagePresence.get(floor);
         if (!existingSet || existingSet.size === 0) {
             graph.messagePresence.set(floor, new Set(presentNpcIds));
@@ -1154,6 +1306,8 @@ export async function applyShujukuDirectImport(graph, tableData, options = {}) {
     return {
         ok: true,
         mode: 'direct',
+        presenceMode,
+        inferredPresentNpcIds,
         storyTime,
         location,
         protagonistUpdatedFields,
