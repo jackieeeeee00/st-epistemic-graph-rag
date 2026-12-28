@@ -300,16 +300,17 @@ async function testPreviewAndDirectImport() {
     assert.equal(receipt1.relationsUpserted, 2);
     assert.equal(receipt1.factsSkippedDuplicate, 0);
 
-    // 验证主角状态与 120 字以内物品拼接
+    // 验证主角状态与 120 字以内物品拼接（通过底表基线进入 snapshot，而非污染 statusOverrides）
     const snap = g.getEffectiveStatusSnapshot();
-    const userOv = g.statusOverrides.get('__USER__');
-    assert.equal(userOv.location.value, '青石镇酒馆');
-    assert.ok(userOv.items.value.includes('铁剑×1'));
-    assert.ok(userOv.items.value.length <= 120);
+    assert.equal(g.statusOverrides.size, 0);
+    assert.equal(snap.protagonist.location, '青石镇酒馆');
+    assert.ok(snap.protagonist.items.includes('铁剑×1'));
+    assert.ok(snap.protagonist.items.length <= 120);
 
-    // 验证 NPC 状态与手动关系
-    const suWanOv = g.statusOverrides.get('苏晚');
-    assert.equal(suWanOv.mood.value, '警惕');
+    // 验证 NPC 状态与基线关系
+    const suWanSnap = snap.npcs.find(n => n.id === '苏晚');
+    assert.ok(suWanSnap);
+    assert.equal(suWanSnap.mood, '警惕');
     assert.ok(snap.relations.some(r => r.from === '苏晚' && r.to === '__USER__' && r.label === '暗中信任'));
 
     // 验证 mentioned 知情边界：row 10 提到苏晚和赵铁柱，row 11 未提具体 NPC 名
@@ -903,7 +904,7 @@ async function testMemoryPanelShujukuUi() {
 
     const panel = docStub.getElementById('eg-memory-panel');
     assert.ok(panel, '记忆中心面板应已渲染');
-    assert.ok(panel.innerHTML.includes('v0.9.0-dev.7'), '顶栏版本号应为 v0.9.0-dev.7');
+    assert.ok(panel.innerHTML.includes('v0.9.0-dev.8'), '顶栏版本号应为 v0.9.0-dev.8');
     const backfillTab = panel.querySelector('[data-tabpanel="backfill"]');
     const settingsTab = panel.querySelector('[data-tabpanel="settings"]');
     assert.ok(backfillTab?.querySelector('.eg-shujuku-card'), '提取与整理页签应直接包含龙血数据库导入卡片');
@@ -1260,6 +1261,198 @@ async function testDedupAndNpcToNpcRelations() {
     console.log('[PASS] v0.9.0-dev.6 同名/括号变体角色去重与 NPC↔NPC 人际关系网直导全部通过');
 }
 
+async function testShujukuBaselinePriorityAndOverrideCleanup() {
+    console.log('--- 7. 测试 v0.9.0-dev.8 龙血底表基线优先级、旧记忆覆盖与假手改自动清理 ---');
+    const sample = makeSampleTableData();
+    const g = new LongTermEpistemicGraph({ chatId: 'shujuku-baseline-1' });
+
+    // 7.1 龙血直导后：状态与关系正常显示，但无假「手改」标签，且 coveredFloors 不包含 0
+    const res1 = await applyShujukuDirectImport(g, sample, {
+        knowerMode: 'mentioned',
+        protagonistName: '陈默',
+        currentFloor: 5,
+        presenceMode: 'table_flag'
+    });
+    assert.equal(res1.ok, true);
+    assert.equal(g.coveredFloors.has(0), false, '龙血底表导入不得把第 0 楼误标为 coveredFloors');
+    assert.equal(g.events.get('shujuku:status_baseline')?.shujukuBaseline, true, '应生成 shujukuBaseline 事件');
+
+    // 验证序列化往返保留 shujukuBaseline
+    const gRoundTrip = LongTermEpistemicGraph.fromJSON(g.toJSON());
+    assert.equal(gRoundTrip.events.get('shujuku:status_baseline')?.shujukuBaseline, true, 'toJSON/fromJSON 必须保留 shujukuBaseline 标记');
+
+    const snap1 = gRoundTrip.getEffectiveStatusSnapshot({ protagonistName: '陈默', userNames: ['陈默', '__USER__'] });
+    assert.equal(snap1.protagonist?.state, '流浪剑客', '主角底表状态应正常显示');
+    assert.equal(snap1.protagonist?.location, '青石镇酒馆', '主角底表地点应正常显示');
+    assert.deepEqual(snap1.protagonist?.overriddenFields, [], '主角底表不得带假手改标签');
+    const suwan1 = snap1.npcs.find(n => n.id === '苏晚');
+    assert.ok(suwan1, '应包含苏晚');
+    assert.equal(suwan1.state, '擦拭酒杯', 'NPC 底表状态应正常显示');
+    assert.equal(suwan1.mood, '警惕', 'NPC 底表情绪应正常显示');
+    assert.deepEqual(suwan1.overriddenFields, [], 'NPC 底表不得带假手改标签');
+    const relSuwan1 = snap1.relations.find(r => r.from === '苏晚' && r.to === '__USER__');
+    assert.equal(relSuwan1?.label, '暗中信任', '底表关系应正常显示');
+    assert.notEqual(relSuwan1?.overridden, true, '底表关系不得带 overridden: true');
+
+    // 7.2 随后导入旧记忆（第 0 楼 / 第 5 楼）：真实楼层立即覆盖底表对应字段与关系，未提及字段继续保留底表兜底
+    await gRoundTrip.ingestEvent({
+        event: {
+            id: 'old_mem_floor_0',
+            messageId: 0,
+            timestamp: '第3天·夜',
+            location: '酒馆后院',
+            participants: ['苏晚']
+        },
+        facts: [],
+        epistemicGrants: [],
+        statusDelta: {
+            '__USER__': { state: '潜行侦查' },
+            '苏晚': { state: '收起密信' }
+        },
+        relationDelta: [
+            { from: '苏晚', to: '__USER__', label: '生死托付' }
+        ]
+    }, { skipEmbedding: true });
+
+    const snap2 = gRoundTrip.getEffectiveStatusSnapshot({ protagonistName: '陈默', userNames: ['陈默', '__USER__'] });
+    assert.equal(snap2.protagonist?.state, '潜行侦查', '第 0 楼真实事件应立即覆盖主角龙血底表状态');
+    assert.equal(snap2.protagonist?.outfit, '黑衣短发，左眉有浅疤', '未提及的主角底表字段应保留兜底');
+    const suwan2 = snap2.npcs.find(n => n.id === '苏晚');
+    assert.equal(suwan2?.state, '收起密信', '第 0 楼真实事件应立即覆盖 NPC 龙血底表状态');
+    assert.equal(suwan2?.mood, '警惕', '未提及的 NPC 底表字段应保留兜底');
+    const relSuwan2 = snap2.relations.find(r => r.from === '苏晚' && r.to === '__USER__');
+    assert.equal(relSuwan2?.label, '生死托付', '第 0 楼真实事件应立即覆盖龙血底表关系');
+
+    // 7.3 真正的手改仍享最高优先级，且 clearAllManualOverrides() 可一键清空
+    gRoundTrip.setManualStatusOverride('__USER__', 'state', '玩家手改状态', 5);
+    gRoundTrip.setManualStatusOverride('苏晚', 'mood', '玩家手改情绪', 5);
+    gRoundTrip.upsertManualRelation('苏晚', '__USER__', '玩家手改关系', 5);
+
+    const snap3 = gRoundTrip.getEffectiveStatusSnapshot({ protagonistName: '陈默', userNames: ['陈默', '__USER__'] });
+    assert.equal(snap3.protagonist?.state, '玩家手改状态');
+    assert.deepEqual(snap3.protagonist?.overriddenFields, ['state']);
+    const suwan3 = snap3.npcs.find(n => n.id === '苏晚');
+    assert.equal(suwan3?.mood, '玩家手改情绪');
+    assert.deepEqual(suwan3?.overriddenFields, ['mood']);
+    const relSuwan3 = snap3.relations.find(r => r.from === '苏晚' && r.to === '__USER__');
+    assert.equal(relSuwan3?.label, '玩家手改关系');
+    assert.equal(relSuwan3?.overridden, true);
+
+    const cleared = gRoundTrip.clearAllManualOverrides();
+    assert.equal(cleared.ok, true);
+    assert.equal(cleared.clearedStatusFields, 2);
+    assert.equal(cleared.clearedRelations, 1);
+    const snap4 = gRoundTrip.getEffectiveStatusSnapshot({ protagonistName: '陈默', userNames: ['陈默', '__USER__'] });
+    assert.equal(snap4.protagonist?.state, '潜行侦查', '清空手改后应回落到真实楼层状态');
+    assert.deepEqual(snap4.protagonist?.overriddenFields, []);
+    assert.equal(snap4.npcs.find(n => n.id === '苏晚')?.mood, '警惕', '清空手改后应回落到底表情绪');
+    assert.equal(snap4.relations.find(r => r.from === '苏晚' && r.to === '__USER__')?.label, '生死托付');
+
+    // 7.4 模拟旧版存档假手改 + 1 条真手改，重导龙血后自动清理同值假手改并保留不同值真手改
+    const gLegacy = new LongTermEpistemicGraph({ chatId: 'shujuku-legacy-cleanup' });
+    gLegacy.registerNpc('苏晚', '苏晚');
+    gLegacy.setManualStatusOverride('__USER__', 'state', '流浪剑客', 5); // 与龙血同值（假手改）
+    gLegacy.setManualStatusOverride('__USER__', 'mood', '玩家真实手改心情', 5); // 与龙血不同值（真手改）
+    gLegacy.setManualStatusOverride('苏晚', 'state', '擦拭酒杯', 5); // 与龙血同值（假手改）
+    gLegacy.setManualStatusOverride('苏晚', 'mood', '玩家真实微调情绪', 5); // 与龙血不同值（真手改）
+    gLegacy.upsertManualRelation('苏晚', '__USER__', '暗中信任', 5); // 与龙血同值（假手改）
+    gLegacy.upsertManualRelation('赵铁柱', '__USER__', '玩家自定义关系', 5); // 与龙血不同值（真手改）
+
+    await applyShujukuDirectImport(gLegacy, sample, {
+        knowerMode: 'mentioned',
+        protagonistName: '陈默',
+        currentFloor: 5,
+        presenceMode: 'table_flag'
+    });
+
+    assert.equal(gLegacy.statusOverrides.get('__USER__')?.state, undefined, '与龙血同值的假主角手改应自动解除');
+    assert.equal(gLegacy.statusOverrides.get('__USER__')?.mood?.value, '玩家真实手改心情', '不同值的真主角手改必须完整保留');
+    assert.equal(gLegacy.statusOverrides.get('苏晚')?.state, undefined, '与龙血同值的假 NPC 手改应自动解除');
+    assert.equal(gLegacy.statusOverrides.get('苏晚')?.mood?.value, '玩家真实微调情绪', '不同值的真 NPC 手改必须完整保留');
+    assert.equal(gLegacy.relationOverrides.has('苏晚\u0000__USER__'), false, '与龙血同值的假关系手改应自动解除');
+    assert.equal(gLegacy.relationOverrides.get('赵铁柱\u0000__USER__')?.label, '玩家自定义关系', '不同值的真关系手改必须完整保留');
+
+    // 7.5 柏宝书 4 档优先级验证：shujukuBaseline (-0.5) < baibaiImport.seed (-0.25) < baibaiImport(floor N) < 常规剧情/补缺(floor N) < 手改
+    const g4Tier = new LongTermEpistemicGraph({ chatId: 'shujuku-baibai-4tier' });
+    await applyShujukuDirectImport(g4Tier, sample, {
+        knowerMode: 'mentioned',
+        protagonistName: '陈默',
+        currentFloor: 5,
+        presenceMode: 'table_flag'
+    });
+    await g4Tier.ingestEvent({
+        event: {
+            id: 'baibai:seed:1',
+            messageId: -1,
+            timestamp: '第2天',
+            participants: [],
+            protagonistPresent: false,
+            baibaiImport: { leafId: 'seed_1', floor: -1, seed: true }
+        },
+        facts: [],
+        epistemicGrants: [],
+        statusDelta: {
+            '__USER__': { state: '柏宝书前史状态' },
+            '苏晚': { state: '柏宝书前史苏晚', mood: '柏宝书前史警惕' }
+        },
+        relationDelta: [
+            { from: '苏晚', to: '__USER__', label: '柏宝书前史关系' }
+        ]
+    }, { skipEmbedding: true });
+
+    const snapBaiSeed = g4Tier.getEffectiveStatusSnapshot({ protagonistName: '陈默', userNames: ['陈默', '__USER__'] });
+    assert.equal(snapBaiSeed.protagonist?.isPresent, true, 'baibaiImport.seed 不得覆盖 protagonistIsPresent');
+    assert.equal(snapBaiSeed.protagonist?.state, '柏宝书前史状态', 'baibaiImport.seed (-0.25) 应覆盖 shujukuBaseline (-0.5)');
+    assert.equal(snapBaiSeed.protagonist?.outfit, '黑衣短发，左眉有浅疤', '柏宝书未提及的主角底表字段应保留兜底');
+    assert.equal(snapBaiSeed.npcs.find(n => n.id === '苏晚')?.state, '柏宝书前史苏晚');
+    assert.equal(snapBaiSeed.relations.find(r => r.from === '苏晚' && r.to === '__USER__')?.label, '柏宝书前史关系');
+
+    // 同楼层 floor 3：先入常规剧情，再入同楼层 baibaiImport 叶子，常规剧情仍应胜出
+    await g4Tier.ingestEvent({
+        event: {
+            id: 'haro_floor_3',
+            messageId: 3,
+            timestamp: '第3天·下午',
+            participants: ['苏晚']
+        },
+        facts: [],
+        epistemicGrants: [],
+        statusDelta: {
+            '__USER__': { state: '哈罗3楼真实状态' },
+            '苏晚': { state: '哈罗3楼真实苏晚' }
+        },
+        relationDelta: [
+            { from: '苏晚', to: '__USER__', label: '哈罗3楼真实关系' }
+        ]
+    }, { skipEmbedding: true });
+    await g4Tier.ingestEvent({
+        event: {
+            id: 'baibai:leaf:3',
+            messageId: 3,
+            timestamp: '第3天·下午',
+            participants: ['苏晚'],
+            baibaiImport: { leafId: 'leaf_3', floor: 3, stamp: 's3' }
+        },
+        facts: [],
+        epistemicGrants: [],
+        statusDelta: {
+            '__USER__': { state: '柏宝书3楼状态' },
+            '苏晚': { state: '柏宝书3楼苏晚', goal: '柏宝书3楼目标' }
+        },
+        relationDelta: [
+            { from: '苏晚', to: '__USER__', label: '柏宝书3楼关系' }
+        ]
+    }, { skipEmbedding: true });
+
+    const snapSameFloor = g4Tier.getEffectiveStatusSnapshot({ protagonistName: '陈默', userNames: ['陈默', '__USER__'] });
+    assert.equal(snapSameFloor.protagonist?.state, '哈罗3楼真实状态', '同楼层常规事件应排在 baibaiImport 之后并胜出');
+    assert.equal(snapSameFloor.npcs.find(n => n.id === '苏晚')?.state, '哈罗3楼真实苏晚', '同楼层常规事件应覆盖柏宝书叶子');
+    assert.equal(snapSameFloor.npcs.find(n => n.id === '苏晚')?.goal, '柏宝书3楼目标', '同楼层柏宝书独有字段仍应保留');
+    assert.equal(snapSameFloor.relations.find(r => r.from === '苏晚' && r.to === '__USER__')?.label, '哈罗3楼真实关系');
+
+    console.log('[PASS] v0.9.0-dev.8 龙血底表基线优先级、旧记忆覆盖与假手改自动清理全部通过');
+}
+
 async function main() {
     await testChannels();
     await testPreviewAndDirectImport();
@@ -1267,6 +1460,7 @@ async function main() {
     await testMemoryPanelShujukuUi();
     await testLiveBugRegressions();
     await testDedupAndNpcToNpcRelations();
+    await testShujukuBaselinePriorityAndOverrideCleanup();
     console.log('\n=== verify_shujuku_import: ALL PASSED ===');
 }
 

@@ -681,7 +681,7 @@ function panelHtml(state = {}) {
     const pluginHiddenCount = Number(inspector.pluginHiddenCount) || 0;
     const timelineLabel = inspector.timeAnchor?.currentLabel ? ` · 时间轴：${escapeHtml(inspector.timeAnchor.currentLabel)}` : '';
     const chatLabel = inspector.chatId || state.chatName || (state.hasChat ? '当前聊天' : '未打开聊天');
-    const version = "v0.9.0-dev.7";
+    const version = "v0.9.0-dev.8";
     const snapRelCount = typeof actions?.getStatusSnapshot === 'function'
         ? (actions.getStatusSnapshot()?.relations?.length || 0)
         : 0;
@@ -1614,6 +1614,11 @@ function renderProfileCardHtml({ isAllView, isProtagonistView, selectedNpcId, cu
         if (overviewItems.length === 0 && allRelations.length === 0) return '';
         const totalCount = overviewItems.length;
         const collapsedMeta = [snap?.location ? `📍 ${snap.location}` : '', snap?.storyTime ? `🕒 ${snap.storyTime}` : ''].filter(Boolean).join(' · ');
+        const hasAnyManualOverride = Boolean(
+            (Array.isArray(protagonist?.overriddenFields) && protagonist.overriddenFields.length > 0) ||
+            (Array.isArray(snap?.npcs) && snap.npcs.some(n => Array.isArray(n?.overriddenFields) && n.overriddenFields.length > 0)) ||
+            allRelations.some(r => r?.overridden)
+        );
         return `
         <section class="eg-profile-card eg-profile-card--all" data-wb="allStatusOverview">
           <div class="eg-fold-sec" data-wb="allStatusFoldSec">
@@ -1633,6 +1638,7 @@ function renderProfileCardHtml({ isAllView, isProtagonistView, selectedNpcId, cu
                 ${snap?.location ? `<span class="eg-tag">📍 ${escapeHtml(snap.location)}</span>` : ''}
                 <button type="button" class="eg-btn eg-btn-ghost eg-btn-sm" data-action="inferPresenceFromLatest" title="扫描当前聊天最新一楼正文，自动标注此刻真正在场的角色">🎯 按最新楼层识别在场</button>
                 ${presentSet.size > 0 ? `<button type="button" class="eg-btn eg-btn-ghost eg-btn-sm" data-action="clearAllPresence" title="将当前所有角色设为离场，之后可按需点亮真正在场的角色">全员设为离场</button>` : ''}
+                ${hasAnyManualOverride ? `<button type="button" class="eg-btn eg-btn-ghost eg-btn-sm" data-action="clearAllManualOverrides" title="清空所有角色状态与人际关系的「手改」锁定，恢复随剧情和旧记忆自动更新">🔓 清除全部手改锁定</button>` : ''}
               </div>
               ${overviewItems.length > 0 ? `<div class="eg-all-status-strip">${overviewItems.join('')}</div>` : ''}
             ` : ''}
@@ -3038,6 +3044,16 @@ async function handleClick(event) {
             if (res?.ok === false) throw new Error('清空在场状态失败');
             setNotice('✓ 已将全部角色设为离场', 'ok');
             refreshMemoryPanel();
+            return;
+        }
+        if (action === 'clearAllManualOverrides') {
+            if (typeof actions?.clearAllManualOverrides !== 'function') throw new Error('当前版本暂不支持清除全部手改锁定');
+            const res = await actions.clearAllManualOverrides();
+            if (res?.ok === false) {
+                throw new Error(res.reason === 'backfill_running' ? '记忆回溯进行中，请稍后再试' : '清除全部手改锁定失败');
+            }
+            setNotice(`✓ 已清除全部手改锁定（状态 ${res?.clearedStatusFields || 0} 项、关系 ${res?.clearedRelations || 0} 条），已恢复随记忆自动更新`, 'ok');
+            refreshMemoryPanel({ force: true });
             return;
         }
         if (action === 'inferPresenceFromLatest') {

@@ -311,6 +311,7 @@ function remapEventRecord(ev, remapFn) {
             ? { protagonistPresent: ev.protagonistPresent }
             : (ev.protagonistPresent === null ? { protagonistPresent: null } : {})),
         narratorBackground: Boolean(ev.narratorBackground || ev.__narratorBackground),
+        ...(ev.shujukuBaseline ? { shujukuBaseline: true } : {}),
         ...(Array.isArray(ev.participants) ? { participants: remapRefArray(ev.participants, remapFn) } : {}),
         ...(Array.isArray(ev.earlierParticipants) ? { earlierParticipants: remapRefArray(ev.earlierParticipants, remapFn) } : {}),
         ...(Array.isArray(ev.userMsgPresent) ? { userMsgPresent: remapRefArray(ev.userMsgPresent, remapFn) } : {}),
@@ -1899,8 +1900,10 @@ export class LongTermEpistemicGraph {
             }
         }
 
+        const isShujukuBaseline = Boolean(restEvent.shujukuBaseline);
         const eventRecord = {
             ...restEvent,
+            ...(isShujukuBaseline ? { shujukuBaseline: true } : {}),
             participants: expandedParticipants,
             earlierParticipants: expandedEarlier,
             floorStamp: restEvent.floorStamp ?? null,
@@ -1911,18 +1914,26 @@ export class LongTermEpistemicGraph {
                 : null,
             ...(coveredPairFloors ? { coveredPairFloors } : {})
         };
+        if (!isShujukuBaseline) {
+            delete eventRecord.shujukuBaseline;
+        }
 
         // 入库清洗与防模型全量复读剪枝
         if (rawStatusInput || rawRelationInput) {
+            const isBaselineOrBaibaiSeed = Boolean(isShujukuBaseline || eventRecord.baibaiImport?.seed === true);
             const msgId = Number.isFinite(Number(eventRecord.messageId)) ? Number(eventRecord.messageId) : 0;
-            const priorSnap = this.getEffectiveStatusSnapshot({ upToFloor: msgId - 1 });
+            const priorSnap = isBaselineOrBaibaiSeed ? null : this.getEffectiveStatusSnapshot({ upToFloor: msgId - 1 });
             const priorStatusByNpc = new Map();
-            for (const npc of priorSnap.npcs) {
-                priorStatusByNpc.set(npc.id, npc);
+            if (priorSnap) {
+                for (const npc of priorSnap.npcs) {
+                    priorStatusByNpc.set(npc.id, npc);
+                }
             }
             const priorRelByKey = new Map();
-            for (const rel of priorSnap.relations) {
-                priorRelByKey.set(`${rel.from}\u0000${rel.to}`, rel.label);
+            if (priorSnap) {
+                for (const rel of priorSnap.relations) {
+                    priorRelByKey.set(`${rel.from}\u0000${rel.to}`, rel.label);
+                }
             }
 
             if (rawStatusInput) {
@@ -1964,8 +1975,10 @@ export class LongTermEpistemicGraph {
                     for (const field of STATUS_FIELDS) {
                         if (!Object.prototype.hasOwnProperty.call(bucket, field)) continue;
                         const nextVal = bucket[field];
-                        const prevVal = priorNpc ? (priorNpc[field] || '') : '';
-                        if (nextVal === prevVal) continue;
+                        if (!isBaselineOrBaibaiSeed) {
+                            const prevVal = priorNpc ? (priorNpc[field] || '') : '';
+                            if (nextVal === prevVal) continue;
+                        }
                         npcDelta[field] = nextVal;
                     }
                     if (Object.keys(npcDelta).length > 0) {
@@ -2003,8 +2016,10 @@ export class LongTermEpistemicGraph {
 
                 const prunedRelations = [];
                 for (const [key, rel] of candidateRelMap) {
-                    const prevLabel = priorRelByKey.get(key) || '';
-                    if (rel.label === prevLabel) continue;
+                    if (!isBaselineOrBaibaiSeed) {
+                        const prevLabel = priorRelByKey.get(key) || '';
+                        if (rel.label === prevLabel) continue;
+                    }
                     prunedRelations.push(rel);
                     if (typeof eventRecord.messageId === 'number' && eventRecord.messageId >= 0) {
                         this.ensureNpc(rel.from);
@@ -2019,7 +2034,7 @@ export class LongTermEpistemicGraph {
 
         this.events.set(eventRecord.id, eventRecord);
         if (typeof eventRecord.messageId === 'number' && Array.isArray(eventRecord.participants)) {
-            if (!eventRecord.backfill) {
+            if (!eventRecord.backfill && !eventRecord.shujukuBaseline && eventRecord.baibaiImport?.seed !== true && eventRecord.messageId >= 0) {
                 this.messagePresence.set(eventRecord.messageId, new Set(eventRecord.participants));
             }
             for (const p of eventRecord.participants) {
@@ -2460,6 +2475,23 @@ export class LongTermEpistemicGraph {
         return false;
     }
 
+    clearAllManualOverrides() {
+        let clearedStatusFields = 0;
+        for (const fieldMap of this.statusOverrides.values()) {
+            if (fieldMap && typeof fieldMap === 'object') {
+                clearedStatusFields += Object.keys(fieldMap).length;
+            }
+        }
+        const clearedRelations = this.relationOverrides.size;
+        this.statusOverrides.clear();
+        this.relationOverrides.clear();
+        return {
+            ok: true,
+            clearedStatusFields,
+            clearedRelations
+        };
+    }
+
     setFactProtagonistKnown(factId, known) {
         const fact = this.facts.get(factId) || this.resolveFactRef(factId);
         if (!fact) return { ok: false, reason: 'fact_not_found' };
@@ -2533,12 +2565,26 @@ export class LongTermEpistemicGraph {
         for (const ev of this.events.values()) {
             if (!ev || typeof ev !== 'object') continue;
             if (ev.worldbookSeed) continue;
-            if (!Number.isFinite(ev.messageId) || ev.messageId < 0 || ev.messageId > upToFloor) continue;
+            const isBaibaiSeed = ev.baibaiImport?.seed === true;
+            if (!isBaibaiSeed && (!Number.isFinite(ev.messageId) || ev.messageId < 0 || ev.messageId > upToFloor)) continue;
             sortedEvents.push(ev);
         }
-        sortedEvents.sort((a, b) => a.messageId - b.messageId);
+        const getEventTier = (ev) => {
+            if (ev.shujukuBaseline) return 0;
+            if (ev.baibaiImport?.seed === true) return 1;
+            return 2;
+        };
+        sortedEvents.sort((a, b) => {
+            const tierDiff = getEventTier(a) - getEventTier(b);
+            if (tierDiff !== 0) return tierDiff;
+            const msgDiff = (a.messageId ?? 0) - (b.messageId ?? 0);
+            if (msgDiff !== 0) return msgDiff;
+            const aBai = a.baibaiImport ? 0 : 1;
+            const bBai = b.baibaiImport ? 0 : 1;
+            return aBai - bBai;
+        });
 
-        const maxFloor = sortedEvents.length > 0 ? sortedEvents[sortedEvents.length - 1].messageId : 0;
+        const maxFloor = sortedEvents.length > 0 ? Math.max(0, sortedEvents[sortedEvents.length - 1].messageId) : 0;
 
         let location = '';
         let protagonistSceneLocation = '';
@@ -2551,7 +2597,7 @@ export class LongTermEpistemicGraph {
                     protagonistSceneLocation = ev.location.trim();
                 }
             }
-            if (!ev.worldbookSeed && !ev.narratorBackground) {
+            if (!ev.worldbookSeed && !ev.narratorBackground && !ev.shujukuBaseline && ev.baibaiImport?.seed !== true) {
                 protagonistIsPresent = ev.protagonistPresent !== false;
             }
             const normTs = normalizeStoryTime(ev.timestamp);
@@ -2645,6 +2691,7 @@ export class LongTermEpistemicGraph {
 
         for (const ev of sortedEvents) {
             const floor = ev.messageId;
+            const evFloor = ev.shujukuBaseline ? -0.5 : (ev.baibaiImport?.seed === true ? -0.25 : floor);
             if (Array.isArray(ev.participants)) {
                 for (const p of ev.participants) {
                     if (typeof p !== 'string' || !p.trim()) continue;
@@ -2669,14 +2716,16 @@ export class LongTermEpistemicGraph {
                     if (typeof rawNpc !== 'string' || !rawNpc.trim()) continue;
                     const npcId = this.resolveNpcId(rawNpc.trim());
                     if (!npcId) continue;
-                    lastSeenByNpc.set(npcId, Math.max(lastSeenByNpc.get(npcId) ?? -1, floor));
+                    if (!ev.shujukuBaseline && ev.baibaiImport?.seed !== true) {
+                        lastSeenByNpc.set(npcId, Math.max(lastSeenByNpc.get(npcId) ?? -1, floor));
+                    }
                     ensureNpcState(npcId);
                     const st = statusByNpc.get(npcId);
                     const ff = fieldFloorByNpc.get(npcId);
                     for (const field of STATUS_FIELDS) {
                         if (Object.prototype.hasOwnProperty.call(deltaFields, field) && typeof deltaFields[field] === 'string') {
                             st[field] = deltaFields[field];
-                            ff[field] = floor;
+                            ff[field] = evFloor;
                         }
                     }
                 }
@@ -2695,7 +2744,7 @@ export class LongTermEpistemicGraph {
                     if (label === '') {
                         relationsMap.delete(key);
                     } else {
-                        relationsMap.set(key, { from, to, label, floor });
+                        relationsMap.set(key, { from, to, label, floor: evFloor });
                     }
                 }
             }
@@ -2918,7 +2967,7 @@ export class LongTermEpistemicGraph {
                         candFloor = ovFloor;
                         candValue = ovValue;
                         candIsOverride = true;
-                    } else if (deltaFloor >= 0 && s && s[field] !== undefined) {
+                    } else if (deltaFloor > -1 && s && s[field] !== undefined) {
                         hasCand = true;
                         candFloor = deltaFloor;
                         candValue = s[field];
@@ -2947,7 +2996,7 @@ export class LongTermEpistemicGraph {
                     }
                 }
 
-                if (maxFloor >= 0) {
+                if (maxFloor > -1) {
                     st[field] = bestValue;
                     if (bestIsOverride) {
                         overriddenFieldsSet.add(field);

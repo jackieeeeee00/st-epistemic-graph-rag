@@ -532,6 +532,7 @@ function classifyLeafConflict(leaf, graph, conflictStrategy) {
     if (graph.events) {
         for (const [evId, ev] of graph.events.entries()) {
             if (!ev || isBaiBaiEvent(evId, ev)) continue;
+            if (ev.shujukuBaseline === true || ev.shujukuImport === true) continue;
             if (ev.messageId === leaf.floor) {
                 return { skip: true, eventId, reason: 'non_baibai_floor_event' };
             }
