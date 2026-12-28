@@ -885,4 +885,175 @@ function parseHtmlFragment(html) {
     console.log('[PASS] 4. 移动端一体化滚动分页 + 全员当前状态速览一键折叠与芯片防错位 + 手动在场/离场切换');
 }
 
+// ===========================================================================
+// 5. v0.9.0-dev.6 修复回归：防刷新冲毁输入框 + 主角 __USER__ 统一 + 失败明确提示
+// ===========================================================================
+{
+    assert.match(memoryPanelJs, /const version = "v0\.9\.0-dev\.6";/, 'memory_panel.js 顶栏版本号应更新为 v0.9.0-dev.6');
+
+    // 5a. status_bar.js 主角卡片使用 __USER__，编辑态下外部 update() 不破坏输入框，保存失败显示明确错误提示
+    const sheld = new MiniElement('div', { id: 'sheld' });
+    const chatEl = new MiniElement('div', { id: 'chat' });
+    sheld.appendChild(chatEl);
+    const prevDoc = globalThis.document;
+    globalThis.document = {
+        activeElement: null,
+        querySelector: sel => (sel === '#chat' ? chatEl : (sel === '#sheld' ? sheld : null)),
+        getElementById: id => (id === 'eg-status-bar' ? sheld.querySelector('#eg-status-bar') : null),
+        createElement: tag => new MiniElement(tag),
+        addEventListener: () => {},
+        removeEventListener: () => {}
+    };
+
+    try {
+        let saveResult = { ok: false, reason: 'backfill_running' };
+        const vmBase = {
+            enabled: true,
+            hasActiveChat: true,
+            chatId: 'dev6-sbar-guard',
+            storyTime: '第1天·夜',
+            location: '旧街区',
+            protagonist: {
+                id: '陈默',
+                name: '陈默',
+                state: '巡逻中',
+                mood: '警惕',
+                overriddenFields: [],
+                hasStatusData: true
+            },
+            npcs: [],
+            presentNpcIds: [],
+            relations: []
+        };
+        const controller = createStatusBarController({
+            onSaveOverride: async () => saveResult
+        });
+        controller.mount();
+        controller.update(vmBase);
+        controller.expand('npcs');
+        const rootEl = controller.getRootElement();
+
+        const protagCard = rootEl.querySelector('[data-protagonist-card="1"]');
+        assert.equal(protagCard.getAttribute('data-npc-id'), '__USER__', '主角状态卡 data-npc-id 应统一为 __USER__');
+
+        // 进入主角行内编辑并输入未保存内容，外部 update() 不得销毁输入框
+        const stateRow = protagCard.querySelector('[data-sbar-action="start-inline-edit"][data-sbar-field="state"]');
+        await rootEl.dispatch('click', stateRow);
+        const inlineInp = rootEl.querySelector('input[data-sbar-inline-input="state"][data-npc-id="__USER__"]');
+        assert.ok(inlineInp, '主角行内输入框 data-npc-id 应为 __USER__');
+        inlineInp.value = '正在输入中的主角状态';
+
+        controller.update({ ...vmBase, storyTime: '第1天·深夜' });
+        const keptInp = rootEl.querySelector('input[data-sbar-inline-input="state"][data-npc-id="__USER__"]');
+        assert.ok(keptInp, '编辑态下外部 controller.update() 不应销毁正在编辑的输入框');
+        assert.equal(keptInp.value, '正在输入中的主角状态', '外部 update() 不应覆盖用户已键入的内容');
+
+        // 保存返回 backfill_running 时应保留编辑态并显示明确错误提示
+        await rootEl.dispatch('click', rootEl.querySelector('[data-sbar-action="save-inline-override"][data-npc-id="__USER__"][data-sbar-field="state"]'));
+        const errBox = rootEl.querySelector('[data-sbar-error="1"]');
+        assert.ok(errBox, '保存失败时应在状态栏展示错误提示条');
+        assert.match(errBox.textContent, /正在执行记忆补缺，请稍后再改/);
+        assert.ok(controller.getUiState().inlineEdit, '保存失败时应保留行内编辑态避免丢失输入');
+
+        controller.unmount();
+    } finally {
+        globalThis.document = prevDoc;
+    }
+
+    // 5b. memory_panel.js 正在编辑状态输入框时调用 refreshMemoryPanel() 不销毁编辑态
+    const vmSrc = memoryPanelJs
+        .replace(/^import[\s\S]*?;\r?\n/gm, '')
+        .replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)/g, '');
+    const menu = new MiniElement('div', { id: 'extensionsMenu' });
+    const fakeDoc = {
+        activeElement: null,
+        documentElement: new MiniElement('html'),
+        body: new MiniElement('body'),
+        getElementById: id => (id === 'extensionsMenu' ? menu : menu.querySelector(`#${id}`)),
+        querySelector: sel => (sel === '#extensionsMenu' ? menu : null),
+        createElement: tag => new MiniElement(tag)
+    };
+    const storageMap = new Map();
+    let lastPopup = null;
+    class MockPopup {
+        constructor(html, _type, _input, opts = {}) {
+            this.dlg = new MiniElement('div');
+            this.dlg.innerHTML = html;
+            this.opts = opts;
+            lastPopup = this;
+        }
+        show() { this.opts.onOpen?.(); }
+        complete() { this.opts.onClose?.(); }
+        completeCancelled() { this.opts.onClose?.(); }
+    }
+    const sandbox = {
+        Popup: MockPopup,
+        POPUP_TYPE: { DISPLAY: 1 },
+        HARO_CLOSED_DATA_URL,
+        HARO_OPEN_DATA_URL,
+        document: fakeDoc,
+        localStorage: {
+            getItem: k => (storageMap.has(k) ? storageMap.get(k) : null),
+            setItem: (k, v) => { storageMap.set(k, String(v)); }
+        },
+        console, URL, Map, Set, JSON, Math, Number, Array, String, Boolean, Promise, RegExp, Object, Error, Blob,
+        setTimeout: () => 0,
+        clearTimeout: () => {}
+    };
+    vm.createContext(sandbox);
+    vm.runInContext(vmSrc, sandbox, { filename: 'memory_panel.js' });
+
+    const state = {
+        hasChat: true,
+        running: false,
+        mode: 'gap',
+        progress: '就绪',
+        profiles: [],
+        summaryApi: { mode: 'tavern' },
+        vectorApi: { mode: 'disabled' },
+        settings: { recentWindowSize: 16, topK: 8, maxPromptChars: 3200, showHaroFab: true, statusBarEnabled: true },
+        inspector: {
+            chatId: 'dev6-panel-guard',
+            sceneParticipation: { floor: 2, present: ['Eileen'], heardPlayer: [] },
+            protagonist: { id: '__USER__', name: '陈默', factCount: 0, coreCount: 0, soloCount: 0 },
+            npcs: [{ id: 'Eileen', name: '艾琳', aliases: [], abilities: [], factCount: 0, coreCount: 0 }],
+            archivedNpcs: [],
+            factCount: 0,
+            coveredFloorCount: 2,
+            pluginHiddenCount: 0
+        }
+    };
+    const actions = {
+        getState: () => state,
+        inspectAllFacts: () => ({ items: [] }),
+        inspectProtagonist: () => ({ items: [] }),
+        inspectNpc: () => ({ items: [] }),
+        listNarratorCandidates: () => [],
+        getStatusSnapshot: () => ({
+            storyTime: '第1天·夜',
+            location: '旧街区',
+            protagonist: { id: '__USER__', name: '陈默', state: '巡逻', overriddenFields: [] },
+            npcs: [{ id: 'Eileen', name: '艾琳', isPresent: true, state: '待命', overriddenFields: [] }],
+            presentNpcIds: ['Eileen'],
+            relations: []
+        }),
+        onPanelStateChange() {}
+    };
+    assert.equal(sandbox.mountMemoryWand(actions), true);
+    assert.equal(sandbox.openMemoryCenter('memories', { npcId: 'Eileen' }), true);
+    const panel = lastPopup.dlg.querySelector('#eg-memory-panel');
+    await panel.dispatch('click', panel.querySelector('[data-action="startPanelInlineStatus"][data-field="state"]'));
+    const panelInlineInp = panel.querySelector('input[data-panel-inline-input="state"]');
+    assert.ok(panelInlineInp);
+    panelInlineInp.value = '正在输入中的面板状态';
+    fakeDoc.activeElement = panelInlineInp;
+
+    sandbox.refreshMemoryPanel();
+    const keptPanelInp = panel.querySelector('input[data-panel-inline-input="state"]');
+    assert.ok(keptPanelInp, 'refreshMemoryPanel() 不应销毁正在编辑的行内状态输入框');
+    assert.equal(keptPanelInp.value, '正在输入中的面板状态', 'refreshMemoryPanel() 不应覆盖用户输入');
+
+    console.log('[PASS] 5. v0.9.0-dev.6 编辑器防刷新冲毁 + 主角 __USER__ 统一 + 失败明确提示');
+}
+
 console.log('=== Stage B 前端与验收全部测试通过 🚀 ===');

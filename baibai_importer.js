@@ -99,6 +99,80 @@ function normalizeTimestamp(leaf, delta) {
     return '';
 }
 
+function stripNpcNameBrackets(raw) {
+    if (typeof raw !== 'string') return '';
+    return raw
+        .replace(/[\u200B-\u200D\uFEFF\u00AD]/g, '')
+        .replace(/[（(][^）)]*[）)]|【[^】]*】|\[[^\]]*\]/g, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+}
+
+function normalizeNpcNameForDedup(raw) {
+    return stripNpcNameBrackets(raw).toLowerCase();
+}
+
+function matchExistingNpcId(graph, rawName) {
+    if (!graph || !graph.npcs || typeof rawName !== 'string') return null;
+    const trimmed = rawName.trim();
+    if (!trimmed) return null;
+
+    if (typeof graph.resolveNpcId === 'function') {
+        const resolved = graph.resolveNpcId(trimmed);
+        if (resolved && resolved !== '__USER__' && graph.npcs.has(resolved)) {
+            return resolved;
+        }
+        const clean = stripNpcNameBrackets(trimmed);
+        if (clean && clean !== trimmed) {
+            const resolvedClean = graph.resolveNpcId(clean);
+            if (resolvedClean && resolvedClean !== '__USER__' && graph.npcs.has(resolvedClean)) {
+                return resolvedClean;
+            }
+        }
+    }
+
+    const normTarget = normalizeNpcNameForDedup(trimmed);
+    if (!normTarget) return null;
+
+    const matchedIds = new Set();
+    for (const npc of graph.npcs.values()) {
+        if (!npc || !npc.id || npc.id === '__USER__') continue;
+        const forms = [npc.id, npc.name, ...(Array.isArray(npc.aliases) ? npc.aliases : [])];
+        for (const f of forms) {
+            if (normalizeNpcNameForDedup(f) === normTarget) {
+                matchedIds.add(npc.id);
+                break;
+            }
+        }
+    }
+    return matchedIds.size === 1 ? [...matchedIds][0] : null;
+}
+
+function resolveOrEnsureNpcForBaiBai(graph, rawName, registeredNpcIds) {
+    const trimmed = typeof rawName === 'string' ? rawName.trim() : '';
+    if (!trimmed) return trimmed;
+    const matchedId = matchExistingNpcId(graph, trimmed);
+    if (matchedId) {
+        const existing = graph.npcs.get(matchedId);
+        if (existing) {
+            const clean = stripNpcNameBrackets(trimmed);
+            const extras = [trimmed, clean].filter(a => a && a !== existing.id && a !== existing.name);
+            if (extras.length > 0) {
+                const prev = Array.isArray(existing.aliases) ? existing.aliases : [];
+                existing.aliases = [...new Set([...prev, ...extras])];
+            }
+        }
+        return matchedId;
+    }
+    const cleanName = stripNpcNameBrackets(trimmed) || trimmed;
+    const initialAliases = trimmed !== cleanName ? [trimmed] : [];
+    const newId = graph.ensureNpc(cleanName, cleanName, initialAliases);
+    if (newId && newId !== '__USER__') {
+        registeredNpcIds.add(newId);
+    }
+    return newId;
+}
+
 function isProtagonistName(name, protagonistName) {
     if (typeof name !== 'string') return false;
     const trimmed = name.trim();
@@ -1234,26 +1308,64 @@ export async function importBaiBaiToGraph(ctx, graph, options = {}) {
     let latestTimestamp = '';
     let maxImportedFloor = -1;
     const npcBefore = new Set(graph.npcs?.keys() || []);
+    const registeredNpcIds = new Set();
+
+    const mapNpcRef = rawId => {
+        if (typeof rawId !== 'string') return rawId;
+        const trimmed = rawId.trim();
+        if (!trimmed || trimmed === '__USER__' || trimmed === protagonistId) return trimmed;
+        if (isSkippedNpc(trimmed, protagonistName, isFilteredCardTitle)) return trimmed;
+        return resolveOrEnsureNpcForBaiBai(graph, trimmed, registeredNpcIds);
+    };
 
     for (const payload of toIngest) {
-        // 先确保所有非主角参与者已注册
+        // 先确保所有非主角参与者已按规范化去重解析并注册/合并别名
+        const mappedParticipants = [];
+        const seenParticipants = new Set();
         for (const npcId of payload.event.participants || []) {
             if (!isSkippedNpc(npcId, protagonistName, isFilteredCardTitle)) {
-                graph.ensureNpc(npcId, npcId);
+                const resolvedId = resolveOrEnsureNpcForBaiBai(graph, npcId, registeredNpcIds);
+                if (resolvedId && !seenParticipants.has(resolvedId)) {
+                    seenParticipants.add(resolvedId);
+                    mappedParticipants.push(resolvedId);
+                }
             }
         }
+        payload.event.participants = mappedParticipants;
+
+        const mappedStatusDelta = {};
+        for (const [rawKey, patch] of Object.entries(payload.statusDelta || {})) {
+            const targetKey = rawKey === '__USER__' ? '__USER__' : mapNpcRef(rawKey);
+            mappedStatusDelta[targetKey] = mappedStatusDelta[targetKey]
+                ? { ...mappedStatusDelta[targetKey], ...patch }
+                : patch;
+        }
+
+        const mappedRelationDelta = (payload.relationDelta || []).map(r => (r ? {
+            ...r,
+            from: mapNpcRef(r.from),
+            to: mapNpcRef(r.to),
+        } : r));
+
+        const mappedGrants = (payload.epistemicGrants || []).map(g => (g ? {
+            ...g,
+            npcId: mapNpcRef(g.npcId),
+        } : g));
 
         const cleanFacts = payload.facts.map(f => {
             const { __narratorBackground, ...rest } = f;
+            if (Array.isArray(rest.entities)) {
+                rest.entities = [...new Set(rest.entities.map(ent => mapNpcRef(ent)).filter(Boolean))];
+            }
             return rest;
         });
 
         await graph.ingestEvent({
             event: payload.event,
             facts: cleanFacts,
-            epistemicGrants: payload.epistemicGrants,
-            statusDelta: Object.keys(payload.statusDelta).length > 0 ? payload.statusDelta : null,
-            relationDelta: payload.relationDelta.length > 0 ? payload.relationDelta : null,
+            epistemicGrants: mappedGrants,
+            statusDelta: Object.keys(mappedStatusDelta).length > 0 ? mappedStatusDelta : null,
+            relationDelta: mappedRelationDelta.length > 0 ? mappedRelationDelta : null,
         }, { skipEmbedding: true, isFilteredCardTitle });
 
         // 强制维护 narratorBackground 与 knowledgeEdges 互斥不变量
@@ -1273,7 +1385,7 @@ export async function importBaiBaiToGraph(ctx, graph, options = {}) {
         // 执行 knowledge remove 撤销认知边
         if (payload.revokedKnowledge.length > 0) {
             for (const rk of payload.revokedKnowledge) {
-                graph.revokeKnowledge(rk.npcId, rk.factId);
+                graph.revokeKnowledge(mapNpcRef(rk.npcId), rk.factId);
             }
         }
 
@@ -1314,7 +1426,7 @@ export async function importBaiBaiToGraph(ctx, graph, options = {}) {
     graph.recomputeCurrentStoryTime?.();
 
     const importedNpcs = [];
-    for (const npcId of state.discoveredNpcs) {
+    for (const npcId of registeredNpcIds) {
         if (!npcBefore.has(npcId) && graph.npcs?.has(npcId)) {
             importedNpcs.push(npcId);
         }

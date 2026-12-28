@@ -65,6 +65,7 @@ function normalizeUiState(uiState = {}) {
         editingNpcId,
         inlineEdit,
         inlineRelEdit,
+        errorMessage: typeof uiState?.errorMessage === 'string' ? uiState.errorMessage.trim() : '',
         expandedCoreIds
     };
 }
@@ -237,7 +238,7 @@ export function renderStatusBarHtml(viewModel = {}, uiState = {}) {
     let protagonistCardHtml = '';
     if (showProtagonist) {
         const p = vm.protagonist;
-        const pId = String(p.id || p.name || '__USER__');
+        const pId = '__USER__';
         const pName = String(p.name || p.id || '主角');
         const pOverriddenSet = new Set(Array.isArray(p.overriddenFields) ? p.overriddenFields : []);
         const isEditingProtagonist = ui.editingNpcId === pId;
@@ -548,6 +549,7 @@ export function renderStatusBarHtml(viewModel = {}, uiState = {}) {
             <button type="button" role="tab" class="eg-sbar-tab ${ui.activeTab === 'relations' ? 'is-active' : ''}" data-sbar-action="switch-tab" data-sbar-tab="relations" aria-selected="${ui.activeTab === 'relations' ? 'true' : 'false'}">人物关系 (${vm.relations.length})</button>
             <button type="button" role="tab" class="eg-sbar-tab ${ui.activeTab === 'runtime' ? 'is-active' : ''}" data-sbar-action="switch-tab" data-sbar-tab="runtime" aria-selected="${ui.activeTab === 'runtime' ? 'true' : 'false'}">剧情与运行</button>
           </div>
+          ${ui?.errorMessage ? `<div class="eg-sbar-error" data-sbar-error="1" role="alert">${escapeHtml(ui.errorMessage)}</div>` : ''}
           ${ui.activeTab === 'npcs' ? `
           <div class="eg-sbar-scope-switch">
             <button type="button" class="eg-sbar-scope-btn ${!ui.showAllNpcs ? 'is-active' : ''}" data-sbar-action="set-npc-scope" data-sbar-scope="present">仅在场</button>
@@ -667,8 +669,34 @@ export function createStatusBarController(options = {}) {
         editingNpcId: null,
         inlineEdit: null,
         inlineRelEdit: null,
+        errorMessage: '',
         expandedCoreIds: new Set()
     };
+
+    function formatSaveError(res, fallback = '保存失败，请确认当前聊天已加载') {
+        if (res?.reason === 'backfill_running') return '正在执行记忆补缺，请稍后再改';
+        if (typeof res?.message === 'string' && res.message.trim()) return res.message.trim();
+        return fallback;
+    }
+
+    function focusStatusBarInput(inp) {
+        if (!inp) return;
+        try {
+            inp.focus?.();
+            if (typeof inp.value === 'string' && typeof inp.setSelectionRange === 'function') {
+                inp.setSelectionRange(inp.value.length, inp.value.length);
+            }
+        } catch {}
+    }
+
+    function isInputFocusedInRoot() {
+        if (!rootEl) return false;
+        const active = typeof document !== 'undefined' ? document.activeElement : null;
+        if (!active) return false;
+        const tag = String(active.tagName || '').toUpperCase();
+        if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') return false;
+        return containsNode(rootEl, active);
+    }
 
     function collectBatchPatch(npcId) {
         if (!rootEl || !npcId) return {};
@@ -740,7 +768,7 @@ export function createStatusBarController(options = {}) {
         return '';
     }
 
-    function syncVisibilityAndRender() {
+    function syncVisibilityAndRender(force = false) {
         if (!rootEl) return;
         const vm = extractNormalizedViewModel(lastViewModel);
         const visible = Boolean(vm.enabled && vm.hasActiveChat);
@@ -749,6 +777,7 @@ export function createStatusBarController(options = {}) {
             uiState.editingNpcId = null;
             uiState.inlineEdit = null;
             uiState.inlineRelEdit = null;
+            uiState.errorMessage = '';
         }
         rootEl.hidden = !visible;
         if (typeof rootEl.setAttribute === 'function' && typeof rootEl.removeAttribute === 'function') {
@@ -757,6 +786,10 @@ export function createStatusBarController(options = {}) {
         }
         rootEl.dataset.expanded = uiState.expanded ? 'true' : 'false';
         rootEl.dataset.activeTab = uiState.activeTab;
+        const isEditing = Boolean(uiState.editingNpcId || uiState.inlineEdit || uiState.inlineRelEdit || isInputFocusedInRoot());
+        if (visible && force !== true && isEditing && rootEl.innerHTML) {
+            return;
+        }
         rootEl.innerHTML = renderStatusBarHtml(lastViewModel, uiState);
     }
 
@@ -769,19 +802,20 @@ export function createStatusBarController(options = {}) {
 
         if (action === 'toggle-expand') {
             uiState.expanded = !uiState.expanded;
+            uiState.errorMessage = '';
             if (!uiState.expanded) {
                 uiState.editingNpcId = null;
                 uiState.inlineEdit = null;
                 uiState.inlineRelEdit = null;
             }
-            syncVisibilityAndRender();
+            syncVisibilityAndRender(true);
             return;
         }
 
         if (action === 'select-npc-chip' || action === 'select-protagonist-chip') {
             uiState.activeTab = 'npcs';
             uiState.expanded = true;
-            syncVisibilityAndRender();
+            syncVisibilityAndRender(true);
             return;
         }
 
@@ -813,7 +847,8 @@ export function createStatusBarController(options = {}) {
                 uiState.activeTab = nextTab;
                 uiState.inlineEdit = null;
                 uiState.inlineRelEdit = null;
-                syncVisibilityAndRender();
+                uiState.errorMessage = '';
+                syncVisibilityAndRender(true);
             }
             return;
         }
@@ -821,7 +856,7 @@ export function createStatusBarController(options = {}) {
         if (action === 'set-npc-scope') {
             const scope = readAttr(actionEl, 'sbarScope', 'data-sbar-scope');
             uiState.showAllNpcs = scope === 'all';
-            syncVisibilityAndRender();
+            syncVisibilityAndRender(true);
             return;
         }
 
@@ -829,8 +864,14 @@ export function createStatusBarController(options = {}) {
             const npcId = readAttr(actionEl, 'npcId', 'data-npc-id');
             if (!npcId) return;
             uiState.inlineEdit = null;
+            uiState.errorMessage = '';
             uiState.editingNpcId = uiState.editingNpcId === npcId ? null : npcId;
-            syncVisibilityAndRender();
+            syncVisibilityAndRender(true);
+            if (uiState.editingNpcId && typeof rootEl.querySelectorAll === 'function') {
+                const inputs = [...rootEl.querySelectorAll('input[data-sbar-input]')];
+                const firstInp = inputs.find(inp => readAttr(inp, 'npcId', 'data-npc-id') === uiState.editingNpcId);
+                focusStatusBarInput(firstInp);
+            }
             return;
         }
 
@@ -839,14 +880,24 @@ export function createStatusBarController(options = {}) {
             const field = readAttr(actionEl, 'sbarField', 'data-sbar-field');
             if (!npcId || !field) return;
             uiState.editingNpcId = null;
+            uiState.errorMessage = '';
             uiState.inlineEdit = { npcId, field };
-            syncVisibilityAndRender();
+            syncVisibilityAndRender(true);
+            if (typeof rootEl.querySelectorAll === 'function') {
+                const inputs = [...rootEl.querySelectorAll('input[data-sbar-inline-input]')];
+                const targetInp = inputs.find(inp =>
+                    readAttr(inp, 'npcId', 'data-npc-id') === npcId &&
+                    (readAttr(inp, 'sbarField', 'data-sbar-field') || readAttr(inp, 'sbarInlineInput', 'data-sbar-inline-input')) === field
+                );
+                focusStatusBarInput(targetInp);
+            }
             return;
         }
 
         if (action === 'cancel-inline-edit') {
             uiState.inlineEdit = null;
-            syncVisibilityAndRender();
+            uiState.errorMessage = '';
+            syncVisibilityAndRender(true);
             return;
         }
 
@@ -859,11 +910,16 @@ export function createStatusBarController(options = {}) {
                 const res = await onSaveOverride(npcId, field, val);
                 if (res?.ok !== false) {
                     uiState.inlineEdit = null;
-                    syncVisibilityAndRender();
+                    uiState.errorMessage = '';
+                    syncVisibilityAndRender(true);
+                } else {
+                    uiState.errorMessage = formatSaveError(res);
+                    syncVisibilityAndRender(true);
                 }
             } else {
                 uiState.inlineEdit = null;
-                syncVisibilityAndRender();
+                uiState.errorMessage = '';
+                syncVisibilityAndRender(true);
             }
             return;
         }
@@ -877,7 +933,11 @@ export function createStatusBarController(options = {}) {
                 const res = await onSaveOverride(npcId, field, val);
                 if (res?.ok !== false) {
                     uiState.editingNpcId = null;
-                    syncVisibilityAndRender();
+                    uiState.errorMessage = '';
+                    syncVisibilityAndRender(true);
+                } else {
+                    uiState.errorMessage = formatSaveError(res);
+                    syncVisibilityAndRender(true);
                 }
             }
             return;
@@ -889,7 +949,8 @@ export function createStatusBarController(options = {}) {
             const patch = collectBatchPatch(npcId);
             if (Object.keys(patch).length === 0) {
                 uiState.editingNpcId = null;
-                syncVisibilityAndRender();
+                uiState.errorMessage = '';
+                syncVisibilityAndRender(true);
                 return;
             }
             let res = { ok: true };
@@ -903,7 +964,11 @@ export function createStatusBarController(options = {}) {
             }
             if (res?.ok !== false) {
                 uiState.editingNpcId = null;
-                syncVisibilityAndRender();
+                uiState.errorMessage = '';
+                syncVisibilityAndRender(true);
+            } else {
+                uiState.errorMessage = formatSaveError(res);
+                syncVisibilityAndRender(true);
             }
             return;
         }
@@ -917,7 +982,11 @@ export function createStatusBarController(options = {}) {
                 if (res?.ok !== false) {
                     uiState.editingNpcId = null;
                     uiState.inlineEdit = null;
-                    syncVisibilityAndRender();
+                    uiState.errorMessage = '';
+                    syncVisibilityAndRender(true);
+                } else {
+                    uiState.errorMessage = formatSaveError(res, '恢复失败，请确认当前聊天已加载');
+                    syncVisibilityAndRender(true);
                 }
             }
             return;
@@ -927,14 +996,24 @@ export function createStatusBarController(options = {}) {
             const from = readAttr(actionEl, 'relFrom', 'data-rel-from');
             const to = readAttr(actionEl, 'relTo', 'data-rel-to');
             if (!from || !to) return;
+            uiState.errorMessage = '';
             uiState.inlineRelEdit = { from, to };
-            syncVisibilityAndRender();
+            syncVisibilityAndRender(true);
+            if (typeof rootEl.querySelectorAll === 'function') {
+                const inputs = [...rootEl.querySelectorAll('input[data-sbar-rel-input]')];
+                const targetInp = inputs.find(inp =>
+                    readAttr(inp, 'relFrom', 'data-rel-from') === from &&
+                    readAttr(inp, 'relTo', 'data-rel-to') === to
+                ) || inputs[0];
+                focusStatusBarInput(targetInp);
+            }
             return;
         }
 
         if (action === 'cancel-inline-rel') {
             uiState.inlineRelEdit = null;
-            syncVisibilityAndRender();
+            uiState.errorMessage = '';
+            syncVisibilityAndRender(true);
             return;
         }
 
@@ -948,11 +1027,16 @@ export function createStatusBarController(options = {}) {
                 const res = await onUpsertRelation(from, to, label);
                 if (res?.ok !== false) {
                     uiState.inlineRelEdit = null;
-                    syncVisibilityAndRender();
+                    uiState.errorMessage = '';
+                    syncVisibilityAndRender(true);
+                } else {
+                    uiState.errorMessage = formatSaveError(res);
+                    syncVisibilityAndRender(true);
                 }
             } else {
                 uiState.inlineRelEdit = null;
-                syncVisibilityAndRender();
+                uiState.errorMessage = '';
+                syncVisibilityAndRender(true);
             }
             return;
         }
@@ -965,7 +1049,11 @@ export function createStatusBarController(options = {}) {
                 const res = await onDeleteRelation(from, to);
                 if (res?.ok !== false) {
                     uiState.inlineRelEdit = null;
-                    syncVisibilityAndRender();
+                    uiState.errorMessage = '';
+                    syncVisibilityAndRender(true);
+                } else {
+                    uiState.errorMessage = formatSaveError(res, '删除失败，请确认当前聊天已加载');
+                    syncVisibilityAndRender(true);
                 }
             }
             return;
@@ -980,7 +1068,7 @@ export function createStatusBarController(options = {}) {
             } else {
                 uiState.expandedCoreIds.add(coreKey);
             }
-            syncVisibilityAndRender();
+            syncVisibilityAndRender(true);
             return;
         }
 
@@ -989,21 +1077,27 @@ export function createStatusBarController(options = {}) {
             uiState.editingNpcId = null;
             uiState.inlineEdit = null;
             uiState.inlineRelEdit = null;
+            uiState.errorMessage = '';
             if (typeof onToggleEnabled === 'function') {
                 await onToggleEnabled(false);
             }
-            syncVisibilityAndRender();
+            syncVisibilityAndRender(true);
         }
     }
 
     function handleRootKeydown(ev) {
         if (!ev) return;
+        const targetTag = String(ev.target?.tagName || '').toUpperCase();
+        if (targetTag === 'INPUT' || targetTag === 'TEXTAREA' || targetTag === 'SELECT') {
+            ev.stopPropagation?.();
+        }
         if (ev.key === 'Escape' && (uiState.inlineEdit || uiState.inlineRelEdit)) {
             ev.preventDefault?.();
             ev.stopPropagation?.();
             uiState.inlineEdit = null;
             uiState.inlineRelEdit = null;
-            syncVisibilityAndRender();
+            uiState.errorMessage = '';
+            syncVisibilityAndRender(true);
             return;
         }
         if (ev.key === 'Enter' && ev.target) {
@@ -1017,7 +1111,11 @@ export function createStatusBarController(options = {}) {
                     void Promise.resolve(onUpsertRelation(from, to, label)).then(res => {
                         if (res?.ok !== false) {
                             uiState.inlineRelEdit = null;
-                            syncVisibilityAndRender();
+                            uiState.errorMessage = '';
+                            syncVisibilityAndRender(true);
+                        } else {
+                            uiState.errorMessage = formatSaveError(res);
+                            syncVisibilityAndRender(true);
                         }
                     });
                 }
@@ -1030,9 +1128,13 @@ export function createStatusBarController(options = {}) {
                 ev.preventDefault?.();
                 const val = typeof ev.target.value === 'string' ? ev.target.value : '';
                 void Promise.resolve(onSaveOverride(npcId, inputField, val)).then(res => {
-                    if (isInlineInput && res?.ok !== false) {
-                        uiState.inlineEdit = null;
-                        syncVisibilityAndRender();
+                    if (res?.ok !== false) {
+                        if (isInlineInput) uiState.inlineEdit = null;
+                        uiState.errorMessage = '';
+                        syncVisibilityAndRender(true);
+                    } else {
+                        uiState.errorMessage = formatSaveError(res);
+                        syncVisibilityAndRender(true);
                     }
                 });
                 return;
@@ -1048,7 +1150,7 @@ export function createStatusBarController(options = {}) {
                 if (coreKey) {
                     if (uiState.expandedCoreIds.has(coreKey)) uiState.expandedCoreIds.delete(coreKey);
                     else uiState.expandedCoreIds.add(coreKey);
-                    syncVisibilityAndRender();
+                    syncVisibilityAndRender(true);
                 }
             } else if (actionName === 'start-inline-edit' && ev.key === 'Enter') {
                 ev.preventDefault?.();
@@ -1056,8 +1158,9 @@ export function createStatusBarController(options = {}) {
                 const field = readAttr(actionEl, 'sbarField', 'data-sbar-field');
                 if (npcId && field) {
                     uiState.editingNpcId = null;
+                    uiState.errorMessage = '';
                     uiState.inlineEdit = { npcId, field };
-                    syncVisibilityAndRender();
+                    syncVisibilityAndRender(true);
                 }
             }
         }
@@ -1143,7 +1246,7 @@ export function createStatusBarController(options = {}) {
         }
 
         bindGlobalListeners();
-        syncVisibilityAndRender();
+        syncVisibilityAndRender(true);
         return true;
     }
 
@@ -1156,6 +1259,7 @@ export function createStatusBarController(options = {}) {
                 uiState.editingNpcId = null;
                 uiState.inlineEdit = null;
                 uiState.inlineRelEdit = null;
+                uiState.errorMessage = '';
                 uiState.expandedCoreIds.clear();
             }
             lastChatId = nextChatId;
@@ -1169,12 +1273,13 @@ export function createStatusBarController(options = {}) {
     }
 
     function collapse() {
-        if (uiState.expanded || uiState.editingNpcId || uiState.inlineEdit || uiState.inlineRelEdit) {
+        if (uiState.expanded || uiState.editingNpcId || uiState.inlineEdit || uiState.inlineRelEdit || uiState.errorMessage) {
             uiState.expanded = false;
             uiState.editingNpcId = null;
             uiState.inlineEdit = null;
             uiState.inlineRelEdit = null;
-            syncVisibilityAndRender();
+            uiState.errorMessage = '';
+            syncVisibilityAndRender(true);
         }
     }
 
@@ -1183,7 +1288,7 @@ export function createStatusBarController(options = {}) {
             uiState.activeTab = tab;
         }
         uiState.expanded = true;
-        syncVisibilityAndRender();
+        syncVisibilityAndRender(true);
     }
 
     function unmount() {

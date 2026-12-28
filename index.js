@@ -1567,7 +1567,11 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
             graph._lastPromptedConsolidationKey = null;
         }
         const protagonistProfile = resolveProtagonistProfile(context, rawChat);
-        setExtensionPrompt(BUILD_PROMPT_TAG, `${buildGraphRulesText(s, protagonistProfile)}\n\n${timelineConstraint}\n\nAdditional constraints:\n${extraConstraints.join('\n')}${consolidateTagBlock}`, extension_prompt_types.IN_CHAT, 1);
+        const statusHintBlock = s?.statusBarEnabled !== false
+            ? buildStatusAndRelationsHintBlock(graph, context, rawChat, followState?.presentNpcs || getSceneParticipation(rawChat)?.present, 600)
+            : '';
+        const statusHintSuffix = statusHintBlock ? `\n\n${statusHintBlock}` : '';
+        setExtensionPrompt(BUILD_PROMPT_TAG, `${buildGraphRulesText(s, protagonistProfile)}\n\n${timelineConstraint}\n\nAdditional constraints:\n${extraConstraints.join('\n')}${statusHintSuffix}${consolidateTagBlock}`, extension_prompt_types.IN_CHAT, 1);
         }
     }
 
@@ -2518,9 +2522,85 @@ Rules:
 11. Set "isSecret":true ONLY for deliberate secrets, private conspiracies, hidden items/disguises, or undisclosed private matters; ordinary dialogue, public actions, and visible scene changes must be "isSecret":false.
 12. "location" must strictly match the current place explicitly stated in the prose; if no scene change occurred, keep the current scene location and never use a distant place merely mentioned in dialogue.`;
 
-const GRAPH_STATUS_BAR_ADDON = `Optional status-bar delta fields inside <ta_graph_delta> JSON (emit ONLY on real changes):
-- "status": {"<character_or_protagonist>":{"state":"...","mood":"...","outfit":"...","goal":"...","location":"...","items":"...","personality":"..."}} (record state changes for both NPCs and the protagonist/player; include notable held/carried "items" changes and "personality"/temperament traits; only output keys that substantively changed this turn; fill "" to clear an old item; present characters inherit top-level "location" by default so do not repeat it)
-- "relations": [{"from":"<charA_or_protagonist>","to":"<charB_or_protagonist>","label":"<brief relationship/attitude>"}] (only output when a relationship changes; keep label concise)`;
+const GRAPH_STATUS_BAR_ADDON = `Optional status-bar delta fields inside <ta_graph_delta> JSON:
+- "status": {"<character_or_protagonist>":{"state":"...","mood":"...","outfit":"...","goal":"...","location":"...","items":"...","personality":"..."}}
+  * Record status for BOTH present/appearing NPCs and the protagonist/player.
+  * Output not only when a field substantively changes this turn, but ALSO proactively fill in "personality" (性格), "items" (持有物), "goal" (当前目标), "outfit", "mood", "state", and "location" whenever they are still unrecorded/empty in the graph and already evident from the story or setting.
+  * All values MUST be concise Chinese strings (separate multiple items with "、", e.g. "黑曜石魔杖、加密手机"). Fill "" to clear an old item; present characters inherit top-level "location" by default so do not repeat it unless different.
+- "relations": [{"from":"<charA_or_protagonist>","to":"<charB_or_protagonist>","label":"<concise Chinese relationship/attitude>"}]
+  * Cover BOTH Protagonist↔NPC and NPC↔NPC relationships.
+  * Do NOT wait for the prose to literally spell out label words like "战友/师徒/恋人": whenever two characters show a clear relationship through shared identity (e.g. fellow magical girls / 同为魔法少女), fighting side by side, cooperation, protection, mentoring, hierarchy, kinship, romance, or hostility—and it is not yet recorded in the graph (or has progressed/shifted)—proactively synthesize and output a concise Chinese label (e.g. "战友，并肩作战的魔法少女同伴").`;
+
+function buildStatusAndRelationsHintBlock(targetGraph, context, rawChat, presentIds = [], maxChars = 600) {
+    if (!targetGraph || typeof targetGraph.getEffectiveStatusSnapshot !== 'function') return '';
+    const { userNames, protagonistName } = resolveProtagonistIdentity(context, rawChat);
+    const snap = targetGraph.getEffectiveStatusSnapshot({
+        sceneParticipation: Array.isArray(presentIds) ? presentIds : [],
+        protagonistName,
+        userNames
+    });
+    if (!snap) return '';
+
+    const fieldLabels = [
+        ['personality', '性格'],
+        ['items', '持有物'],
+        ['goal', '目标'],
+        ['outfit', '衣着'],
+        ['mood', '情绪'],
+        ['state', '状态']
+    ];
+    const formatCharLine = (charObj, displayName) => {
+        if (!charObj || !displayName) return '';
+        const missing = [];
+        const known = [];
+        for (const [key, label] of fieldLabels) {
+            const val = typeof charObj[key] === 'string' ? charObj[key].trim() : '';
+            if (!val) missing.push(label);
+            else if (known.length < 2 && (key === 'state' || key === 'mood' || key === 'goal')) {
+                known.push(`${label}=${val.slice(0, 16)}`);
+            }
+        }
+        const parts = [];
+        if (missing.length > 0) parts.push(`待补：${missing.join('、')}`);
+        if (known.length > 0) parts.push(`已知：${known.join('；')}`);
+        return parts.length > 0 ? `${displayName}（${parts.join('；')}）` : `${displayName}（状态完整）`;
+    };
+
+    const charLines = [];
+    if (snap.protagonist) {
+        const pName = snap.protagonist.name || protagonistName || '主角';
+        const line = formatCharLine(snap.protagonist, `${pName}[主角]`);
+        if (line) charLines.push(line);
+    }
+    const npcs = Array.isArray(snap.npcs) ? snap.npcs : [];
+    const sortedNpcs = [
+        ...npcs.filter(n => n?.isPresent),
+        ...npcs.filter(n => !n?.isPresent)
+    ];
+    for (const npc of sortedNpcs) {
+        if (charLines.length >= 8) break;
+        const line = formatCharLine(npc, npc.name || npc.id);
+        if (line) charLines.push(line);
+    }
+
+    const rels = Array.isArray(snap.relations) ? snap.relations.slice(0, 18) : [];
+    const relLine = rels.length > 0
+        ? `已有关系：${rels.map(r => `${r.fromName || r.from}→${r.toName || r.to}:${String(r.label || '').trim().slice(0, 20)}`).join('；')}`
+        : '已有关系：当前暂无已记录人物关系，请根据剧情互动与共同身份主动建立';
+
+    const header = '[当前状态空缺与人物关系摘要]';
+    const lines = [header];
+    if (charLines.length > 0) {
+        lines.push(`角色状态：${charLines.join(' | ')}`);
+    }
+    lines.push(relLine);
+
+    let out = lines.join('\n');
+    if (out.length > maxChars) {
+        out = `${out.slice(0, Math.max(0, maxChars - 1))}…`;
+    }
+    return out;
+}
 
 function buildProtagonistPromptBlock({ protagonistName = '', protagonistPersona = '' } = {}) {
     const cleanName = typeof protagonistName === 'string' ? protagonistName.trim() : '';
@@ -2546,9 +2626,16 @@ function buildProtagonistPromptBlock({ protagonistName = '', protagonistPersona 
 }
 
 export function buildGraphRulesText(settings = getSettings(), protagonistProfile = null) {
-    const base = settings?.statusBarEnabled !== false
-        ? `${GRAPH_RULES_TEXT}\n\n${GRAPH_STATUS_BAR_ADDON}`
+    const statusBarOn = settings?.statusBarEnabled !== false;
+    const rulesWithExample = statusBarOn
+        ? GRAPH_RULES_TEXT.replace(
+            `"confidence":<0-1>}]}`,
+            `"confidence":<0-1>}],\n "status":{"<character_or_protagonist>":{"state":"...","mood":"...","outfit":"...","goal":"...","items":"...","personality":"..."}},\n "relations":[{"from":"<charA>","to":"<charB>","label":"<concise Chinese relationship>"}]}`
+        )
         : GRAPH_RULES_TEXT;
+    const base = statusBarOn
+        ? `${rulesWithExample}\n\n${GRAPH_STATUS_BAR_ADDON}`
+        : rulesWithExample;
     const resolvedProfile = protagonistProfile || (typeof getContext === 'function' ? resolveProtagonistProfile(getContext(), getContext()?.chat) : null);
     const protagonistBlock = buildProtagonistPromptBlock({
         protagonistName: resolvedProfile?.name,
@@ -3447,7 +3534,9 @@ const wandActions = {
             if (!chatId || chatId !== activeGraphChatId || backfillJob) {
                 return { ok: false, reason: backfillJob ? 'backfill_running' : 'invalid_chat' };
             }
-            const res = graph.setManualStatusOverride(npcId, field, value);
+            const { userNames } = resolveProtagonistIdentity(getContext(), getContext()?.chat);
+            const targetNpcId = (npcId === '__USER__' || isUserIdentity(npcId, userNames)) ? '__USER__' : npcId;
+            const res = graph.setManualStatusOverride(targetNpcId, field, value);
             if (!res?.ok) return res;
             if (mounted && currentChatId() === chatId) {
                 renderStatusBar();
@@ -3519,7 +3608,9 @@ const wandActions = {
             if (!chatId || chatId !== activeGraphChatId || backfillJob) {
                 return { ok: false, reason: backfillJob ? 'backfill_running' : 'invalid_chat' };
             }
-            const res = graph.setManualStatusOverridesBatch(npcId, patch);
+            const { userNames } = resolveProtagonistIdentity(getContext(), getContext()?.chat);
+            const targetNpcId = (npcId === '__USER__' || isUserIdentity(npcId, userNames)) ? '__USER__' : npcId;
+            const res = graph.setManualStatusOverridesBatch(targetNpcId, patch);
             if (!res?.ok) return res;
             if (mounted && currentChatId() === chatId) {
                 renderStatusBar();

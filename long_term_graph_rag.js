@@ -190,6 +190,76 @@ export function statusFieldMaxLen(field) {
     return (field === 'items' || field === 'personality') ? 120 : 60;
 }
 
+const STATUS_FIELD_ALIASES = {
+    items: ['inventory'],
+    goal: ['goals'],
+    personality: ['traits'],
+    outfit: ['clothing', 'clothes'],
+    mood: ['emotion'],
+};
+
+export function normalizeStatusFieldValue(field, rawVal) {
+    if (rawVal === undefined) return undefined;
+    if (rawVal === null || rawVal === '') return '';
+    if (typeof rawVal === 'string') {
+        return rawVal.trim().slice(0, statusFieldMaxLen(field));
+    }
+    if (Array.isArray(rawVal)) {
+        const seen = new Set();
+        const parts = [];
+        for (const item of rawVal) {
+            if (typeof item !== 'string' && typeof item !== 'number') continue;
+            const trimmed = String(item).trim();
+            if (!trimmed || seen.has(trimmed)) continue;
+            seen.add(trimmed);
+            parts.push(trimmed);
+        }
+        return parts.join('、').slice(0, statusFieldMaxLen(field));
+    }
+    return undefined;
+}
+
+export function extractNormalizedStatusFields(fieldsObj) {
+    if (!fieldsObj || typeof fieldsObj !== 'object' || Array.isArray(fieldsObj)) return {};
+    const out = {};
+    for (const field of STATUS_FIELDS) {
+        let hasVal = Object.prototype.hasOwnProperty.call(fieldsObj, field) && fieldsObj[field] !== undefined;
+        let rawVal = hasVal ? fieldsObj[field] : undefined;
+        if (!hasVal) {
+            const aliases = STATUS_FIELD_ALIASES[field];
+            if (aliases) {
+                for (const alias of aliases) {
+                    if (Object.prototype.hasOwnProperty.call(fieldsObj, alias) && fieldsObj[alias] !== undefined) {
+                        rawVal = fieldsObj[alias];
+                        hasVal = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!hasVal) continue;
+        const cleanVal = normalizeStatusFieldValue(field, rawVal);
+        if (cleanVal !== undefined) {
+            out[field] = cleanVal;
+        }
+    }
+    return out;
+}
+
+export function normalizeNpcMatchKey(raw) {
+    if (typeof raw !== 'string') return '';
+    const stripped = raw.replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
+    if (!stripped) return '';
+    return stripped
+        .replace(/（[^）]*）/g, '')
+        .replace(/\([^)]*\)/g, '')
+        .replace(/【[^】]*】/g, '')
+        .replace(/\[[^\]]*\]/g, '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .toLowerCase();
+}
+
 function cloneStatusOverrideFieldMap(fieldMap) {
     const out = {};
     if (!fieldMap || typeof fieldMap !== 'object') return out;
@@ -642,6 +712,24 @@ export class LongTermEpistemicGraph {
         return 'f' + (++this.factSeq);
     }
 
+    findExistingNpcByNormalizedName(raw) {
+        if (typeof raw !== 'string') return null;
+        const normKey = normalizeNpcMatchKey(raw);
+        if (!normKey || (normKey.length < 2 && !/[\u4E00-\u9FFF]/.test(normKey))) {
+            return null;
+        }
+        const matchedIds = new Set();
+        for (const npc of this.npcs.values()) {
+            if (!npc || !npc.id) continue;
+            if (normalizeNpcMatchKey(npc.id) === normKey ||
+                (typeof npc.name === 'string' && normalizeNpcMatchKey(npc.name) === normKey) ||
+                (Array.isArray(npc.aliases) && npc.aliases.some(a => typeof a === 'string' && normalizeNpcMatchKey(a) === normKey))) {
+                matchedIds.add(npc.id);
+            }
+        }
+        return matchedIds.size === 1 ? [...matchedIds][0] : null;
+    }
+
     resolveNpcId(nameOrAlias) {
         if (typeof nameOrAlias !== 'string') return nameOrAlias;
         const trimmed = nameOrAlias.trim();
@@ -663,6 +751,10 @@ export class LongTermEpistemicGraph {
             if (typeof archivedId === 'string' && archivedId.toLowerCase() === lower) {
                 return archivedId;
             }
+        }
+        const normalizedMatch = this.findExistingNpcByNormalizedName(trimmed);
+        if (normalizedMatch) {
+            return normalizedMatch;
         }
         return trimmed;
     }
@@ -1794,26 +1886,14 @@ export class LongTermEpistemicGraph {
                 for (const [rawName, fieldsObj] of rawStatusEntries) {
                     if (isBlockedNpcName(rawName)) continue;
                     const npcId = this.resolveNpcId(rawName.trim());
+                    const normalizedFields = extractNormalizedStatusFields(fieldsObj);
+                    if (Object.keys(normalizedFields).length === 0) continue;
                     let bucket = candidateByNpc.get(npcId);
-                    for (const field of STATUS_FIELDS) {
-                        if (!Object.prototype.hasOwnProperty.call(fieldsObj, field) || fieldsObj[field] === undefined) {
-                            continue;
-                        }
-                        const rawVal = fieldsObj[field];
-                        let cleanVal;
-                        if (rawVal === null || rawVal === '') {
-                            cleanVal = '';
-                        } else if (typeof rawVal === 'string') {
-                            cleanVal = rawVal.trim().slice(0, statusFieldMaxLen(field));
-                        } else {
-                            continue;
-                        }
-                        if (!bucket) {
-                            bucket = {};
-                            candidateByNpc.set(npcId, bucket);
-                        }
-                        bucket[field] = cleanVal;
+                    if (!bucket) {
+                        bucket = {};
+                        candidateByNpc.set(npcId, bucket);
                     }
+                    Object.assign(bucket, normalizedFields);
                 }
 
                 const prunedStatusDelta = {};
@@ -2122,6 +2202,32 @@ export class LongTermEpistemicGraph {
         };
     }
 
+    _getDefaultManualStatusFloor(resolvedNpc) {
+        let maxFloor = this._getMaxPresenceOrEventFloor();
+        const existingOv = this.statusOverrides.get(resolvedNpc);
+        if (existingOv && typeof existingOv === 'object') {
+            for (const f of STATUS_FIELDS) {
+                const ov = existingOv[f];
+                if (ov && typeof ov === 'object' && Number.isFinite(Number(ov.floor))) {
+                    const ovFloor = Math.floor(Number(ov.floor));
+                    if (ovFloor > maxFloor) maxFloor = ovFloor;
+                }
+            }
+        }
+        for (const ev of this.events.values()) {
+            if (!ev || !Number.isFinite(ev.messageId) || ev.messageId < 0) continue;
+            const floorNum = Math.floor(ev.messageId);
+            if (floorNum <= maxFloor) continue;
+            const inParticipants = Array.isArray(ev.participants) && ev.participants.some(p => this.resolveNpcId(p) === resolvedNpc);
+            const inEarlier = Array.isArray(ev.earlierParticipants) && ev.earlierParticipants.some(p => this.resolveNpcId(p) === resolvedNpc);
+            const inStatusDelta = ev.statusDelta && typeof ev.statusDelta === 'object' && Object.keys(ev.statusDelta).some(k => this.resolveNpcId(k) === resolvedNpc);
+            if (inParticipants || inEarlier || inStatusDelta) {
+                maxFloor = floorNum;
+            }
+        }
+        return Math.max(0, maxFloor);
+    }
+
     setManualStatusOverride(npcId, field, value, floor = null) {
         if (typeof field !== 'string' || !STATUS_FIELDS.includes(field)) {
             return { ok: false, reason: 'invalid_field' };
@@ -2136,7 +2242,7 @@ export class LongTermEpistemicGraph {
             : this.ensureNpc(candidateId);
         const effectiveFloor = (floor !== null && floor !== undefined && Number.isFinite(Number(floor)))
             ? Math.max(0, Math.floor(Number(floor)))
-            : this._getMaxNonNegativeEventFloor();
+            : this._getDefaultManualStatusFloor(resolvedNpc);
         const cleanValue = value == null ? '' : String(value).trim().slice(0, statusFieldMaxLen(field));
 
         const existing = this.statusOverrides.get(resolvedNpc) || {};
@@ -2164,9 +2270,13 @@ export class LongTermEpistemicGraph {
         if (fieldsToUpdate.length === 0) {
             return { ok: false, reason: 'no_valid_fields' };
         }
+        const candidateId = this.resolveNpcId(rawNpc);
+        const resolvedTarget = (rawNpc === '__USER__' || candidateId === '__USER__')
+            ? '__USER__'
+            : candidateId;
         const effectiveFloor = (floor !== null && floor !== undefined && Number.isFinite(Number(floor)))
             ? Math.max(0, Math.floor(Number(floor)))
-            : this._getMaxNonNegativeEventFloor();
+            : this._getDefaultManualStatusFloor(resolvedTarget);
         let resolvedNpc = '';
         const updatedFields = [];
         for (const field of fieldsToUpdate) {
@@ -2367,7 +2477,7 @@ export class LongTermEpistemicGraph {
                 userNamesRaw.push(u.trim());
             }
         }
-        const userIdSet = new Set();
+        const userIdSet = new Set(['__USER__']);
         for (const u of userNamesRaw) {
             if (typeof u === 'string' && u.trim()) {
                 const trimmed = u.trim();
@@ -2688,11 +2798,16 @@ export class LongTermEpistemicGraph {
                             bestIsOverride = candIsOverride;
                             bestIsMatched = isMatched;
                         } else if (candFloor === maxFloor) {
-                            if (isMatched && !bestIsMatched) {
+                            if (candIsOverride && !bestIsOverride) {
+                                maxFloor = candFloor;
+                                bestValue = candValue;
+                                bestIsOverride = true;
+                                bestIsMatched = isMatched;
+                            } else if (candIsOverride === bestIsOverride && ((isMatched && !bestIsMatched) || (!bestIsMatched && uid === '__USER__'))) {
                                 maxFloor = candFloor;
                                 bestValue = candValue;
                                 bestIsOverride = candIsOverride;
-                                bestIsMatched = true;
+                                bestIsMatched = isMatched || uid === '__USER__';
                             }
                         }
                     }
