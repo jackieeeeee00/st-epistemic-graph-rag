@@ -586,6 +586,25 @@ function findCellByPatterns(headers, row, patterns) {
     return '';
 }
 
+export function detectRowExplicitPresence(headers, row) {
+    if (!Array.isArray(headers) || headers.length === 0) return false;
+    const hasPositiveCol = headers.some(h => h && !/^row_id$/i.test(h) && /是否在场|在场状态|当前在场/.test(h));
+    if (hasPositiveCol) {
+        const val = findCellByPatterns(headers, row, [/是否在场|在场状态|当前在场/]);
+        if (!val) return false;
+        if (/^(是|true|1|在场|当前在场|yes)$/i.test(val)) return true;
+        if (/^(否|false|0|离场|已离场|不在场|离开|no)$/i.test(val)) return false;
+        return false;
+    }
+    const hasNegativeCol = headers.some(h => h && !/^row_id$/i.test(h) && /是否离场|离场/.test(h));
+    if (hasNegativeCol) {
+        const val = findCellByPatterns(headers, row, [/是否离场/, /离场/]);
+        if (!val) return false;
+        return /^(否|false|0|在场|未离场|当前在场|no)$/i.test(val);
+    }
+    return false;
+}
+
 function formatRowReadable(headers, row) {
     const parts = [];
     for (let i = 0; i < headers.length; i++) {
@@ -679,8 +698,7 @@ export function buildShujukuImportPreview(tableData, options = {}) {
             for (const row of rows) {
                 const npcName = findCellByPatterns(headers, row, [/^(姓名|名字|人物名称|角色名|名称)$/]) || String(row[1] ?? '').trim();
                 if (!npcName) continue;
-                const leaveVal = findCellByPatterns(headers, row, [/是否离场/, /离场/]);
-                const present = !/^(是|true|1|离场|已离场)$/i.test(leaveVal);
+                const present = detectRowExplicitPresence(headers, row);
                 const relVal = findCellByPatterns(headers, row, [/关系|态度|好感|印象|立场/]);
                 let fieldsCount = 0;
                 for (let i = 0; i < headers.length; i++) {
@@ -769,7 +787,8 @@ export async function applyShujukuDirectImport(graph, tableData, options = {}) {
         selectedSheetKeys = null,
         knowerMode = 'mentioned',
         protagonistName = '',
-        currentFloor = 0
+        currentFloor = 0,
+        syncPresence = false
     } = options;
 
     const entries = getSheetEntries(tableData);
@@ -978,8 +997,7 @@ export async function applyShujukuDirectImport(graph, tableData, options = {}) {
                 continue;
             }
 
-            const leaveVal = findCellByPatterns(headers, row, [/是否离场/, /离场/]);
-            const present = !/^(是|true|1|离场|已离场)$/i.test(leaveVal);
+            const present = syncPresence === true && detectRowExplicitPresence(headers, row) === true;
             if (present && npcId && npcId !== '__USER__' && !presentNpcIds.includes(npcId)) {
                 presentNpcIds.push(npcId);
             }
@@ -1105,7 +1123,7 @@ export async function applyShujukuDirectImport(graph, tableData, options = {}) {
         }
     }
 
-    if (presentNpcIds.length > 0 && graph.messagePresence instanceof Map) {
+    if (syncPresence === true && presentNpcIds.length > 0 && graph.messagePresence instanceof Map) {
         const existingSet = graph.messagePresence.get(floor);
         if (!existingSet || existingSet.size === 0) {
             graph.messagePresence.set(floor, new Set(presentNpcIds));

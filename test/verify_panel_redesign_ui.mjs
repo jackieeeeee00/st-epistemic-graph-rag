@@ -777,6 +777,7 @@ function parseHtmlFragment(html) {
         }
     };
 
+    let mockPresentIds = ['Eileen'];
     const actions = {
         getState: () => state,
         inspectAllFacts: () => ({ items: manyFacts }),
@@ -787,10 +788,18 @@ function parseHtmlFragment(html) {
             storyTime: '第3天·黄昏',
             location: '旧港区仓库',
             protagonist: { id: '__USER__', name: '陈默', location: '旧港区仓库', state: '警戒', mood: '冷静', overriddenFields: [] },
-            npcs: [{ id: 'Eileen', name: '艾琳', isPresent: true, location: '二层', state: '架起望远镜', mood: '紧张', overriddenFields: [] }],
-            presentNpcIds: ['Eileen'],
+            npcs: [{ id: 'Eileen', name: '艾琳', isPresent: mockPresentIds.includes('Eileen'), location: '二层', state: '架起望远镜', mood: '紧张', overriddenFields: [] }],
+            presentNpcIds: [...mockPresentIds],
             relations: [{ from: 'Eileen', to: '__USER__', label: '搭档', fromName: '艾琳', toName: '陈默' }]
         }),
+        async setNpcPresence(npcId, present) {
+            mockPresentIds = present ? [npcId] : [];
+            return { ok: true, npcId, present: Boolean(present), presentNpcIds: [...mockPresentIds] };
+        },
+        async clearAllPresence() {
+            mockPresentIds = [];
+            return { ok: true, clearedCount: 1 };
+        },
         onPanelStateChange() {}
     };
 
@@ -841,7 +850,22 @@ function parseHtmlFragment(html) {
     const loadedCards = panel.querySelectorAll('.eg-memory-card').length;
     assert.equal(loadedCards, 65, `.eg-memory-workbench 触底滚动后应追载至全部 65 张卡片，实际=${loadedCards}`);
 
-    console.log('[PASS] 4. 移动端一体化滚动分页 + 全员当前状态速览一键折叠与芯片防错位');
+    // 4c. 全员状态速览「全员设为离场」按钮与单角色卡「在场/离场」一键切换按钮
+    const clearAllBtn = panel.querySelector('[data-action="clearAllPresence"]');
+    assert.ok(clearAllBtn, '存在在场角色时全员状态速览应渲染「全员设为离场」按钮');
+    await panel.dispatch('click', clearAllBtn);
+    assert.deepEqual(mockPresentIds, [], '点击「全员设为离场」后应清空在场名单');
+    assert.equal(panel.querySelector('[data-action="clearAllPresence"]'), null, '全员离场后应隐藏「全员设为离场」按钮');
+
+    assert.equal(sandbox.openMemoryCenter('memories', { npcId: 'Eileen' }), true);
+    const toggleBtn = panel.querySelector('[data-action="toggleNpcPresence"]');
+    assert.ok(toggleBtn, '单角色档案卡头部应渲染在场/离场切换按钮');
+    assert.equal(toggleBtn.dataset.nextPresent, '1', '当前离场时 nextPresent 应为 1');
+    await panel.dispatch('click', toggleBtn);
+    assert.deepEqual(mockPresentIds, ['Eileen'], '点击离场按钮后应将艾琳设为在场');
+    assert.equal(panel.querySelector('[data-action="toggleNpcPresence"]')?.dataset.nextPresent, '0', '切换为在场后 nextPresent 应变为 0');
+
+    console.log('[PASS] 4. 移动端一体化滚动分页 + 全员当前状态速览一键折叠与芯片防错位 + 手动在场/离场切换');
 }
 
 console.log('=== Stage B 前端与验收全部测试通过 🚀 ===');

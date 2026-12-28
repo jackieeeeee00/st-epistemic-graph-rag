@@ -58,6 +58,7 @@ let shujukuDraft = {
     selectedKeys: new Set(),
     mode: 'direct',
     knowerMode: 'mentioned',
+    syncPresence: false,
     running: false,
     progressText: '',
     resultText: '',
@@ -213,6 +214,8 @@ function renderShujukuPreview(panel) {
     if (knowerWrap) knowerWrap.hidden = shujukuDraft.mode !== 'direct';
     const knowerSelect = box.querySelector?.('[data-wb="shujukuKnowerMode"]');
     if (knowerSelect) knowerSelect.value = shujukuDraft.knowerMode;
+    const syncPresenceEl = box.querySelector?.('[data-wb="shujukuSyncPresence"]');
+    if (syncPresenceEl) syncPresenceEl.checked = Boolean(shujukuDraft.syncPresence);
 
     const runBtn = box.querySelector?.('[data-action="shujukuRunImport"]');
     if (runBtn) {
@@ -243,6 +246,7 @@ function loadShujukuPreviewIntoPanel({ source, rawJson = '', isolationKey = '' }
     shujukuDraft.isolationKey = res.isolationKey || isolationKey || '';
     shujukuDraft.preview = res;
     shujukuDraft.selectedKeys = new Set((res.sheets || []).map(s => String(s.key)));
+    shujukuDraft.syncPresence = false;
     shujukuDraft.progressText = '';
     shujukuDraft.resultText = '';
     shujukuDraft.resultError = false;
@@ -677,7 +681,7 @@ function panelHtml(state = {}) {
     const pluginHiddenCount = Number(inspector.pluginHiddenCount) || 0;
     const timelineLabel = inspector.timeAnchor?.currentLabel ? ` · 时间轴：${escapeHtml(inspector.timeAnchor.currentLabel)}` : '';
     const chatLabel = inspector.chatId || state.chatName || (state.hasChat ? '当前聊天' : '未打开聊天');
-    const version = "v0.9.0-dev.3";
+    const version = "v0.9.0-dev.4";
     const snapRelCount = typeof actions?.getStatusSnapshot === 'function'
         ? (actions.getStatusSnapshot()?.relations?.length || 0)
         : 0;
@@ -1088,6 +1092,7 @@ function backfillTabHtml(state = {}) {
                 <option value="narrator">仅主角与旁白背景</option>
               </select>
             </div>
+            <label class="eg-baibai-checkbox"><input type="checkbox" data-wb="shujukuSyncPresence"> <span>同步表格「是否离场=否」为当前在场（默认关闭，防止全部历史角色同时标为在场）</span></label>
             <div class="eg-hint-text" data-wb="shujukuProgress" hidden></div>
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
               <button class="eg-btn eg-btn-accent" type="button" data-action="shujukuRunImport">确认导入到哈罗</button>
@@ -1616,10 +1621,11 @@ function renderProfileCardHtml({ isAllView, isProtagonistView, selectedNpcId, cu
               </div>
             </div>
             ${!panelAllStatusCollapsed ? `
-              ${(snap?.storyTime || snap?.location) ? `
+              ${(snap?.storyTime || snap?.location || presentSet.size > 0) ? `
                 <div class="eg-profile-title-wrap">
                   ${snap?.storyTime ? `<span class="eg-tag">🕒 ${escapeHtml(snap.storyTime)}</span>` : ''}
                   ${snap?.location ? `<span class="eg-tag">📍 ${escapeHtml(snap.location)}</span>` : ''}
+                  ${presentSet.size > 0 ? `<button type="button" class="eg-btn eg-btn-ghost eg-btn-sm" data-action="clearAllPresence" title="将当前所有角色设为离场，之后可按需点亮真正在场的角色">全员设为离场</button>` : ''}
                 </div>
               ` : ''}
               ${overviewItems.length > 0 ? `<div class="eg-all-status-strip">${overviewItems.join('')}</div>` : ''}
@@ -1745,7 +1751,7 @@ function renderProfileCardHtml({ isAllView, isProtagonistView, selectedNpcId, cu
         ? '<span class="eg-tag is-protag">主角</span>'
         : (isArchived
             ? '<span class="eg-tag is-absent">背景角色</span>'
-            : (isPresent ? '<span class="eg-tag is-present">🟢 在场</span>' : '<span class="eg-tag is-absent">⚪ 离场</span>'));
+            : `<button type="button" class="eg-tag ${isPresent ? 'is-present' : 'is-absent'} eg-presence-toggle" data-action="toggleNpcPresence" data-npc-id="${escapeHtml(targetId)}" data-next-present="${isPresent ? '0' : '1'}" title="点击切换该角色的当前在场 / 离场状态">${isPresent ? '🟢 在场 · 点此离场' : '⚪ 离场 · 点此在场'}</button>`);
 
     return `
     <section class="eg-profile-card" data-wb="profileCard" data-npc-id="${escapeHtml(targetId)}">
@@ -2994,6 +3000,28 @@ async function handleClick(event) {
             renderWorkbench(actions?.getState?.(), { listOnly: false });
             return;
         }
+        if (action === 'toggleNpcPresence') {
+            const targetId = button.dataset.npcId || '';
+            const nextPresent = button.dataset.nextPresent === '1';
+            if (!targetId || targetId === '__USER__') return;
+            if (typeof actions?.setNpcPresence !== 'function') throw new Error('当前版本暂不支持手动切换在场状态');
+            const res = await actions.setNpcPresence(targetId, nextPresent);
+            if (res?.ok === false) throw new Error('切换在场状态失败');
+            const stateAfter = actions?.getState?.() || {};
+            const npcObj = Array.isArray(stateAfter.npcs) ? stateAfter.npcs.find(n => n.id === targetId) : null;
+            const npcLabel = npcObj?.name || targetId;
+            setNotice(`✓ 已将「${npcLabel}」设为${nextPresent ? '在场' : '离场'}`, 'ok');
+            refreshMemoryPanel();
+            return;
+        }
+        if (action === 'clearAllPresence') {
+            if (typeof actions?.clearAllPresence !== 'function') throw new Error('当前版本暂不支持清空在场状态');
+            const res = await actions.clearAllPresence();
+            if (res?.ok === false) throw new Error('清空在场状态失败');
+            setNotice('✓ 已将全部角色设为离场', 'ok');
+            refreshMemoryPanel();
+            return;
+        }
         if (action === 'gotoRelations') {
             const targetId = button.dataset.npcId || '';
             if (targetId) {
@@ -3794,7 +3822,8 @@ async function handleClick(event) {
                     isolationKey: shujukuDraft.isolationKey || undefined,
                     selectedSheetKeys: [...shujukuDraft.selectedKeys],
                     mode: shujukuDraft.mode,
-                    knowerMode: shujukuDraft.knowerMode
+                    knowerMode: shujukuDraft.knowerMode,
+                    syncPresence: Boolean(shujukuDraft.syncPresence)
                 }, progress => {
                     shujukuDraft.progressText = progress?.message || '正在导入…';
                     renderShujukuPreview(root());
@@ -4084,6 +4113,10 @@ function bindPanel() {
         }
         if (target.matches('[data-wb="shujukuKnowerMode"]')) {
             shujukuDraft.knowerMode = target.value || 'mentioned';
+            return;
+        }
+        if (target.matches('[data-wb="shujukuSyncPresence"]')) {
+            shujukuDraft.syncPresence = Boolean(target.checked);
             return;
         }
         if (target.matches('[name="eg-baibai-conflict"]')) {

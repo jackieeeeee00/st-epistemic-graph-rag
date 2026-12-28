@@ -3519,6 +3519,16 @@ button.eg-knower-tag:hover,
   opacity: 0.78;
 }
 
+.eg-presence-toggle {
+  cursor: pointer;
+  white-space: nowrap;
+  transition: filter 0.15s ease, transform 0.1s ease;
+}
+
+.eg-presence-toggle:hover {
+  filter: brightness(1.12);
+}
+
 .eg-tag.is-protag {
   background: rgba(224, 124, 156, 0.16);
   background: color-mix(in srgb, var(--eg-acc) 16%, transparent);
