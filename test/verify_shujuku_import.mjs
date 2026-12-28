@@ -904,7 +904,7 @@ async function testMemoryPanelShujukuUi() {
 
     const panel = docStub.getElementById('eg-memory-panel');
     assert.ok(panel, '记忆中心面板应已渲染');
-    assert.ok(panel.innerHTML.includes('v0.9.0-dev.8'), '顶栏版本号应为 v0.9.0-dev.8');
+    assert.ok(panel.innerHTML.includes('v0.9.0-dev.9'), '顶栏版本号应为 v0.9.0-dev.9');
     const backfillTab = panel.querySelector('[data-tabpanel="backfill"]');
     const settingsTab = panel.querySelector('[data-tabpanel="settings"]');
     assert.ok(backfillTab?.querySelector('.eg-shujuku-card'), '提取与整理页签应直接包含龙血数据库导入卡片');
@@ -1453,6 +1453,122 @@ async function testShujukuBaselinePriorityAndOverrideCleanup() {
     console.log('[PASS] v0.9.0-dev.8 龙血底表基线优先级、旧记忆覆盖与假手改自动清理全部通过');
 }
 
+async function testProtagonistOwnedSeedFactsKnown() {
+    console.log('--- 8. 测试 v0.9.0-dev.9 主角自身背景/技能(F-1)/任务/总结知情回归与旧档自愈 ---');
+    const graph = new LongTermEpistemicGraph();
+    const tables = {
+        sheet_protag: {
+            uid: 'sheet_protag',
+            name: '主角信息',
+            content: [
+                ['row_id', '人物名称', '当前地点', '过往经历'],
+                ['p1', '林野', '天台', '曾在北境服役三年，熟悉夜间侦察。']
+            ]
+        },
+        sheet_skills: {
+            uid: 'sheet_skills',
+            name: '技能与能力',
+            content: [
+                ['row_id', '技能名称', '等级', '说明'],
+                ['F-1', '鹰眼视觉', 'Lv.3', '在暗处看清百米外目标']
+            ]
+        },
+        sheet_npcs: {
+            uid: 'sheet_npcs',
+            name: '重要角色',
+            content: [
+                ['row_id', '角色名称', '当前地点', '人物背景', '是否出场'],
+                ['n1', '苏晚', '档案室', '暗中替地下组织传递情报。', '是']
+            ]
+        },
+        sheet_quests: {
+            uid: 'sheet_quests',
+            name: '当前任务',
+            content: [
+                ['row_id', '任务名称', '状态'],
+                ['q1', '潜入旧档案室取回密钥', '进行中']
+            ]
+        },
+        sheet_chronicle: {
+            uid: 'sheet_chronicle',
+            name: '总结表',
+            content: [
+                ['row_id', '摘要'],
+                ['c1', '第一天夜里林野抵达天台并检查装备。']
+            ]
+        }
+    };
+
+    const res = await applyShujukuDirectImport(graph, { mate: { type: 'ACU', version: 2 }, ...tables }, {
+        knowerMode: 'none',
+        presenceMode: 'table_flag',
+        protagonistName: '林野',
+        userNames: ['__USER__', '林野']
+    });
+    assert.ok(res.factsImported >= 5, '应导入主角背景、技能、NPC背景、任务与总结');
+
+    const checkOpts = { protagonistName: '林野', userNames: new Set(['__USER__', '林野']) };
+    const protagBioFact = graph.facts.get('acu:protag_bio:sheet_protag:p1:fact');
+    const skillFact = graph.facts.get('acu:protag:sheet_skills:F-1:fact');
+    const questFact = graph.facts.get('acu:row:sheet_quests:q1:fact');
+    const chronicleFact = graph.facts.get('acu:row:sheet_chronicle:c1:fact');
+    const npcBgFact = [...graph.facts.values()].find(f => f.content.includes('暗中替地下组织传递情报'));
+
+    assert.ok(protagBioFact, '应存在主角过往经历事实');
+    assert.ok(skillFact, '应存在主角技能 F-1 事实');
+    assert.ok(questFact, '应存在任务事实');
+    assert.ok(chronicleFact, '应存在剧情总结事实');
+    assert.ok(npcBgFact, '应存在纯 NPC 背景事实');
+
+    assert.equal(graph.isFactKnownByProtagonist(protagBioFact, checkOpts), true, '主角背景应为主角知情');
+    assert.equal(graph.isFactKnownByProtagonist(skillFact, checkOpts), true, '主角技能 F-1 应为主角知情');
+    assert.equal(graph.isFactKnownByProtagonist(questFact, checkOpts), true, '当前任务应为主角知情');
+    assert.equal(graph.isFactKnownByProtagonist(chronicleFact, checkOpts), false, '剧情总结/纪事表默认应保持主角不知情隔离（防暗线剧透）');
+    assert.equal(graph.isFactKnownByProtagonist(npcBgFact, checkOpts), false, '纯 NPC 背景事实仍应保持主角不知情隔离');
+
+    // 模拟旧存档在 dev.7 被误标 protagonistKnown: false（非 manual）的 shujuku:skill:... 自动自愈
+    await graph.ingestEvent({
+        event: {
+            id: 'shujuku:skill:legacy_1',
+            messageId: -1,
+            timestamp: '',
+            participants: [],
+            worldbookSeed: { knowers: [] }
+        },
+        facts: [{
+            id: 'shujuku:skill:legacy_1:fact',
+            content: '林野技能/能力：旧版技能描述',
+            entities: [],
+            protagonistKnown: false
+        }],
+        epistemicGrants: []
+    }, { skipEmbedding: true });
+
+    const legacySkillFact = graph.facts.get('shujuku:skill:legacy_1:fact');
+    assert.equal(
+        graph.isFactKnownByProtagonist(legacySkillFact, checkOpts),
+        true,
+        '旧存档非 manual 的 shujuku:skill:... 误标应自动自愈为 true'
+    );
+
+    // 用户手动设为不知情后，应绝对尊重手动设置（含序列化往返）
+    const manualHide = graph.setFactProtagonistKnown('shujuku:skill:legacy_1:fact', false);
+    assert.equal(manualHide.ok, true);
+    assert.equal(legacySkillFact.protagonistKnownSource, 'manual');
+    assert.equal(
+        graph.isFactKnownByProtagonist(legacySkillFact, checkOpts),
+        false,
+        '用户手动 setFactProtagonistKnown(id, false) 后应尊重手动设置返回 false'
+    );
+
+    const restored = LongTermEpistemicGraph.fromJSON(graph.toJSON());
+    const restoredLegacySkill = restored.facts.get('shujuku:skill:legacy_1:fact');
+    assert.equal(restoredLegacySkill.protagonistKnownSource, 'manual', 'toJSON/fromJSON 应持久化 protagonistKnownSource');
+    assert.equal(restored.isFactKnownByProtagonist(restoredLegacySkill, checkOpts), false, '往返后仍应尊重手动设置');
+
+    console.log('[PASS] v0.9.0-dev.9 主角自身背景/技能/任务/总结知情回归与旧档自愈全部通过');
+}
+
 async function main() {
     await testChannels();
     await testPreviewAndDirectImport();
@@ -1461,6 +1577,7 @@ async function main() {
     await testLiveBugRegressions();
     await testDedupAndNpcToNpcRelations();
     await testShujukuBaselinePriorityAndOverrideCleanup();
+    await testProtagonistOwnedSeedFactsKnown();
     console.log('\n=== verify_shujuku_import: ALL PASSED ===');
 }
 

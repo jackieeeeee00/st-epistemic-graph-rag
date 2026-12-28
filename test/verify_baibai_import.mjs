@@ -1416,4 +1416,76 @@ function makeMockApi(chat, chatId, { snapshotVars = { clue: { count: 99 }, fromA
     console.log('[PASS] 柏宝书不冒充手改锁 & 龙血/柏宝书/哈罗回填三方协同全部通过');
 }
 
+// 10. 验证柏宝书主角档案、seed NPC 档案、内心好感(affinityInner)与私下认知(npcKnowledge)的知情边界
+{
+    const gIso = new LongTermEpistemicGraph();
+    const isoChat = [
+        {
+            is_user: false,
+            name: 'AI',
+            mes: '开场与回忆。',
+            extra: {
+                bbs_leaf: {
+                    id: 'leaf_seed',
+                    isSeed: true,
+                    swipe: 0,
+                    timeEnd: '第0天',
+                    v: 1,
+                    text: '前史背景。',
+                    delta: {
+                        time: '第0天',
+                        location: '旧宅',
+                        protagonist: {
+                            identity: '调查员',
+                            appearance: '黑发',
+                            outfit: '风衣',
+                            condition: '冷静'
+                        },
+                        npcs: {
+                            add: [
+                                {
+                                    name: '苏晚',
+                                    important: true,
+                                    identity: '地下线人',
+                                    personality: '谨慎',
+                                    affinityInner: -2,
+                                    affinityNote: '对林东心存戒备'
+                                }
+                            ]
+                        },
+                        knowledge: [
+                            {
+                                op: 'add',
+                                subject: '苏晚',
+                                text: '她私下知道林东手里有旧钥匙'
+                            }
+                        ]
+                    }
+                }
+            }
+        }
+    ];
+    await importBaiBaiToGraph(
+        { chatId: 'baibai-epistemic-iso', name1: '林东', chat: isoChat },
+        gIso,
+        { api: null }
+    );
+    const checkOpts = { protagonistName: '林东', userNames: new Set(['林东', '__USER__']) };
+    const protoFact = gIso.facts.get('fact_bbs_leaf_seed_protagonist');
+    const seedNpcFact = [...gIso.facts.values()].find(f => f.id.includes('_npc_'));
+    const affinityFact = [...gIso.facts.values()].find(f => f.id.includes('_affinity_'));
+    const knowledgeFact = [...gIso.facts.values()].find(f => f.id.includes('_know_'));
+
+    assert.ok(protoFact, '应生成 protagonist 档案事实');
+    assert.ok(seedNpcFact, '应生成 seed NPC 档案事实');
+    assert.ok(affinityFact, '应生成 affinityInner 事实');
+    assert.ok(knowledgeFact, '应生成 npcKnowledge 事实');
+
+    assert.equal(gIso.isFactKnownByProtagonist(protoFact, checkOpts), true, 'protagonist 档案应为主角知情');
+    assert.equal(gIso.isFactKnownByProtagonist(seedNpcFact, checkOpts), false, 'seed NPC 档案默认应隔离为主角不知情');
+    assert.equal(gIso.isFactKnownByProtagonist(affinityFact, checkOpts), false, 'affinityInner 必须隔离为主角不知情');
+    assert.equal(gIso.isFactKnownByProtagonist(knowledgeFact, checkOpts), false, 'npcKnowledge 必须隔离为主角不知情');
+    console.log('[PASS] 柏宝书 protagonist / seed NPC / affinityInner / npcKnowledge 知情边界断言全部通过');
+}
+
 console.log('ALL BAIBAI IMPORT VERIFICATIONS PASSED');

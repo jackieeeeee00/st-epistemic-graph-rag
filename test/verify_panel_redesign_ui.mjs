@@ -889,7 +889,7 @@ function parseHtmlFragment(html) {
 // 5. v0.9.0-dev.6 修复回归：防刷新冲毁输入框 + 主角 __USER__ 统一 + 失败明确提示
 // ===========================================================================
 {
-    assert.match(memoryPanelJs, /const version = "v0\.9\.0-dev\.8";/, 'memory_panel.js 顶栏版本号应更新为 v0.9.0-dev.8');
+    assert.match(memoryPanelJs, /const version = "v0\.9\.0-dev\.9";/, 'memory_panel.js 顶栏版本号应更新为 v0.9.0-dev.9');
 
     // 5a. status_bar.js 主角卡片使用 __USER__，编辑态下外部 update() 不破坏输入框，保存失败显示明确错误提示
     const sheld = new MiniElement('div', { id: 'sheld' });
@@ -1330,6 +1330,153 @@ function parseHtmlFragment(html) {
     assert.equal(clearBtnAfter, null, '没有任何手改覆写时，不应渲染 🔓 清除全部手改锁定 按钮');
 
     console.log('[PASS] 7. v0.9.0-dev.8 全员状态速览一键清除全部手改锁定按钮回归');
+}
+
+// ===========================================================================
+// 8. v0.9.0-dev.9 角色档案卡原地「✏️ 改名」交互与防重绘保护回归
+// ===========================================================================
+{
+    const vmSrc = memoryPanelJs
+        .replace(/^import[\s\S]*?;\r?\n/gm, '')
+        .replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)/g, '');
+    const menu = new MiniElement('div', { id: 'extensionsMenu' });
+    const fakeDoc = {
+        activeElement: null,
+        documentElement: new MiniElement('html'),
+        body: new MiniElement('body'),
+        getElementById: id => (id === 'extensionsMenu' ? menu : menu.querySelector(`#${id}`)),
+        querySelector: sel => (sel === '#extensionsMenu' ? menu : null),
+        createElement: tag => new MiniElement(tag)
+    };
+    const storageMap = new Map();
+    let lastPopup = null;
+    class MockPopup {
+        constructor(html, _type, _input, opts = {}) {
+            this.dlg = new MiniElement('div');
+            this.dlg.innerHTML = html;
+            this.opts = opts;
+            lastPopup = this;
+        }
+        show() { this.opts.onOpen?.(); }
+        complete() { this.opts.onClose?.(); }
+        completeCancelled() { this.opts.onClose?.(); }
+    }
+    const sandbox = {
+        Popup: MockPopup,
+        POPUP_TYPE: { DISPLAY: 1 },
+        HARO_CLOSED_DATA_URL,
+        HARO_OPEN_DATA_URL,
+        document: fakeDoc,
+        localStorage: {
+            getItem: k => (storageMap.has(k) ? storageMap.get(k) : null),
+            setItem: (k, v) => { storageMap.set(k, String(v)); }
+        },
+        console, URL, Map, Set, JSON, Math, Number, Array, String, Boolean, Promise, RegExp, Object, Error, Blob,
+        setTimeout: () => 0,
+        clearTimeout: () => {}
+    };
+    vm.createContext(sandbox);
+    vm.runInContext(vmSrc, sandbox, { filename: 'memory_panel.js' });
+
+    const renameCalls = [];
+    let nextRenameResult = { ok: true, oldId: 'Eileen', newId: '艾琳·改' };
+    const state = {
+        hasChat: true,
+        running: false,
+        mode: 'gap',
+        progress: '就绪',
+        profiles: [],
+        summaryApi: { mode: 'tavern' },
+        vectorApi: { mode: 'disabled' },
+        settings: { recentWindowSize: 16, topK: 8, maxPromptChars: 3200, showHaroFab: true, statusBarEnabled: true },
+        inspector: {
+            chatId: 'dev9-rename-test',
+            sceneParticipation: { floor: 1, present: ['Eileen'], heardPlayer: [] },
+            protagonist: { id: '__USER__', name: '陈默', isPresent: true, factCount: 1, coreCount: 0, soloCount: 0 },
+            npcs: [
+                { id: 'Eileen', name: '艾琳', aliases: [], abilities: [], factCount: 1, coreCount: 0 },
+                { id: 'Lily', name: '莉莉', aliases: [], abilities: [], factCount: 1, coreCount: 0 }
+            ],
+            archivedNpcs: [],
+            factCount: 2,
+            coveredFloorCount: 1,
+            pluginHiddenCount: 0
+        }
+    };
+    const actions = {
+        getState: () => state,
+        inspectAllFacts: () => ({ items: [] }),
+        inspectProtagonist: () => ({ items: [] }),
+        inspectNpc: (npcId) => ({ items: [], npc: state.inspector.npcs.find(n => n.id === npcId) || null }),
+        listNarratorCandidates: () => [],
+        getStatusSnapshot: () => ({
+            storyTime: '第1天·夜',
+            location: '旧港区',
+            protagonist: { id: '__USER__', name: '陈默', isPresent: true, state: '警戒', overriddenFields: [] },
+            npcs: state.inspector.npcs.map(n => ({ id: n.id, name: n.name, isPresent: true, state: '正常', overriddenFields: [] })),
+            presentNpcIds: ['Eileen', 'Lily'],
+            relations: []
+        }),
+        async renameNpc(oldId, newName) {
+            renameCalls.push({ oldId, newName });
+            if (nextRenameResult.ok) {
+                const target = state.inspector.npcs.find(n => n.id === oldId);
+                if (target) {
+                    target.id = nextRenameResult.newId;
+                    target.name = nextRenameResult.newId;
+                }
+            }
+            return nextRenameResult;
+        },
+        onPanelStateChange() {}
+    };
+
+    assert.equal(sandbox.mountMemoryWand(actions), true);
+
+    // 1. 全部视图与主角视图不应渲染 startRenameNpc
+    assert.equal(sandbox.openMemoryCenter('memories', { npcId: '__ALL__' }), true);
+    let panel = lastPopup.dlg.querySelector('#eg-memory-panel');
+    assert.equal(panel.querySelector('[data-action="startRenameNpc"]'), null, '全部视图不应渲染 ✏️ 改名 按钮');
+
+    assert.equal(sandbox.openMemoryCenter('memories', { npcId: '__USER__' }), true);
+    panel = lastPopup.dlg.querySelector('#eg-memory-panel');
+    assert.equal(panel.querySelector('[data-action="startRenameNpc"]'), null, '主角视图不应渲染 ✏️ 改名 按钮');
+
+    // 2. 选中 NPC 视图应渲染 startRenameNpc
+    assert.equal(sandbox.openMemoryCenter('memories', { npcId: 'Eileen' }), true);
+    panel = lastPopup.dlg.querySelector('#eg-memory-panel');
+    const renameBtn = panel.querySelector('[data-action="startRenameNpc"][data-npc-id="Eileen"]');
+    assert.ok(renameBtn, '选中 NPC 视图时应渲染 ✏️ 改名 按钮');
+
+    // 3. 点击 startRenameNpc 渲染输入框，且后台 refreshMemoryPanel() 不冲毁输入框
+    await panel.dispatch('click', renameBtn);
+    let renameInput = panel.querySelector('[data-wb="renameNpcInput"]');
+    assert.ok(renameInput, '点击 ✏️ 改名 后应渲染 [data-wb="renameNpcInput"]');
+    renameInput.value = '临时输入中';
+    sandbox.refreshMemoryPanel();
+    const renameInputAfterRefresh = panel.querySelector('[data-wb="renameNpcInput"]');
+    assert.ok(renameInputAfterRefresh, '后台 refreshMemoryPanel() 不应冲毁改名输入框');
+    assert.equal(renameInputAfterRefresh.value, '临时输入中', '后台 refreshMemoryPanel() 应保留用户正在输入的内容');
+
+    // 4. 名称冲突时保留错误提示且不丢失编辑态
+    nextRenameResult = { ok: false, reason: 'name_conflict', conflictNpcId: 'Lily' };
+    renameInputAfterRefresh.value = '莉莉';
+    const saveConflictBtn = panel.querySelector('[data-action="saveRenameNpc"]');
+    await panel.dispatch('click', saveConflictBtn);
+    assert.deepEqual(renameCalls[0], { oldId: 'Eileen', newName: '莉莉' }, '点击保存应触发 actions.renameNpc(oldId, newName)');
+    const noticeNode = panel.querySelector('[data-state="notice"]');
+    assert.ok(noticeNode && /已存在同名角色/.test(noticeNode.textContent), '返回 name_conflict 时应展示已存在同名角色错误提示');
+    assert.ok(panel.querySelector('[data-wb="renameNpcInput"]'), 'name_conflict 报错后应保留改名输入框以便修改');
+
+    // 5. 正常改名成功
+    nextRenameResult = { ok: true, oldId: 'Eileen', newId: '艾琳·改' };
+    panel.querySelector('[data-wb="renameNpcInput"]').value = '艾琳·改';
+    await panel.dispatch('click', panel.querySelector('[data-action="saveRenameNpc"]'));
+    assert.deepEqual(renameCalls[1], { oldId: 'Eileen', newName: '艾琳·改' });
+    assert.equal(panel.querySelector('[data-wb="renameNpcInput"]'), null, '改名成功后应关闭改名输入框');
+    assert.match(panel.querySelector('.eg-profile-name')?.textContent || '', /艾琳·改/, '改名成功后档案卡标题应更新为新名字');
+
+    console.log('[PASS] 8. v0.9.0-dev.9 角色档案卡原地「✏️ 改名」交互与防重绘保护回归');
 }
 
 console.log('=== Stage B 前端与验收全部测试通过 🚀 ===');
