@@ -1140,10 +1140,11 @@ function makeMockApi(chat, chatId, { snapshotVars = { clue: { count: 99 }, fromA
     };
 
     sandbox.mountMemoryWand(mockActions);
-    await sandbox.openMemoryCenter('settings');
+    await sandbox.openMemoryCenter('backfill');
 
     const panel = docStub.getElementById('eg-memory-panel');
     assert.ok(panel, '面板应已渲染');
+    assert.ok(panel.querySelector('[data-tabpanel="backfill"] .eg-baibai-card'), '柏宝书导入卡片应位于提取与整理页签');
     const badge = panel.querySelector('[data-wb="baibaiSourceBadge"]');
     assert.equal(badge.textContent, '🟢 STBaiBaiBook API · 3 叶子');
 

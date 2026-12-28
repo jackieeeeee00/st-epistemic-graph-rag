@@ -1955,11 +1955,13 @@ async function startBackfill(mode = 'gap') {
             }
             const eligibleSources = sources.filter(s => !skippedKeys.has(s.key) &&
                 (!regroup || (s.book && !replacementItems.has(s.key))));
+            const rawChat = getContext()?.chat;
             const batch = nextBatch(eligibleSources, graph, {
                 maxTokens: effectiveInputTokens,
                 overheadTokens,
                 perSourceOverheadTokens: 32,
-                maxCount: effectiveMaxCount
+                maxCount: effectiveMaxCount,
+                rawChat
             });
             const keys = new Set(sources.map(s => s.key));
             const obsolete = [...graph.events.values()].filter(e => e.backfill && !keys.has(e.id) && (!onlyBook || e.backfill.book)).map(e => e.id);
@@ -1970,6 +1972,13 @@ async function startBackfill(mode = 'gap') {
                     } else {
                         setProgress(formatEmptySmartBackfillMessage({ tailReserve: lastTailReserve, diagnostics: lastBackfillDiagnostics }));
                     }
+                    if (!job.stop && active() && getSettings().autoHideCoveredFloors) {
+                        await syncGhostHiddenFloors(getContext());
+                    }
+                    return;
+                }
+                if (sources.length > 0 && completed === 0 && skippedKeys.size === 0 && skippedRefusedCount === 0 && skippedUnusableCount === 0) {
+                    setProgress(`回填完成；当前可提取的 ${sources.length} 个来源均已由实时建图或历史提取覆盖，无需重复发送给 AI`);
                     if (!job.stop && active() && getSettings().autoHideCoveredFloors) {
                         await syncGhostHiddenFloors(getContext());
                     }

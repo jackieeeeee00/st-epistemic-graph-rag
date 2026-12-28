@@ -889,8 +889,13 @@ async function testMemoryPanelShujukuUi() {
 
     const panel = docStub.getElementById('eg-memory-panel');
     assert.ok(panel, '记忆中心面板应已渲染');
-    assert.ok(panel.innerHTML.includes('v0.9.0-dev.2'), '顶栏版本号应为 v0.9.0-dev.2');
-    assert.ok(panel.querySelector('[data-action="gotoShujukuImport"]'), '提取与整理页签底部应有快捷入口');
+    assert.ok(panel.innerHTML.includes('v0.9.0-dev.3'), '顶栏版本号应为 v0.9.0-dev.3');
+    const backfillTab = panel.querySelector('[data-tabpanel="backfill"]');
+    const settingsTab = panel.querySelector('[data-tabpanel="settings"]');
+    assert.ok(backfillTab?.querySelector('.eg-shujuku-card'), '提取与整理页签应直接包含龙血数据库导入卡片');
+    assert.ok(backfillTab?.querySelector('.eg-baibai-card'), '提取与整理页签应直接包含柏宝书导入卡片');
+    assert.equal(settingsTab?.querySelector('.eg-shujuku-card'), null, '接口与备份页签不应再包含龙血/柏宝书导入卡片');
+    assert.equal(panel.querySelector('[data-action="gotoShujukuImport"]'), null, '提取与整理页签不应再渲染旧的跳转快捷条');
     assert.ok(panel.querySelector('[data-action="shujukuLoadOnline"]'), '应渲染在线读取按钮');
     assert.ok(panel.querySelector('[data-action="shujukuLoadChat"]'), '应渲染聊天捞取按钮');
     assert.ok(panel.querySelector('[data-action="shujukuLoadJsonFile"]'), '应渲染 JSON 上传按钮');
@@ -937,6 +942,7 @@ async function testMemoryPanelShujukuUi() {
     importFileInput.files = [{ text: async () => JSON.stringify(sample) }];
     await Promise.all(panel.dispatchEvent({ type: 'change', target: importFileInput }));
     assert.equal(previewBox.hidden, false, '误传龙血 JSON 时应自动分流载入龙血预览');
+    assert.equal(panel.querySelector('[data-tabpanel="backfill"]').classList.contains('is-active'), true, '误传龙血 JSON 时应自动切换至提取与整理页签');
     assert.ok(panel.querySelector('[data-state="notice"]').textContent.includes('龙血数据库导出的 JSON'), '应弹出友好分流提示');
 
     console.log('[PASS] memory_panel.js 龙血导入 UI 接线与跨端样式全部通过');

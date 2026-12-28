@@ -1315,20 +1315,45 @@ export function estimateBatchTokens(batch, { overheadTokens = 900, perSourceOver
     return Math.ceil(total);
 }
 
-function isSourceCoveredByBaiBaiImport(s, graph) {
+function isSourceCoveredByExistingNonBackfill(s, graph, rawChat = null) {
     if (!Array.isArray(s?.refs) || !s.refs.length || !graph?.events || !graph?.coveredFloors) return false;
     return s.refs.every(ref => {
         if (!Array.isArray(ref)) return false;
         const [floor, stamp] = ref;
         if (!Number.isInteger(floor) || floor < 0 || !stamp) return false;
         if (!graph.coveredFloors.has(floor)) return false;
+        const savedStamp = graph.coveredFloors.get(floor);
+        const floorMatched = Boolean(
+            savedStamp &&
+            (savedStamp === stamp || (rawChat?.[floor] && floorStampMatches(rawChat[floor], savedStamp)))
+        );
+        if (!floorMatched) return false;
         for (const ev of graph.events.values()) {
-            if (!ev || ev.backfill || !ev.baibaiImport) continue;
-            if (ev.messageId !== floor) continue;
-            if (ev.floorStamp && ev.floorStamp === stamp) return true;
+            if (!ev || ev.backfill) continue;
+            if (ev.baibaiImport) {
+                if (ev.messageId === floor && (!ev.floorStamp || ev.floorStamp === stamp || (rawChat?.[floor] && floorStampMatches(rawChat[floor], ev.floorStamp)))) {
+                    return true;
+                }
+                continue;
+            }
+            if (ev.worldbookSeed) continue;
+            if (ev.messageId === floor || (Array.isArray(ev.coveredPairFloors) && ev.coveredPairFloors.includes(floor))) {
+                return true;
+            }
         }
         return false;
     });
+}
+
+export function countSkippedCoveredSources(sources, graph, rawChat = null) {
+    if (!Array.isArray(sources) || !sources.length || !graph?.events) return 0;
+    let count = 0;
+    for (const s of sources) {
+        const receipt = graph.events.get(s.key)?.backfill;
+        if (receipt?.stamp === s.stamp && receipt.usable !== false) continue;
+        if (isSourceCoveredByExistingNonBackfill(s, graph, rawChat)) count++;
+    }
+    return count;
 }
 
 export function nextBatch(sources, graph, maxCountOrOptions = 2, maxChars = 3600) {
@@ -1338,11 +1363,12 @@ export function nextBatch(sources, graph, maxCountOrOptions = 2, maxChars = 3600
         const overheadTokens = Math.max(0, Number(maxCountOrOptions.overheadTokens ?? 900) || 0);
         const perSourceOverheadTokens = Math.max(0, Number(maxCountOrOptions.perSourceOverheadTokens ?? 32) || 0);
         const maxCount = Math.max(1, Number(maxCountOrOptions.maxCount ?? 64) || 64);
+        const rawChat = maxCountOrOptions.rawChat ?? null;
         let usedTokens = overheadTokens;
         for (const s of sources) {
             const receipt = graph.events.get(s.key)?.backfill;
             if (receipt?.stamp === s.stamp && receipt.usable !== false) continue;
-            if (isSourceCoveredByBaiBaiImport(s, graph)) continue;
+            if (isSourceCoveredByExistingNonBackfill(s, graph, rawChat)) continue;
             const itemTokens = estimateTokens(s.text) + perSourceOverheadTokens;
             if (batch.length && (batch.length >= maxCount || usedTokens + itemTokens > maxTokens)) break;
             batch.push(s);
@@ -1355,7 +1381,7 @@ export function nextBatch(sources, graph, maxCountOrOptions = 2, maxChars = 3600
     for (const s of sources) {
         const receipt = graph.events.get(s.key)?.backfill;
         if (receipt?.stamp === s.stamp && receipt.usable !== false) continue;
-        if (isSourceCoveredByBaiBaiImport(s, graph)) continue;
+        if (isSourceCoveredByExistingNonBackfill(s, graph, null)) continue;
         if (batch.length && (batch.length >= maxCount || chars + s.text.length > maxChars)) break;
         batch.push(s);
         chars += s.text.length;
