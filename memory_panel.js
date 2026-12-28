@@ -681,7 +681,7 @@ function panelHtml(state = {}) {
     const pluginHiddenCount = Number(inspector.pluginHiddenCount) || 0;
     const timelineLabel = inspector.timeAnchor?.currentLabel ? ` · 时间轴：${escapeHtml(inspector.timeAnchor.currentLabel)}` : '';
     const chatLabel = inspector.chatId || state.chatName || (state.hasChat ? '当前聊天' : '未打开聊天');
-    const version = "v0.9.0-dev.5";
+    const version = "v0.9.0-dev.6";
     const snapRelCount = typeof actions?.getStatusSnapshot === 'function'
         ? (actions.getStatusSnapshot()?.relations?.length || 0)
         : 0;
@@ -3071,6 +3071,9 @@ async function handleClick(event) {
                 setSavedBoolFlag(STORAGE_KEY_STATUS_COLLAPSED, false);
             }
             renderWorkbench(actions?.getState?.(), { listOnly: false });
+            if (panelBatchEditingNpcId) {
+                focusInputEl(panel?.querySelector('[data-panel-batch-form] input[data-panel-batch-input]'));
+            }
             return;
         }
         if (action === 'cancelPanelBatchStatus') {
@@ -3081,7 +3084,10 @@ async function handleClick(event) {
         if (action === 'savePanelBatchStatus') {
             const targetId = button.dataset.npcId || panelBatchEditingNpcId;
             if (!targetId) return;
-            const form = panel?.querySelector(`[data-panel-batch-form="${targetId}"]`) || panel?.querySelector('[data-panel-batch-form]');
+            const allBatchForms = [...(panel?.querySelectorAll?.('[data-panel-batch-form]') || [])];
+            const form = allBatchForms.find(el => (el.dataset?.panelBatchForm ?? el.getAttribute?.('data-panel-batch-form')) === targetId)
+                || allBatchForms[0]
+                || null;
             const inputs = form ? [...form.querySelectorAll('input[data-panel-batch-input]')] : [];
             const patch = {};
             const fallbackPatch = {};
@@ -3106,7 +3112,7 @@ async function handleClick(event) {
             }
             panelBatchEditingNpcId = '';
             setNotice('✓ 已批量保存角色状态', 'ok');
-            refreshMemoryPanel();
+            refreshMemoryPanel({ force: true });
             return;
         }
         if (action === 'startPanelInlineStatus') {
@@ -3116,6 +3122,7 @@ async function handleClick(event) {
             panelBatchEditingNpcId = '';
             panelInlineStatus = { npcId: targetId, field };
             renderWorkbench(actions?.getState?.(), { listOnly: false });
+            focusInputEl(panel?.querySelector('input[data-panel-inline-input]'));
             return;
         }
         if (action === 'cancelPanelInlineStatus') {
@@ -3127,7 +3134,10 @@ async function handleClick(event) {
             const targetId = button.dataset.npcId || panelInlineStatus?.npcId || '';
             const field = button.dataset.field || panelInlineStatus?.field || '';
             if (!targetId || !field) return;
-            const inp = panel?.querySelector(`input[data-panel-inline-input="${field}"]`);
+            const inlineInputs = [...(panel?.querySelectorAll?.('input[data-panel-inline-input]') || [])];
+            const inp = inlineInputs.find(el => (el.dataset?.panelInlineInput ?? el.getAttribute?.('data-panel-inline-input')) === field)
+                || inlineInputs[0]
+                || null;
             const val = String(inp?.value ?? '');
             if (typeof actions?.setStatusOverride === 'function') {
                 const res = await actions.setStatusOverride(targetId, field, val);
@@ -3135,7 +3145,7 @@ async function handleClick(event) {
             }
             panelInlineStatus = null;
             setNotice('✓ 已更新状态字段', 'ok');
-            refreshMemoryPanel();
+            refreshMemoryPanel({ force: true });
             return;
         }
         if (action === 'clearPanelStatusOverride') {
@@ -3147,12 +3157,15 @@ async function handleClick(event) {
             }
             panelInlineStatus = null;
             setNotice('✓ 已恢复自动追踪', 'ok');
-            refreshMemoryPanel();
+            refreshMemoryPanel({ force: true });
             return;
         }
         if (action === 'toggleRelAddForm') {
             relAddOpen = !relAddOpen;
             renderRelationsTab(panel, actions?.getState?.());
+            if (relAddOpen) {
+                focusInputEl(panel?.querySelector('[data-wb="relAddForm"] input[data-rel="addLabel"]'));
+            }
             return;
         }
         if (action === 'submitRelAdd') {
@@ -3168,7 +3181,7 @@ async function handleClick(event) {
             if (res?.ok === false) throw new Error('添加关系失败');
             relAddOpen = false;
             setNotice('✓ 已保存人物关系', 'ok');
-            refreshMemoryPanel();
+            refreshMemoryPanel({ force: true });
             return;
         }
         if (action === 'setRelScope') {
@@ -3194,6 +3207,7 @@ async function handleClick(event) {
             relReverseAddingKey = '';
             relEditingKey = `${from}\u0000${to}`;
             renderRelationsTab(panel, actions?.getState?.());
+            focusInputEl(panel?.querySelector('input[data-rel="inlineInput"]'));
             return;
         }
         if (action === 'cancelRelInlineEdit') {
@@ -3205,8 +3219,11 @@ async function handleClick(event) {
             const from = button.dataset.relFrom || '';
             const to = button.dataset.relTo || '';
             if (!from || !to) return;
-            const inp = panel?.querySelector(`input[data-rel="inlineInput"][data-rel-from="${from}"][data-rel-to="${to}"]`)
-                || panel?.querySelector('input[data-rel="inlineInput"]');
+            const inlineRelInputs = [...(panel?.querySelectorAll?.('input[data-rel="inlineInput"]') || [])];
+            const inp = inlineRelInputs.find(el =>
+                (el.dataset?.relFrom ?? el.getAttribute?.('data-rel-from')) === from &&
+                (el.dataset?.relTo ?? el.getAttribute?.('data-rel-to')) === to
+            ) || inlineRelInputs[0] || null;
             const label = String(inp?.value ?? '').trim();
             if (!label) throw new Error('关系说明不能为空');
             if (typeof actions?.upsertRelation !== 'function') throw new Error('当前版本暂不支持编辑人物关系');
@@ -3214,7 +3231,7 @@ async function handleClick(event) {
             if (res?.ok === false) throw new Error('保存关系失败');
             relEditingKey = '';
             setNotice('✓ 已更新人物关系', 'ok');
-            refreshMemoryPanel();
+            refreshMemoryPanel({ force: true });
             return;
         }
         if (action === 'startRelReverseAdd') {
@@ -3224,6 +3241,7 @@ async function handleClick(event) {
             relEditingKey = '';
             relReverseAddingKey = `${from}\u0000${to}`;
             renderRelationsTab(panel, actions?.getState?.());
+            focusInputEl(panel?.querySelector('input[data-rel="reverseInput"]'));
             return;
         }
         if (action === 'cancelRelReverseAdd') {
@@ -3235,8 +3253,11 @@ async function handleClick(event) {
             const from = button.dataset.relFrom || '';
             const to = button.dataset.relTo || '';
             if (!from || !to) return;
-            const inp = panel?.querySelector(`input[data-rel="reverseInput"][data-rel-from="${from}"][data-rel-to="${to}"]`)
-                || panel?.querySelector('input[data-rel="reverseInput"]');
+            const revInputs = [...(panel?.querySelectorAll?.('input[data-rel="reverseInput"]') || [])];
+            const inp = revInputs.find(el =>
+                (el.dataset?.relFrom ?? el.getAttribute?.('data-rel-from')) === from &&
+                (el.dataset?.relTo ?? el.getAttribute?.('data-rel-to')) === to
+            ) || revInputs[0] || null;
             const label = String(inp?.value ?? '').trim();
             if (!label) throw new Error('请输入反向关系说明');
             if (typeof actions?.upsertRelation !== 'function') throw new Error('当前版本暂不支持编辑人物关系');
@@ -3244,7 +3265,7 @@ async function handleClick(event) {
             if (res?.ok === false) throw new Error('保存反向关系失败');
             relReverseAddingKey = '';
             setNotice('✓ 已补写反向关系', 'ok');
-            refreshMemoryPanel();
+            refreshMemoryPanel({ force: true });
             return;
         }
         if (action === 'deleteRel') {
@@ -4005,6 +4026,10 @@ function bindPanel() {
     });
 
     panel.addEventListener('keydown', event => {
+        const targetTag = String(event.target?.tagName || '').toUpperCase();
+        if (targetTag === 'INPUT' || targetTag === 'TEXTAREA' || targetTag === 'SELECT') {
+            event.stopPropagation?.();
+        }
         const tabBtn = event.target.closest('[role="tab"]');
         if (tabBtn && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {
             event.preventDefault();
@@ -4406,7 +4431,34 @@ function closeMemoryPanelPopup() {
     }
 }
 
-export function refreshMemoryPanel() {
+function focusInputEl(inp) {
+    if (!inp) return;
+    try {
+        inp.focus?.();
+        if (typeof inp.value === 'string' && typeof inp.setSelectionRange === 'function') {
+            inp.setSelectionRange(inp.value.length, inp.value.length);
+        }
+    } catch {}
+}
+
+function isUserEditingInContainer(el) {
+    if (!el) return false;
+    const active = typeof document !== 'undefined' ? document.activeElement : null;
+    if (!active) return false;
+    const tag = String(active.tagName || '').toUpperCase();
+    if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') return false;
+    if (typeof el.contains === 'function') {
+        try { return Boolean(el.contains(active)); } catch {}
+    }
+    let cur = active;
+    while (cur) {
+        if (cur === el) return true;
+        cur = cur.parentElement || cur.parentNode || null;
+    }
+    return false;
+}
+
+export function refreshMemoryPanel(options = {}) {
     const panel = root();
     if (!panel || !actions?.getState) return;
     const state = actions.getState();
@@ -4611,8 +4663,17 @@ export function refreshMemoryPanel() {
         }
     }
 
-    renderWorkbench(state);
-    renderRelationsTab(panel, state);
+    const force = Boolean(options?.force);
+    const workbenchEl = panel.querySelector('[data-wb="workbench"]');
+    const editingWorkbench = Boolean(panelInlineStatus || panelBatchEditingNpcId || isUserEditingInContainer(workbenchEl));
+    if (force || !editingWorkbench) {
+        renderWorkbench(state);
+    }
+    const relBoardEl = panel.querySelector('[data-wb="relationsBoard"]');
+    const editingRelations = Boolean(relEditingKey || relReverseAddingKey || relAddOpen || isUserEditingInContainer(relBoardEl));
+    if (force || !editingRelations) {
+        renderRelationsTab(panel, state);
+    }
     updateShujukuSourceBadge(panel);
     renderShujukuPreview(panel);
     updateBaiBaiSourceBadge(panel);

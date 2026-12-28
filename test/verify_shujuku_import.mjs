@@ -903,7 +903,7 @@ async function testMemoryPanelShujukuUi() {
 
     const panel = docStub.getElementById('eg-memory-panel');
     assert.ok(panel, '记忆中心面板应已渲染');
-    assert.ok(panel.innerHTML.includes('v0.9.0-dev.5'), '顶栏版本号应为 v0.9.0-dev.5');
+    assert.ok(panel.innerHTML.includes('v0.9.0-dev.6'), '顶栏版本号应为 v0.9.0-dev.6');
     const backfillTab = panel.querySelector('[data-tabpanel="backfill"]');
     const settingsTab = panel.querySelector('[data-tabpanel="settings"]');
     assert.ok(backfillTab?.querySelector('.eg-shujuku-card'), '提取与整理页签应直接包含龙血数据库导入卡片');
@@ -1152,12 +1152,121 @@ async function testLiveBugRegressions() {
     console.log('[PASS] v0.9.0-dev.5 龙血导入与最新楼层在场识别回归断言全部通过');
 }
 
+async function testDedupAndNpcToNpcRelations() {
+    console.log('--- 6. 测试 v0.9.0-dev.6 同名/括号变体角色去重与 NPC↔NPC 人际关系网直导 ---');
+    const g = new LongTermEpistemicGraph(new EmbeddingService({ enableRemoteVector: false }));
+
+    // 预置已有角色「齐悦涵」（离场状态，且已有历史记忆）
+    g.registerNpc('齐悦涵', '齐悦涵');
+    await g.ingestEvent({
+        event: {
+            id: 'ev_pre_qiyuehan',
+            messageId: 1,
+            timestamp: '第1天·上午',
+            location: '教学楼',
+            participants: ['齐悦涵'],
+            summary: '齐悦涵在教室外捡到一张旧纸条',
+            worldbookSeed: { knowers: ['齐悦涵'] }
+        },
+        facts: [{
+            id: 'fact_pre_qiyuehan',
+            content: '齐悦涵在教室外捡到一张旧纸条',
+            entities: ['齐悦涵'],
+            timestamp: '第1天·上午'
+        }],
+        epistemicGrants: [{
+            npcId: '齐悦涵',
+            factId: 'fact_pre_qiyuehan',
+            sourceType: 'ACTOR'
+        }]
+    }, { skipEmbedding: true });
+
+    const tableWithVariantsAndRels = {
+        mate: { type: 'ACU', version: 2 },
+        sheet_0: {
+            uid: 'u_global',
+            name: '全局数据表',
+            orderNo: 0,
+            content: [
+                ['row_id', '主角当前所在地点', '当前时间'],
+                ['1', '宿舍楼', '第2天·夜']
+            ]
+        },
+        sheet_1: {
+            uid: 'u_npcs',
+            name: '重要角色表',
+            orderNo: 1,
+            content: [
+                ['row_id', '姓名', '别名', '当前状态', '是否离场', '人际关系'],
+                ['1', '齐悦涵（同班同学）', '小齐', '看书', '是', '对苏雪：生死之交的闺蜜；对主角：暗自信赖'],
+                ['2', '苏雪', '', '整理笔记', '否', '与齐悦涵是室友']
+            ]
+        },
+        sheet_2: {
+            uid: 'u_rels',
+            name: '人际关系表',
+            orderNo: 2,
+            content: [
+                ['row_id', '角色A', '角色B', '关系描述'],
+                ['1', '苏雪', '齐悦涵', '互相照应的室友'],
+                ['2', '主角', '苏雪', '信任的搭档']
+            ]
+        }
+    };
+
+    assert.equal(classifyShujukuSheet('sheet_2', tableWithVariantsAndRels.sheet_2), 'relations');
+    const preview = buildShujukuImportPreview(tableWithVariantsAndRels);
+    assert.equal(preview.ok, true);
+    assert.equal(preview.relationCount, 2);
+    const relSheetPreview = preview.sheets.find(s => s.key === 'sheet_2');
+    assert.equal(relSheetPreview?.category, 'relations');
+    assert.equal(relSheetPreview?.categoryLabel, '人际关系');
+
+    const receipt = await applyShujukuDirectImport(g, tableWithVariantsAndRels, {
+        knowerMode: 'mentioned',
+        protagonistName: '陈默',
+        currentFloor: 5,
+        presenceMode: 'table_flag'
+    });
+    assert.equal(receipt.ok, true);
+    assert.equal(receipt.npcsRegistered, 1, '仅苏雪为新增角色，齐悦涵（同班同学）不得重复新建');
+    assert.equal(g.npcs.size, 2, '图谱中只能有 齐悦涵 和 苏雪 两位 NPC');
+    assert.equal(g.npcs.has('齐悦涵（同班同学）'), false, '不得以带括号变体名新建第二个齐悦涵');
+    const qyh = g.npcs.get('齐悦涵');
+    assert.ok(qyh.aliases.includes('齐悦涵（同班同学）'), '变体名应写入齐悦涵 aliases');
+    assert.ok(qyh.aliases.includes('小齐'), '别名列应写入齐悦涵 aliases');
+    assert.equal(g.facts.has('fact_pre_qiyuehan'), true, '原有记忆必须完整保留');
+    assert.equal(g.knowledgeEdges.get('齐悦涵')?.has('fact_pre_qiyuehan'), true, '原有认知边必须完整保留');
+
+    // 验证同时写入 NPC↔NPC 与 NPC↔主角 关系
+    const snap = g.getEffectiveStatusSnapshot({ protagonistName: '陈默', userNames: ['陈默', '__USER__'] });
+    const rels = snap.relations || [];
+    assert.ok(rels.some(r => r.from === '齐悦涵' && r.to === '苏雪' && r.label.includes('闺蜜')), '应写入 齐悦涵->苏雪 NPC↔NPC 关系');
+    assert.ok(rels.some(r => r.from === '齐悦涵' && r.to === '__USER__' && r.label.includes('暗自信赖')), '应写入 齐悦涵->__USER__ 关系');
+    assert.ok(rels.some(r => r.from === '苏雪' && r.to === '齐悦涵' && r.label.includes('互相照应的室友')), '应写入独立人际关系表的 苏雪->齐悦涵 NPC↔NPC 关系');
+    assert.ok(rels.some(r => r.from === '__USER__' && r.to === '苏雪' && r.label.includes('信任的搭档')), '应写入独立人际关系表的 __USER__->苏雪 关系');
+
+    // 幂等重导一次不应重复新建角色或报错
+    const receipt2 = await applyShujukuDirectImport(g, tableWithVariantsAndRels, {
+        knowerMode: 'mentioned',
+        protagonistName: '陈默',
+        currentFloor: 5,
+        presenceMode: 'table_flag'
+    });
+    assert.equal(receipt2.ok, true);
+    assert.equal(receipt2.npcsRegistered, 0);
+    assert.equal(g.npcs.size, 2);
+
+    console.log('[PASS] v0.9.0-dev.6 同名/括号变体角色去重与 NPC↔NPC 人际关系网直导全部通过');
+}
+
 async function main() {
     await testChannels();
     await testPreviewAndDirectImport();
     await testAiBatchesAndIndexIntegration();
     await testMemoryPanelShujukuUi();
     await testLiveBugRegressions();
+    await testDedupAndNpcToNpcRelations();
     console.log('\n=== verify_shujuku_import: ALL PASSED ===');
 }
 

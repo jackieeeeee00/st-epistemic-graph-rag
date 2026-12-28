@@ -1156,7 +1156,7 @@ function parseHtmlFragment(html) {
         sbarSrc.indexOf("if (action === 'clear-override')")
     );
     assert.match(saveActionBlock, /uiState\.editingNpcId\s*=\s*null/, 'save-override 成功后应退出编辑态');
-    assert.match(saveActionBlock, /syncVisibilityAndRender\(\)/, 'save-override 成功后应立即重绘状态栏');
+    assert.match(saveActionBlock, /syncVisibilityAndRender\((?:true)?\)/, 'save-override 成功后应立即重绘状态栏');
     console.log('[PASS] 4. 状态栏行内覆写即时刷新 DOM 与退出编辑态回归断言');
 }
 

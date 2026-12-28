@@ -1193,4 +1193,92 @@ function makeMockApi(chat, chatId, { snapshotVars = { clue: { count: 99 }, fromA
     assert.ok(resultBox.textContent.includes('为旧记忆补齐向量'), '启用向量 API 时应提示补齐向量');
 }
 
+// 8. 同名/括号变体 NPC 去重合并测试
+{
+    console.log('--- 8. 柏宝书导入同名/括号变体 NPC 去重合并 ---');
+    const g = createGraph();
+    g.registerNpc('齐悦涵', '齐悦涵');
+    await g.ingestEvent({
+        event: {
+            id: 'ev_pre_bb_qyh',
+            messageId: -1,
+            timestamp: '第1天',
+            location: '教室',
+            participants: ['齐悦涵'],
+            summary: '齐悦涵原本在教室',
+            worldbookSeed: { knowers: ['齐悦涵'] }
+        },
+        facts: [{
+            id: 'fact_pre_bb_qyh',
+            content: '齐悦涵原本在教室',
+            entities: ['齐悦涵'],
+            timestamp: '第1天'
+        }],
+        epistemicGrants: [{
+            npcId: '齐悦涵',
+            factId: 'fact_pre_bb_qyh',
+            sourceType: 'ACTOR'
+        }]
+    }, { skipEmbedding: true });
+
+    const variantChat = [
+        {
+            is_user: true,
+            is_system: false,
+            name: '林东',
+            mes: '我去图书馆找资料。',
+            swipe_id: 0,
+        },
+        {
+            is_user: false,
+            is_system: false,
+            name: '旁白',
+            mes: '齐悦涵（同班同学）走进了图书馆。',
+            swipe_id: 0,
+            extra: {
+                bbs_leaf: {
+                    id: 'leaf_variant_1',
+                    text: '齐悦涵（同班同学）在图书馆与主角交谈。',
+                    createdAt: 5000,
+                    swipe: 0,
+                    timeEnd: '第2天 10:00',
+                    v: 1,
+                    delta: {
+                        sceneFocus: {
+                            situation: '图书馆交谈',
+                            participants: ['齐悦涵（同班同学）'],
+                        },
+                        npcs: {
+                            add: [
+                                {
+                                    name: '齐悦涵（同班同学）',
+                                    title: '班长',
+                                    relation: '同班好友',
+                                    affinityInner: 1,
+                                    affinityOuter: 1,
+                                },
+                            ],
+                        },
+                    },
+                },
+            },
+        },
+    ];
+
+    const ctx = {
+        chatId: 'baibai-dedup-test',
+        name1: '林东',
+        chat: variantChat,
+    };
+    const res = await importBaiBaiToGraph(ctx, g, { conflictStrategy: 'skip_covered', api: null });
+    assert.equal(res.importedEvents, 1, '应成功导入第 1 楼柏宝书叶子');
+    assert.equal(res.importedNpcs, 0, '已有齐悦涵时导入齐悦涵（同班同学）不得计为新增 NPC');
+    assert.equal([...g.npcs.keys()].filter(k => k.includes('齐悦涵')).length, 1, '图谱中只能有 1 位齐悦涵');
+    assert.equal(g.npcs.has('齐悦涵（同班同学）'), false, '不得新建带括号变体角色');
+    assert.ok(g.npcs.get('齐悦涵').aliases.includes('齐悦涵（同班同学）'), '变体名应写入齐悦涵 aliases');
+    assert.equal(g.facts.has('fact_pre_bb_qyh'), true, '原有事实必须保留');
+    assertGraphInvariants(g, 'baibai-dedup');
+    console.log('[PASS] 柏宝书导入同名/括号变体 NPC 去重合并全部通过');
+}
+
 console.log('ALL BAIBAI IMPORT VERIFICATIONS PASSED');

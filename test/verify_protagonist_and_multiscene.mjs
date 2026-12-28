@@ -461,7 +461,8 @@ function parseHtmlFragment(html) {
         html.indexOf('data-sbar-panel="relations"')
     );
     assert.ok(npcsPanel.includes('data-protagonist-card="1"'));
-    assert.equal((npcsPanel.match(/data-npc-card="空条以诺"/g) || []).length, 1, 'npcs 面板中主角只应作为主角卡片出现');
+    assert.equal((npcsPanel.match(/data-npc-card="__USER__"/g) || []).length, 1, 'npcs 面板中主角应作为唯一主角卡片出现');
+    assert.equal((npcsPanel.match(/data-npc-card="空条以诺"/g) || []).length, 0, 'npcs 面板中不得重复渲染主角同名 NPC 卡片');
     assert.equal((npcsPanel.match(/class="eg-sbar-npc-card is-absent/g) || []).length, 0, '不应再渲染空壳离场主角 NPC 卡片');
     assert.equal((npcsPanel.match(/<article class="eg-sbar-npc-card [^"]*" data-npc-id="蕾娜"/g) || []).length, 1, '蕾娜应作为 NPC 卡片渲染');
 

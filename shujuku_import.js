@@ -16,10 +16,73 @@ const CATEGORY_LABELS = {
     skills: '主角技能',
     inventory: '背包物品',
     npcs: '重要角色',
+    relations: '人际关系',
     chronicle: '纪要/经历',
     quests: '任务/事件',
     other: '其他自定义表'
 };
+
+export function stripNpcNameBrackets(raw) {
+    if (typeof raw !== 'string') return '';
+    return raw
+        .replace(/[\u200B-\u200D\uFEFF\u00AD]/g, '')
+        .replace(/[（(][^）)]*[）)]|【[^】]*】|\[[^\]]*\]/g, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+}
+
+export function normalizeNpcNameForDedup(raw) {
+    return stripNpcNameBrackets(raw).toLowerCase();
+}
+
+export function matchExistingNpcId(graph, rawName, extraAliases = []) {
+    if (!graph || !graph.npcs) return null;
+    const candidates = [rawName, ...(Array.isArray(extraAliases) ? extraAliases : [])]
+        .map(v => (typeof v === 'string' ? v.trim() : ''))
+        .filter(Boolean);
+    if (candidates.length === 0) return null;
+
+    if (typeof graph.resolveNpcId === 'function') {
+        for (const cand of candidates) {
+            const resolved = graph.resolveNpcId(cand);
+            if (resolved && resolved !== '__USER__' && graph.npcs.has(resolved)) {
+                return resolved;
+            }
+        }
+        const cleanPrimary = stripNpcNameBrackets(candidates[0]);
+        if (cleanPrimary && cleanPrimary !== candidates[0]) {
+            const resolvedClean = graph.resolveNpcId(cleanPrimary);
+            if (resolvedClean && resolvedClean !== '__USER__' && graph.npcs.has(resolvedClean)) {
+                return resolvedClean;
+            }
+        }
+    }
+
+    const targetKeys = new Set();
+    for (const cand of candidates) {
+        const norm = normalizeNpcNameForDedup(cand);
+        if (norm) targetKeys.add(norm);
+    }
+    if (targetKeys.size === 0) return null;
+
+    const matchedIds = new Set();
+    for (const npc of graph.npcs.values()) {
+        if (!npc || !npc.id || npc.id === '__USER__') continue;
+        const npcForms = [npc.id, npc.name, ...(Array.isArray(npc.aliases) ? npc.aliases : [])];
+        for (const form of npcForms) {
+            const normForm = normalizeNpcNameForDedup(form);
+            if (normForm && targetKeys.has(normForm)) {
+                matchedIds.add(npc.id);
+                break;
+            }
+        }
+    }
+
+    if (matchedIds.size === 1) {
+        return [...matchedIds][0];
+    }
+    return null;
+}
 
 function cloneJson(value) {
     if (value === null || value === undefined) return value;
@@ -537,6 +600,18 @@ function getSheetHeadersAndRows(sheet) {
     return { headers, rows: finalRows };
 }
 
+function isRelationsSheet(name, headers, joinedHeaders) {
+    const hasProfileCols = /外貌|衣着|穿着|服饰|性格|持有物|持有的重要物品|过往经历|是否离场|是否在场/.test(joinedHeaders);
+    if (hasProfileCols) return false;
+    if (/人际关系|人物关系|关系网|关系表|relations?/i.test(name)) return true;
+    const hasSideA = headers.some(h => /角色A|人物A|人物1|发起方|甲方|主体|来源|角色甲|from|source/i.test(h));
+    const hasSideB = headers.some(h => /角色B|人物B|人物2|对象|乙方|目标|对方|角色乙|to|target/i.test(h));
+    if (hasSideA && hasSideB) return true;
+    const nameColsCount = headers.filter(h => /姓名|角色|人物|名字|名称/.test(h) && !/关系|态度|描述|备注/.test(h)).length;
+    const hasRelCol = headers.some(h => /关系|描述|态度|印象|立场|说明|标签/.test(h));
+    return nameColsCount >= 2 && hasRelCol;
+}
+
 /**
  * 识别单张龙血表格的语义类别
  */
@@ -549,7 +624,8 @@ export function classifyShujukuSheet(sheetKey, sheet) {
     if (/主角信息|主角状态|主角设定|主角档案|主角表|protagonist|player/i.test(name) && !/技能|背包|物品/.test(name)) return 'protagonist';
     if (/技能|功法|能力|天赋|法术|skills?|abilities/i.test(name)) return 'skills';
     if (/背包|物品|道具|行囊|装备|仓库|inventory|items?/i.test(name)) return 'inventory';
-    if (/重要角色|角色表|人物表|人物关系|NPC|同伴|companions?|characters?/i.test(name)) return 'npcs';
+    if (isRelationsSheet(name, headers, joinedHeaders)) return 'relations';
+    if (/重要角色|角色表|人物表|NPC|同伴|companions?|characters?/i.test(name)) return 'npcs';
     if (/纪要|大事记|编年史|剧情回顾|总结表|事件记录|chronicle|summary/i.test(name)) return 'chronicle';
     if (/任务|事件表|委托|支线|主线|quests?|missions?/i.test(name)) return 'quests';
 
@@ -637,6 +713,7 @@ export function buildShujukuImportPreview(tableData, options = {}) {
             globalPreview: { storyTime: '', location: '' },
             protagonistPreview: { name: options.protagonistName || '', fieldsCount: 0, abilitiesCount: 0, itemsCount: 0 },
             npcsPreview: [],
+            relationCount: 0,
             chronicleCount: 0,
             questCount: 0,
             otherRowCount: 0,
@@ -654,6 +731,7 @@ export function buildShujukuImportPreview(tableData, options = {}) {
         itemsCount: 0
     };
     const npcsPreview = [];
+    let relationCount = 0;
     let chronicleCount = 0;
     let questCount = 0;
     let otherRowCount = 0;
@@ -714,6 +792,8 @@ export function buildShujukuImportPreview(tableData, options = {}) {
                     fieldsCount
                 });
             }
+        } else if (category === 'relations') {
+            relationCount += rows.length;
         } else if (category === 'chronicle') {
             chronicleCount += rows.length;
         } else if (category === 'quests') {
@@ -733,6 +813,7 @@ export function buildShujukuImportPreview(tableData, options = {}) {
         globalPreview,
         protagonistPreview,
         npcsPreview,
+        relationCount,
         chronicleCount,
         questCount,
         otherRowCount,
@@ -895,6 +976,131 @@ function getAllActiveNpcs(graph) {
     return list;
 }
 
+function isProtagonistEndpoint(raw, protagonistName) {
+    if (typeof raw !== 'string') return false;
+    const trimmed = raw.trim();
+    if (!trimmed) return false;
+    if (/^(主角|玩家|user|__user__|你|我)$/i.test(trimmed)) return true;
+    if (protagonistName) {
+        const normRaw = normalizeNpcNameForDedup(trimmed);
+        const normProtag = normalizeNpcNameForDedup(protagonistName);
+        if (normRaw && normProtag && normRaw === normProtag) return true;
+    }
+    return false;
+}
+
+function isRelationNoiseWord(raw) {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed) return true;
+    return /^(无|未知|暂无|空|-|—|none|null|n\/a)$/i.test(trimmed);
+}
+
+function resolveOrRegisterRelationEndpoint(graph, rawName, protagonistName) {
+    const trimmed = String(rawName || '').trim();
+    if (!trimmed || isRelationNoiseWord(trimmed)) return { id: null, registered: false };
+    if (isProtagonistEndpoint(trimmed, protagonistName)) return { id: '__USER__', registered: false };
+    const matchedId = matchExistingNpcId(graph, trimmed);
+    if (matchedId) {
+        return { id: matchedId, registered: false };
+    }
+    const cleanName = stripNpcNameBrackets(trimmed) || trimmed;
+    const aliases = trimmed !== cleanName ? [trimmed] : [];
+    const newId = graph.registerNpc(cleanName, cleanName, aliases);
+    return { id: newId, registered: true };
+}
+
+function buildKnownNpcTermEntries(graph) {
+    const entries = [];
+    const seen = new Set();
+    if (!graph?.npcs) return entries;
+    for (const npc of graph.npcs.values()) {
+        if (!npc || !npc.id || npc.id === '__USER__' || graph.archivedNpcs?.has(npc.id)) continue;
+        const rawForms = [npc.id, npc.name, ...(Array.isArray(npc.aliases) ? npc.aliases : [])];
+        for (const form of rawForms) {
+            if (typeof form !== 'string') continue;
+            const trimmed = form.trim();
+            if (!trimmed) continue;
+            const candidates = [trimmed];
+            const clean = stripNpcNameBrackets(trimmed);
+            if (clean && clean !== trimmed) candidates.push(clean);
+            for (const term of candidates) {
+                if (term.length < 2 && !/[\p{L}\p{N}]/u.test(term)) continue;
+                const key = `${npc.id}\u0000${term.toLowerCase()}`;
+                if (seen.has(key)) continue;
+                seen.add(key);
+                entries.push({ npcId: npc.id, term, lower: term.toLowerCase() });
+            }
+        }
+    }
+    entries.sort((a, b) => b.term.length - a.term.length);
+    return entries;
+}
+
+function resolveClauseTargetNpcIds(clause, currentNpcId, graph, knownEntries, protagonistName) {
+    const cleanClause = String(clause || '').trim();
+    if (!cleanClause) return [];
+
+    // 1. 先检查显式句首引导词（如 `对主角：...`、`对苏雪：...`、`与苏雪是闺蜜`、`苏雪（闺蜜）`）
+    const prefixMatch = cleanClause.match(/^(?:对|与|和|向|跟)\s*([^\s:：，,（(\[]+?)(?:\s*[:：]|(?:是|为|之间|关系)|[（(\[]|$)/);
+    const colonOrParenMatch = !prefixMatch ? cleanClause.match(/^([^\s:：，,（(\[]+?)\s*(?:[:：]|[（(\[])/) : null;
+    const explicitTarget = (prefixMatch?.[1] || colonOrParenMatch?.[1] || '').trim();
+    if (explicitTarget) {
+        if (isProtagonistEndpoint(explicitTarget, protagonistName)) {
+            return ['__USER__'];
+        }
+        const matched = matchExistingNpcId(graph, explicitTarget);
+        if (matched && matched !== currentNpcId && !graph.archivedNpcs?.has(matched)) {
+            return [matched];
+        }
+    }
+
+    // 2. 扫描子句中出现的其他已知 NPC 名称（按名称长度降序）
+    const lowerClause = cleanClause.toLowerCase();
+    const matchedNpcIds = [];
+    const seenNpc = new Set();
+    for (const entry of knownEntries) {
+        if (entry.npcId === currentNpcId) continue;
+        if (lowerClause.includes(entry.lower) && !seenNpc.has(entry.npcId)) {
+            seenNpc.add(entry.npcId);
+            matchedNpcIds.push(entry.npcId);
+        }
+    }
+    if (matchedNpcIds.length > 0) {
+        return matchedNpcIds;
+    }
+
+    // 3. 明确指向主角或未提及任何其他已知 NPC 时，归入主角关系
+    return ['__USER__'];
+}
+
+const PROTAG_REL_HEADER_RE = /与主角|对主角|与玩家|对玩家|主角关系|好感/;
+const GENERAL_REL_HEADER_RE = /人际关系|关系网|社会关系|与其他角色|他人关系|关系|态度|印象|立场/;
+
+function findAllCellsByHeaderPredicate(headers, row, predicate) {
+    const results = [];
+    for (let i = 0; i < headers.length; i++) {
+        const h = headers[i];
+        if (!h || /^row_id$/i.test(h)) continue;
+        if (predicate(h)) {
+            const val = String(row?.[i] ?? '').trim();
+            if (val) results.push({ header: h, value: val });
+        }
+    }
+    return results;
+}
+
+function findCellWithExclude(headers, row, includeRe, excludeRe) {
+    for (let i = 0; i < headers.length; i++) {
+        const h = headers[i];
+        if (!h || /^row_id$/i.test(h)) continue;
+        if (includeRe.test(h) && (!excludeRe || !excludeRe.test(h))) {
+            const val = String(row?.[i] ?? '').trim();
+            if (val) return val;
+        }
+    }
+    return '';
+}
+
 function normalizeSelectedSet(entries, selectedSheetKeys) {
     if (!Array.isArray(selectedSheetKeys)) {
         return new Set(entries.map(([k]) => k));
@@ -951,6 +1157,7 @@ export async function applyShujukuDirectImport(graph, tableData, options = {}) {
         skills: [],
         inventory: [],
         npcs: [],
+        relations: [],
         chronicle: [],
         quests: [],
         other: []
@@ -1116,9 +1323,11 @@ export async function applyShujukuDirectImport(graph, tableData, options = {}) {
         }
     }
 
-    // 3. 重要角色表：登记 NPC + 状态覆写 + 关系 + 角色背景事实
+    // 3. 重要角色表：Pass 1 登记/去重合并 NPC + 状态覆写 + 角色背景事实；Pass 2 解析主角关系与 NPC↔NPC 关系
     const presentNpcIds = [];
     const explicitlyLeftNpcIds = new Set();
+    const resolvedNpcRows = [];
+
     for (const [sheetKey, sheet] of byCategory.npcs) {
         const sheetUid = sheet.uid || sheetKey;
         const { headers, rows } = getSheetHeadersAndRows(sheet);
@@ -1128,14 +1337,36 @@ export async function applyShujukuDirectImport(graph, tableData, options = {}) {
             const name = findCellByPatterns(headers, row, [/^(姓名|名字|人物名称|角色名|名称)$/]) || String(row[1] ?? '').trim();
             if (!name) continue;
 
-            let npcId = typeof graph.resolveNpcId === 'function' ? graph.resolveNpcId(name) : name;
-            const isNew = !graph.npcs?.has(npcId);
+            const aliasRaw = findCellByPatterns(headers, row, [/别名|昵称|称呼|外号/]);
+            const rowAliases = aliasRaw
+                ? aliasRaw.split(/[,，、;；/|]+/).map(s => s.trim()).filter(Boolean)
+                : [];
+
+            let npcId = matchExistingNpcId(graph, name, rowAliases);
+            const isNew = !npcId || !graph.npcs?.has(npcId);
             if (isNew) {
-                npcId = graph.registerNpc(name, name);
+                const cleanName = stripNpcNameBrackets(name) || name;
+                const initialAliases = [...new Set([
+                    ...(name !== cleanName ? [name] : []),
+                    ...rowAliases.filter(a => a && a !== cleanName)
+                ])];
+                npcId = graph.registerNpc(cleanName, cleanName, initialAliases);
                 npcsRegistered++;
-            } else if (graph.archivedNpcs?.has(npcId)) {
-                warnings.push(`角色「${name}」已归档，已跳过状态与关系覆写`);
-                continue;
+            } else {
+                if (graph.archivedNpcs?.has(npcId)) {
+                    warnings.push(`角色「${name}」已归档，已跳过状态与关系覆写`);
+                    continue;
+                }
+                const existingNpc = graph.npcs.get(npcId);
+                if (existingNpc) {
+                    const extraAliasCandidates = [name, stripNpcNameBrackets(name), ...rowAliases]
+                        .map(a => String(a || '').trim())
+                        .filter(a => a && a !== existingNpc.id && a !== existingNpc.name);
+                    if (extraAliasCandidates.length > 0) {
+                        const prevAliases = Array.isArray(existingNpc.aliases) ? existingNpc.aliases : [];
+                        existingNpc.aliases = [...new Set([...prevAliases, ...extraAliasCandidates])];
+                    }
+                }
             }
 
             if (detectRowExplicitAbsence(headers, row)) {
@@ -1164,16 +1395,19 @@ export async function applyShujukuDirectImport(graph, tableData, options = {}) {
             if (nItems) npcPatch.items = nItems;
             if (nPers) npcPatch.personality = nPers;
 
+            let updatedThisNpc = false;
             if (Object.keys(npcPatch).length > 0 && typeof graph.setManualStatusOverridesBatch === 'function') {
                 const res = graph.setManualStatusOverridesBatch(npcId, npcPatch, floor);
-                if (res?.ok) npcsUpdated++;
+                if (res?.ok) {
+                    npcsUpdated++;
+                    updatedThisNpc = true;
+                }
+            }
+            if (!isNew && !updatedThisNpc) {
+                npcsUpdated++;
             }
 
-            const relText = findCellByPatterns(headers, row, [/关系|态度|好感|印象|立场/]);
-            if (relText && typeof graph.upsertManualRelation === 'function') {
-                const relRes = graph.upsertManualRelation(npcId, '__USER__', relText, floor);
-                if (relRes?.ok) relationsUpserted++;
-            }
+            resolvedNpcRows.push({ headers, row, npcId });
 
             const bioText = findCellByPatterns(headers, row, [/过往经历/, /背景/, /一句话介绍/]);
             if (bioText) {
@@ -1206,6 +1440,87 @@ export async function applyShujukuDirectImport(graph, tableData, options = {}) {
                         }]
                     }, { skipEmbedding: true });
                     factsImported++;
+                }
+            }
+        }
+    }
+
+    // Pass 2: 解析重要角色表中的所有关系列（支持 NPC↔主角 与 NPC↔NPC）
+    if (typeof graph.upsertManualRelation === 'function' && resolvedNpcRows.length > 0) {
+        const knownNpcEntries = buildKnownNpcTermEntries(graph);
+        for (const { headers, row, npcId } of resolvedNpcRows) {
+            const protagRelCells = findAllCellsByHeaderPredicate(headers, row, h => PROTAG_REL_HEADER_RE.test(h));
+            for (const { value } of protagRelCells) {
+                const relRes = graph.upsertManualRelation(npcId, '__USER__', value, floor);
+                if (relRes?.ok) relationsUpserted++;
+            }
+
+            const generalRelCells = findAllCellsByHeaderPredicate(
+                headers,
+                row,
+                h => GENERAL_REL_HEADER_RE.test(h) && !PROTAG_REL_HEADER_RE.test(h)
+            );
+            for (const { value } of generalRelCells) {
+                const clauses = value.split(/[;；\n|]+/).map(c => c.trim()).filter(Boolean);
+                for (const clause of clauses) {
+                    const targets = resolveClauseTargetNpcIds(clause, npcId, graph, knownNpcEntries, resolvedProtagName);
+                    for (const targetId of targets) {
+                        const relRes = graph.upsertManualRelation(npcId, targetId, clause, floor);
+                        if (relRes?.ok) relationsUpserted++;
+                    }
+                }
+            }
+        }
+    }
+
+    // 3b. 独立人际关系表 / 关系网表
+    if (typeof graph.upsertManualRelation === 'function') {
+        for (const [, sheet] of byCategory.relations) {
+            const { headers, rows } = getSheetHeadersAndRows(sheet);
+            const nameCols = [];
+            for (let i = 0; i < headers.length; i++) {
+                const h = headers[i];
+                if (!h || /^row_id$/i.test(h)) continue;
+                if (/姓名|角色|人物|名字|名称|发起方|甲方|主体|来源|对象|乙方|目标|对方|from|to|source|target/i.test(h)
+                    && !/关系|描述|态度|印象|立场|说明|标签/.test(h)) {
+                    nameCols.push(i);
+                }
+            }
+
+            for (const row of rows) {
+                let fromRaw = findCellByPatterns(headers, row, [
+                    /^(角色A|人物A|人物1|发起方|甲方|主体|来源|角色甲|from|source)$/i,
+                    /角色A|人物A|人物1|发起方|甲方|主体|来源|角色甲/
+                ]);
+                let toRaw = findCellByPatterns(headers, row, [
+                    /^(角色B|人物B|人物2|对象|乙方|目标|对方|角色乙|to|target)$/i,
+                    /角色B|人物B|人物2|对象|乙方|目标|对方|角色乙/
+                ]);
+                if (!fromRaw && nameCols.length >= 1) fromRaw = String(row?.[nameCols[0]] ?? '').trim();
+                if (!toRaw && nameCols.length >= 2) toRaw = String(row?.[nameCols[1]] ?? '').trim();
+
+                const label = findCellWithExclude(
+                    headers,
+                    row,
+                    /关系|描述|态度|印象|立场|说明|标签|label|relation/i,
+                    /反向|双向|对方|回向/
+                );
+                const reverseLabel = findCellByPatterns(headers, row, [/反向关系|双向关系|对方态度|对方印象|回向关系/]);
+
+                if (!fromRaw || !toRaw) continue;
+                const fromRes = resolveOrRegisterRelationEndpoint(graph, fromRaw, resolvedProtagName);
+                if (fromRes.registered) npcsRegistered++;
+                const toRes = resolveOrRegisterRelationEndpoint(graph, toRaw, resolvedProtagName);
+                if (toRes.registered) npcsRegistered++;
+
+                if (!fromRes.id || !toRes.id) continue;
+                if (label) {
+                    const relRes = graph.upsertManualRelation(fromRes.id, toRes.id, label, floor);
+                    if (relRes?.ok) relationsUpserted++;
+                }
+                if (reverseLabel) {
+                    const revRes = graph.upsertManualRelation(toRes.id, fromRes.id, reverseLabel, floor);
+                    if (revRes?.ok) relationsUpserted++;
                 }
             }
         }
