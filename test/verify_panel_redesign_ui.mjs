@@ -889,7 +889,7 @@ function parseHtmlFragment(html) {
 // 5. v0.9.0-dev.6 修复回归：防刷新冲毁输入框 + 主角 __USER__ 统一 + 失败明确提示
 // ===========================================================================
 {
-    assert.match(memoryPanelJs, /const version = "v0\.9\.0-dev\.6";/, 'memory_panel.js 顶栏版本号应更新为 v0.9.0-dev.6');
+    assert.match(memoryPanelJs, /const version = "v0\.9\.0-dev\.7";/, 'memory_panel.js 顶栏版本号应更新为 v0.9.0-dev.7');
 
     // 5a. status_bar.js 主角卡片使用 __USER__，编辑态下外部 update() 不破坏输入框，保存失败显示明确错误提示
     const sheld = new MiniElement('div', { id: 'sheld' });
@@ -1054,6 +1054,160 @@ function parseHtmlFragment(html) {
     assert.equal(keptPanelInp.value, '正在输入中的面板状态', 'refreshMemoryPanel() 不应覆盖用户输入');
 
     console.log('[PASS] 5. v0.9.0-dev.6 编辑器防刷新冲毁 + 主角 __USER__ 统一 + 失败明确提示');
+}
+
+// ===========================================================================
+// 6. v0.9.0-dev.7 主角知情隔离 UI + 状态栏未在场徽章回归
+// ===========================================================================
+{
+    const vmSrc = memoryPanelJs
+        .replace(/^import[\s\S]*?;\r?\n/gm, '')
+        .replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)/g, '');
+    const menu = new MiniElement('div', { id: 'extensionsMenu' });
+    const fakeDoc = {
+        activeElement: null,
+        documentElement: new MiniElement('html'),
+        body: new MiniElement('body'),
+        getElementById: id => (id === 'extensionsMenu' ? menu : menu.querySelector(`#${id}`)),
+        querySelector: sel => (sel === '#extensionsMenu' ? menu : null),
+        createElement: tag => new MiniElement(tag)
+    };
+    const storageMap = new Map();
+    let lastPopup = null;
+    class MockPopup {
+        constructor(html, _type, _input, opts = {}) {
+            this.dlg = new MiniElement('div');
+            this.dlg.innerHTML = html;
+            this.opts = opts;
+            lastPopup = this;
+        }
+        show() { this.opts.onOpen?.(); }
+        complete() { this.opts.onClose?.(); }
+        completeCancelled() { this.opts.onClose?.(); }
+    }
+    const sandbox = {
+        Popup: MockPopup,
+        POPUP_TYPE: { DISPLAY: 1 },
+        HARO_CLOSED_DATA_URL,
+        HARO_OPEN_DATA_URL,
+        document: fakeDoc,
+        localStorage: {
+            getItem: k => (storageMap.has(k) ? storageMap.get(k) : null),
+            setItem: (k, v) => { storageMap.set(k, String(v)); }
+        },
+        console, URL, Map, Set, JSON, Math, Number, Array, String, Boolean, Promise, RegExp, Object, Error, Blob,
+        setTimeout: () => 0,
+        clearTimeout: () => {}
+    };
+    vm.createContext(sandbox);
+    vm.runInContext(vmSrc, sandbox, { filename: 'memory_panel.js' });
+
+    const setKnownCalls = [];
+    const facts = [
+        {
+            factId: 'f_unknown',
+            shortId: 'f_unknown',
+            messageId: 3,
+            content: '艾琳趁主角熟睡时独自在走廊打电话。',
+            entities: ['艾琳'],
+            keywords: ['走廊', '打电话'],
+            knowers: [{ id: 'Eileen', name: '艾琳', sourceType: 'ACTOR' }],
+            involvesProtagonist: false,
+            protagonistKnown: false,
+            soloProtagonist: false
+        },
+        {
+            factId: 'f_known',
+            shortId: 'f_known',
+            messageId: 4,
+            content: '陈默和艾琳在码头碰面。',
+            entities: ['陈默', '艾琳'],
+            keywords: ['码头'],
+            knowers: [{ id: 'Eileen', name: '艾琳', sourceType: 'ACTOR' }],
+            involvesProtagonist: true,
+            protagonistKnown: true,
+            soloProtagonist: false
+        }
+    ];
+    const state = {
+        hasChat: true,
+        running: false,
+        mode: 'gap',
+        progress: '就绪',
+        profiles: [],
+        summaryApi: { mode: 'tavern' },
+        vectorApi: { mode: 'disabled' },
+        settings: { recentWindowSize: 16, topK: 8, maxPromptChars: 3200, showHaroFab: true, statusBarEnabled: true },
+        inspector: {
+            chatId: 'dev7-epistemic-ui',
+            sceneParticipation: { floor: 4, present: ['Eileen'], heardPlayer: [] },
+            protagonist: { id: '__USER__', name: '陈默', isPresent: false, factCount: 1, coreCount: 0, soloCount: 0 },
+            npcs: [{ id: 'Eileen', name: '艾琳', aliases: [], abilities: [], factCount: 2, coreCount: 0 }],
+            archivedNpcs: [],
+            factCount: 2,
+            coveredFloorCount: 4,
+            pluginHiddenCount: 0
+        }
+    };
+    const actions = {
+        getState: () => state,
+        inspectAllFacts: () => ({ items: facts }),
+        inspectProtagonist: () => ({ items: facts.filter(f => f.involvesProtagonist) }),
+        inspectNpc: () => ({ items: [] }),
+        listNarratorCandidates: () => [],
+        getStatusSnapshot: () => ({
+            storyTime: '第1天·夜',
+            location: '旧港区',
+            protagonist: { id: '__USER__', name: '陈默', isPresent: false, state: '熟睡中', overriddenFields: [] },
+            npcs: [{ id: 'Eileen', name: '艾琳', isPresent: true, state: '密谈', overriddenFields: [] }],
+            presentNpcIds: ['Eileen'],
+            relations: []
+        }),
+        async setFactProtagonistKnown(factId, known) {
+            setKnownCalls.push({ factId, known });
+            return { ok: true, factId, protagonistKnown: Boolean(known) };
+        },
+        onPanelStateChange() {}
+    };
+
+    assert.equal(sandbox.mountMemoryWand(actions), true);
+
+    // 6a. 全部视图下 protagonistKnown: false 卡片显示「🙈 主角不知情」与「👁️ 标为主角已知」按钮
+    assert.equal(sandbox.openMemoryCenter('memories', { npcId: '__ALL__' }), true);
+    const panel = lastPopup.dlg.querySelector('#eg-memory-panel');
+    const unknownCard = panel.querySelector('article[data-fact-id="f_unknown"]');
+    assert.ok(unknownCard, '全部视图应渲染 f_unknown 记忆卡片');
+    assert.match(unknownCard.innerHTML, /🙈 主角不知情/, '全部视图中主角不知情卡片应显示 🙈 主角不知情 标记');
+    const markKnownBtn = unknownCard.querySelector('[data-action="toggleFactProtagonistKnown"][data-next-known="1"]');
+    assert.ok(markKnownBtn, '全部视图中主角不知情卡片应显示 👁️ 标为主角已知 按钮');
+
+    // 6b. 主角视图下显示未在场徽章，点击「🙈 设为不知情」触发 actions.setFactProtagonistKnown(factId, false)
+    assert.equal(sandbox.openMemoryCenter('memories', { npcId: '__USER__' }), true);
+    const protagProfileCard = panel.querySelector('[data-wb="profileCard"][data-npc-id="__USER__"]');
+    assert.ok(protagProfileCard, '主角视图应渲染主角档案卡');
+    assert.match(protagProfileCard.innerHTML, /未在场 \/ 切视角/, '主角未在场时应显示未在场/切视角徽章');
+    const knownCard = panel.querySelector('article[data-fact-id="f_known"]');
+    assert.ok(knownCard, '主角视图应渲染 f_known 记忆卡片');
+    const markUnknownBtn = knownCard.querySelector('[data-action="toggleFactProtagonistKnown"][data-next-known="0"]');
+    assert.ok(markUnknownBtn, '主角视图记忆卡片应显示 🙈 设为不知情 按钮');
+    await panel.dispatch('click', markUnknownBtn);
+    assert.deepEqual(setKnownCalls, [{ factId: 'f_known', known: false }], '点击 🙈 设为不知情 应触发 setFactProtagonistKnown(factId, false)');
+
+    // 6c. status_bar.js 在 protagonist.isPresent === false 时渲染「未在场」徽章
+    const sbarHtml = renderStatusBarHtml({
+        enabled: true,
+        hasActiveChat: true,
+        chatId: 'dev7-sbar',
+        storyTime: '第1天·夜',
+        location: '旧港区',
+        protagonist: { id: '__USER__', name: '陈默', isPresent: false, state: '熟睡中', overriddenFields: [], hasStatusData: true },
+        npcs: [],
+        presentNpcIds: [],
+        relations: []
+    }, { expandedTab: 'npcs' });
+    assert.match(sbarHtml, /<span class="eg-sbar-presence-badge is-absent">未在场<\/span>/, 'status_bar.js 在 protagonist.isPresent === false 时应渲染 未在场 徽章');
+
+    console.log('[PASS] 6. v0.9.0-dev.7 主角知情隔离 UI + 状态栏未在场徽章回归');
 }
 
 console.log('=== Stage B 前端与验收全部测试通过 🚀 ===');

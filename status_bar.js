@@ -281,6 +281,7 @@ export function renderStatusBarHtml(viewModel = {}, uiState = {}) {
             <div class="eg-sbar-card-title-wrap">
               <strong class="eg-sbar-npc-name">${escapeHtml(pName)}</strong>
               <span class="eg-sbar-badge eg-sbar-badge--protagonist">主角</span>
+              ${p.isPresent === false ? '<span class="eg-sbar-presence-badge is-absent">未在场</span>' : ''}
             </div>
             <div class="eg-sbar-card-actions">
               <button type="button" class="eg-sbar-card-btn eg-sbar-edit-toggle ${isEditingProtagonist ? 'is-active' : ''}" data-sbar-action="toggle-edit" data-action="toggle-edit" data-npc-id="${escapeHtml(pId)}" aria-expanded="${isEditingProtagonist ? 'true' : 'false'}">${isEditingProtagonist ? '✓ 收起编辑' : '✏️ 改状态'}</button>
