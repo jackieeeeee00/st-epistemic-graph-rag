@@ -681,7 +681,7 @@ function panelHtml(state = {}) {
     const pluginHiddenCount = Number(inspector.pluginHiddenCount) || 0;
     const timelineLabel = inspector.timeAnchor?.currentLabel ? ` · 时间轴：${escapeHtml(inspector.timeAnchor.currentLabel)}` : '';
     const chatLabel = inspector.chatId || state.chatName || (state.hasChat ? '当前聊天' : '未打开聊天');
-    const version = "v0.9.0-dev.6";
+    const version = "v0.9.0-dev.7";
     const snapRelCount = typeof actions?.getStatusSnapshot === 'function'
         ? (actions.getStatusSnapshot()?.relations?.length || 0)
         : 0;
@@ -1650,7 +1650,7 @@ function renderProfileCardHtml({ isAllView, isProtagonistView, selectedNpcId, cu
         : (charObj.name || curNpc?.name || selectedNpcId);
     const isArchived = Boolean(!isProtagonistView && curNpc?.isArchived);
     const isPresent = isProtagonistView
-        ? true
+        ? (protagonist?.isPresent !== false)
         : (typeof charObj.isPresent === 'boolean' ? charObj.isPresent : presentSet.has(selectedNpcId));
     const overriddenSet = new Set(Array.isArray(charObj.overriddenFields) ? charObj.overriddenFields : []);
     const abilities = Array.isArray(charObj.abilities) ? charObj.abilities.filter(Boolean) : (Array.isArray(curNpc?.abilities) ? curNpc.abilities.filter(Boolean) : []);
@@ -1754,7 +1754,7 @@ function renderProfileCardHtml({ isAllView, isProtagonistView, selectedNpcId, cu
     }
 
     const roleBadge = isProtagonistView
-        ? '<span class="eg-tag is-protag">主角</span>'
+        ? `<span class="eg-tag is-protag">主角</span>${isPresent === false ? '<span class="eg-tag is-absent">⚪ 未在场 / 切视角</span>' : ''}`
         : (isArchived
             ? '<span class="eg-tag is-absent">背景角色</span>'
             : `<button type="button" class="eg-tag ${isPresent ? 'is-present' : 'is-absent'} eg-presence-toggle" data-action="toggleNpcPresence" data-npc-id="${escapeHtml(targetId)}" data-next-present="${isPresent ? '0' : '1'}" title="点击切换该角色的当前在场 / 离场状态">${isPresent ? '🟢 在场 · 点此离场' : '⚪ 离场 · 点此在场'}</button>`);
@@ -2155,7 +2155,7 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
     } else if (isProtagonistView) {
        const pName = protagonist.name.trim();
        if (wbTitle) wbTitle.textContent = `🧑 主角视角 · ${pName}`;
-       if (wbMeta) wbMeta.textContent = '主角天然知晓正文经历，不参与 NPC 防读心隔离；此处汇总涉及主角的全部记忆与独行事件。';
+       if (wbMeta) wbMeta.textContent = '仅汇总主角亲历或明确知情的记忆（主角睡觉、不在场或切视角暗线剧情会自动隔离，不会写入主角视野）';
        if (metaEditorHolder) metaEditorHolder.innerHTML = '';
        if (wbActions) {
            if (wbActions.style) wbActions.style.display = 'none';
@@ -2525,6 +2525,17 @@ function renderFactCard(item, { isAllView = selectedNpcId === '__ALL__', isProta
        </article>`;
     }
     
+    const isProtagUnknown = item.protagonistKnown === false || item.involvesProtagonist === false;
+    const unknownTagHtml = (isAllView && isProtagUnknown) ? '<span class="eg-tag">🙈 主角不知情</span>' : '';
+    const cardTagsRowHtml = tagsHtml
+        ? (unknownTagHtml ? tagsHtml.replace('<div class="eg-fact-tags">', `<div class="eg-fact-tags">${unknownTagHtml}`) : tagsHtml)
+        : (unknownTagHtml ? `<div class="eg-fact-tags">${unknownTagHtml}</div>` : '');
+    const toggleKnownBtnHtml = (isProtagonistView || isAllView)
+        ? (!isProtagUnknown
+            ? `<button type="button" class="eg-btn eg-btn-ghost eg-btn-sm" data-action="toggleFactProtagonistKnown" data-fact-id="${escapeHtml(item.factId ?? item.id ?? '')}" data-next-known="0" title="将此条移出主角视野（例如主角当时在睡觉/不在场/不知情），不影响 NPC 记忆">🙈 设为不知情</button>`
+            : `<button type="button" class="eg-btn eg-btn-ghost eg-btn-sm" data-action="toggleFactProtagonistKnown" data-fact-id="${escapeHtml(item.factId ?? item.id ?? '')}" data-next-known="1" title="标记主角已知晓此条记忆">👁️ 标为主角已知</button>`)
+        : '';
+
     return `<article class="${cls.join(' ')}" data-fact-id="${escapeHtml(item.factId)}">
        <div class="eg-card-top">
          <div class="eg-card-badges">
@@ -2536,13 +2547,14 @@ function renderFactCard(item, { isAllView = selectedNpcId === '__ALL__', isProta
          <button type="button" class="eg-btn-star ${item.isCore?'is-core':''}" data-action="toggleFactCore" data-fact-id="${escapeHtml(item.factId)}" data-is-core="${item.isCore ? '1' : '0'}" aria-pressed="${item.isCore ? 'true' : 'false'}">${item.isCore?'⭐':'☆'}</button>
        </div>
        <div class="eg-card-content">${escapeHtml(displayText)}</div>
-       ${tagsHtml}
+       ${cardTagsRowHtml}
        ${conflict ? `<div style="font-size:12px; color:var(--hr-red); margin-top:4px;">冲突存疑: ${escapeHtml(conflict.distortedContent||'')}</div>` : ''}
        ${knowersHtml}
        ${isEditingSelf ? renderFactEditorHtml(item, { isAllView: isAllView, isProtagonistView, isChild: false, allNpcs }) : ''}
        <div class="eg-card-footer">
          <div class="eg-card-actions">
            <button type="button" class="eg-btn eg-btn-ghost" data-action="openFactEditor" data-fact-id="${escapeHtml(item.factId)}" data-is-child="0">编辑</button>
+           ${toggleKnownBtnHtml}
            ${!isSharedPerspective ? `<button type="button" class="eg-btn eg-btn-ghost" data-action="revokeFact" data-fact-id="${escapeHtml(item.factId)}">忘却</button>` : ''}
            <button type="button" class="eg-btn eg-btn-ghost" data-action="deleteFact" data-fact-id="${escapeHtml(item.factId)}" style="color:var(--hr-red);">删除</button>
          </div>
@@ -3769,6 +3781,17 @@ async function handleClick(event) {
             if (res?.ok) {
                 refreshMemoryPanel();
                 setNotice(res.isCore ? '⭐ 已标为核心记忆（常驻提示词顶部）' : '☆ 已取消核心记忆标记', 'ok');
+            }
+        } else if (action === 'toggleFactProtagonistKnown') {
+            const factId = button.dataset.factId;
+            const nextKnown = button.dataset.nextKnown === '1';
+            if (!factId || typeof actions?.setFactProtagonistKnown !== 'function') return;
+            const res = await actions.setFactProtagonistKnown(factId, nextKnown);
+            if (res?.ok) {
+                setNotice(nextKnown ? '✓ 已标为主角已知' : '✓ 已移出主角视野（设为不知情）', 'ok');
+                refreshMemoryPanel({ force: true });
+            } else {
+                setNotice('⚠️ 更新主角知情状态失败', 'err');
             }
         } else if (action === 'revokeFact') {
             const factId = button.dataset.factId;

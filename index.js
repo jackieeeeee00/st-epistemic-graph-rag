@@ -705,6 +705,7 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
                     ...f,
                     id: finalId,
                     ...((f.isCore || f.core || f.importance === 'core') ? { isCore: true } : {}),
+                    ...(typeof f.protagonistKnown === 'boolean' ? { protagonistKnown: f.protagonistKnown } : {}),
                     ...(factStoryTime ? { timestamp: factStoryTime } : {}),
                     supersedesFactId: f.supersedesFactId
                         ? (idMap.get(f.supersedesFactId) ?? f.supersedesFactId)
@@ -783,6 +784,23 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
                 ? payload.relations
                 : (Array.isArray(payload.relationDelta) ? payload.relationDelta : null);
 
+            let protagonistPresent = typeof payload.protagonistPresent === 'boolean'
+                ? payload.protagonistPresent
+                : undefined;
+            if (protagonistPresent === undefined && rawStatus && typeof rawStatus === 'object') {
+                const asleepOrAbsentRe = /睡觉|熟睡|睡着|沉睡|入睡|昏迷|昏睡|晕倒|失去意识|不在场|已离开|切视角/;
+                const hasProtagAsleepOrAbsent = Object.entries(rawStatus).some(([k, v]) => {
+                    if (!v || typeof v !== 'object') return false;
+                    const isProtagKey = k === '__USER__' || isBlockedUserOrProtag(k);
+                    if (!isProtagKey) return false;
+                    const st = typeof v.state === 'string' ? v.state : '';
+                    return asleepOrAbsentRe.test(st);
+                });
+                if (hasProtagAsleepOrAbsent && (cleanedParticipants.length > 0 || cleanedGrants.length > 0)) {
+                    protagonistPresent = false;
+                }
+            }
+
             const refused = await targetGraph.ingestEvent({
                 event: {
                     id: eventId,
@@ -794,6 +812,7 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
                     summary: payload.summary || '',
                     floorStamp: options.stamp ?? null,
                     userMsgPresent: cleanedUserPresent,
+                    ...(typeof protagonistPresent === 'boolean' ? { protagonistPresent } : {}),
                     ...(coveredPairFloors.length ? { coveredPairFloors } : {})
                 },
                 facts: normalizedFacts,
@@ -2497,6 +2516,7 @@ Write fact content, entities, and keywords in the story's primary language.
 {"present":["<characters physically present in this scene>"],
  "earlierPresent":["<NPCs physically present in an earlier scene of this same turn before a location change, optional>"],
  "userPresent":["<characters who directly heard the user's preceding message, optional>"],
+ "protagonistPresent":true,
  "storyTime":"<concrete story time (e.g. 第1天·夜晚 / 2026年5月3日 21:30)>",
  "location":"<place>",
  "facts":[{"id":"fact_<n>","storyTime":"<optional per-fact story time if flashback/time-skip>","content":"<one concrete sentence of what objectively happened>",
@@ -2520,7 +2540,8 @@ Rules:
 9. Optional "core":true on a fact ONLY for lasting relationship/attitude turning points (usually 0-1 per scene; never routine dialogue).
 10. If nothing graph-worthy happened, still emit the block with empty arrays.
 11. Set "isSecret":true ONLY for deliberate secrets, private conspiracies, hidden items/disguises, or undisclosed private matters; ordinary dialogue, public actions, and visible scene changes must be "isSecret":false.
-12. "location" must strictly match the current place explicitly stated in the prose; if no scene change occurred, keep the current scene location and never use a distant place merely mentioned in dialogue.`;
+12. "location" must strictly match the current place explicitly stated in the prose; if no scene change occurred, keep the current scene location and never use a distant place merely mentioned in dialogue.
+13. "protagonistPresent" (boolean): set to true ONLY when the protagonist is physically present and awake/conscious (or actively participating via real-time communication); for perspective-switches, off-screen/non-protagonist subplots, or when the protagonist is sleeping, unconscious, absent, or behind a closed door unable to hear, ALWAYS set "protagonistPresent":false. Even when "protagonistPresent":true, if a specific fact is an NPC's inner monologue, whispered behind the protagonist's back, or a covert action unseen by the protagonist, mark that fact with "protagonistKnown":false. When "protagonistPresent":false, do NOT write another scene's location into the protagonist's status.location (you may still record the protagonist's own state such as "熟睡中").`;
 
 const GRAPH_STATUS_BAR_ADDON = `Optional status-bar delta fields inside <ta_graph_delta> JSON:
 - "status": {"<character_or_protagonist>":{"state":"...","mood":"...","outfit":"...","goal":"...","location":"...","items":"...","personality":"..."}}
@@ -2995,18 +3016,29 @@ const wandActions = {
         const epById = new Map();
         for (const fact of graph.facts.values()) {
             const knowers = knowersByFact.get(fact.id) || [];
-            let involvesProtagonist = false;
-            
-            if (fact.entities?.some(e => isUserIdentity(e, userNames))) {
-                involvesProtagonist = true;
+            const ev = fact.eventId && graph.events instanceof Map ? graph.events.get(fact.eventId) : null;
+            let knownByProtagonist = false;
+            if (typeof graph.isFactKnownByProtagonist === 'function') {
+                knownByProtagonist = Boolean(graph.isFactKnownByProtagonist(fact, {
+                    userNames,
+                    protagonistName,
+                    userDirectFactIds,
+                    knowersCount: knowers.length
+                }));
+            } else if (fact.protagonistKnown === false || ev?.protagonistPresent === false) {
+                knownByProtagonist = false;
+            } else if (fact.protagonistKnown === true) {
+                knownByProtagonist = true;
+            } else if (fact.entities?.some(e => isUserIdentity(e, userNames))) {
+                knownByProtagonist = true;
             } else if (protagonistName && String(fact.content || '').includes(protagonistName)) {
-                involvesProtagonist = true;
+                knownByProtagonist = true;
             } else if (userDirectFactIds.has(fact.id)) {
-                involvesProtagonist = true;
+                knownByProtagonist = true;
             } else if (knowers.length === 0 && fact.messageId >= 0) {
-                involvesProtagonist = true;
+                knownByProtagonist = true;
             }
-            
+
             const hasRumor = Boolean(hasRumorByFact.get(fact.id));
             const item = {
                 factId: fact.id,
@@ -3027,8 +3059,10 @@ const wandActions = {
                 ...(fact.isEpisode && { childFacts: [] }),
                 knowers,
                 hasRumor,
-                involvesProtagonist,
-                soloProtagonist: knowers.length === 0 && involvesProtagonist,
+                involvesProtagonist: Boolean(knownByProtagonist),
+                protagonistKnown: Boolean(knownByProtagonist),
+                protagonistPresent: typeof ev?.protagonistPresent === 'boolean' ? ev.protagonistPresent : null,
+                soloProtagonist: knownByProtagonist === true && knowers.length === 0 && fact.messageId >= 0,
                 orphanNoKnower: knowers.length === 0
             };
             rawItems.push(item);
@@ -3040,7 +3074,6 @@ const wandActions = {
             if (!item.isEpisode && item.consolidatedInto && item.consolidatedInto !== item.factId && epById.has(item.consolidatedInto)) {
                 const ep = epById.get(item.consolidatedInto);
                 ep.childFacts.push(item);
-                if (item.involvesProtagonist) ep.involvesProtagonist = true;
                 if (item.hasRumor) ep.hasRumor = true;
                 // Add knowers to parent without duplicates
                 const existingIds = new Set(ep.knowers.map(k => k.id));
@@ -3050,7 +3083,6 @@ const wandActions = {
                         existingIds.add(k.id);
                     }
                 }
-                ep.soloProtagonist = ep.knowers.length === 0 && ep.involvesProtagonist;
                 ep.orphanNoKnower = ep.knowers.length === 0;
             } else {
                 topItems.push(item);
@@ -3058,8 +3090,12 @@ const wandActions = {
         }
         
         for (const ep of epById.values()) {
-            if (ep.childFacts) {
+            if (ep.childFacts && ep.childFacts.length > 0) {
                 ep.childFacts.sort((a, b) => a.messageId !== b.messageId ? a.messageId - b.messageId : a.orderIndex - b.orderIndex);
+                const anyChildKnown = ep.childFacts.some(c => c.involvesProtagonist === true);
+                ep.involvesProtagonist = anyChildKnown;
+                ep.protagonistKnown = anyChildKnown;
+                ep.soloProtagonist = anyChildKnown && ep.knowers.length === 0 && ep.messageId >= 0;
             }
         }
         
@@ -3434,6 +3470,27 @@ const wandActions = {
             if (ok) await persistCurrentGraph(chatId);
             updateStatus();
             return { ok, factId, isCore: ok ? nextCore : false };
+        });
+    },
+    async setFactProtagonistKnown(factId, known) {
+        const chatId = currentChatId();
+        if (!factId || !chatId || chatId !== activeGraphChatId || backfillJob) {
+            return { ok: false, reason: backfillJob ? 'backfill_running' : 'invalid_chat' };
+        }
+        return enqueueGraphWrite(chatId, async () => {
+            if (!chatId || chatId !== activeGraphChatId || backfillJob) {
+                return { ok: false, reason: backfillJob ? 'backfill_running' : 'invalid_chat' };
+            }
+            if (typeof graph.setFactProtagonistKnown !== 'function') {
+                return { ok: false, reason: 'unsupported' };
+            }
+            const nextKnown = Boolean(known);
+            const res = graph.setFactProtagonistKnown(factId, nextKnown);
+            if (!res || res.ok === false) return { ok: false, reason: res?.reason || 'fact_not_found', factId, protagonistKnown: nextKnown };
+            await persistCurrentGraph(chatId);
+            renderStatusBar();
+            updateStatus();
+            return { ok: true, factId, protagonistKnown: nextKnown };
         });
     },
     async updateFact(chatIdOrFactId, factIdOrPatch, maybePatch) {

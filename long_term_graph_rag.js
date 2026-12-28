@@ -307,6 +307,10 @@ function remapEventRecord(ev, remapFn) {
     if (!ev || typeof ev !== 'object') return ev;
     const next = {
         ...ev,
+        ...(typeof ev.protagonistPresent === 'boolean'
+            ? { protagonistPresent: ev.protagonistPresent }
+            : (ev.protagonistPresent === null ? { protagonistPresent: null } : {})),
+        narratorBackground: Boolean(ev.narratorBackground || ev.__narratorBackground),
         ...(Array.isArray(ev.participants) ? { participants: remapRefArray(ev.participants, remapFn) } : {}),
         ...(Array.isArray(ev.earlierParticipants) ? { earlierParticipants: remapRefArray(ev.earlierParticipants, remapFn) } : {}),
         ...(Array.isArray(ev.userMsgPresent) ? { userMsgPresent: remapRefArray(ev.userMsgPresent, remapFn) } : {}),
@@ -1840,11 +1844,68 @@ export class LongTermEpistemicGraph {
         const coveredPairFloors = Array.isArray(restEvent.coveredPairFloors)
             ? [...new Set(restEvent.coveredPairFloors.filter(idx => Number.isInteger(idx) && idx >= 0))].sort((a, b) => a - b)
             : null;
+
+        const protagonistNameSet = new Set(['__USER__']);
+        const optNames = options?.protagonistNames;
+        if (Array.isArray(optNames) || optNames instanceof Set) {
+            for (const n of optNames) {
+                if (typeof n === 'string' && n.trim()) protagonistNameSet.add(n.trim());
+            }
+        } else if (typeof optNames === 'string' && optNames.trim()) {
+            protagonistNameSet.add(optNames.trim());
+        }
+        if (typeof options?.protagonistName === 'string' && options.protagonistName.trim()) {
+            protagonistNameSet.add(options.protagonistName.trim());
+        }
+
+        let protagonistPresent = typeof restEvent.protagonistPresent === 'boolean' ? restEvent.protagonistPresent : null;
+        if (protagonistPresent === null && rawStatusInput) {
+            const absentStateRe = /睡觉|熟睡|睡着|沉睡|入睡|昏迷|昏睡|晕倒|失去意识|不在场|已离开|切视角/;
+            let hasAbsentProtagonistState = false;
+            if (Array.isArray(rawStatusInput)) {
+                for (const item of rawStatusInput) {
+                    if (!item || typeof item !== 'object') continue;
+                    const rawName = item.npcId ?? item.npc ?? item.name ?? item.id;
+                    if (typeof rawName !== 'string' || !rawName.trim()) continue;
+                    const trimmed = rawName.trim();
+                    if (protagonistNameSet.has(trimmed) || protagonistNameSet.has(this.resolveNpcId(trimmed))) {
+                        if (typeof item.state === 'string' && absentStateRe.test(item.state)) {
+                            hasAbsentProtagonistState = true;
+                            break;
+                        }
+                    }
+                }
+            } else if (typeof rawStatusInput === 'object') {
+                for (const [rawName, fieldsObj] of Object.entries(rawStatusInput)) {
+                    if (!fieldsObj || typeof fieldsObj !== 'object') continue;
+                    const trimmed = rawName.trim();
+                    if (protagonistNameSet.has(trimmed) || protagonistNameSet.has(this.resolveNpcId(trimmed))) {
+                        if (typeof fieldsObj.state === 'string' && absentStateRe.test(fieldsObj.state)) {
+                            hasAbsentProtagonistState = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (hasAbsentProtagonistState) {
+                const hasNonProtagonistParticipant = Array.isArray(expandedParticipants) && expandedParticipants.some(p => {
+                    if (typeof p !== 'string' || !p.trim()) return false;
+                    const trimmed = p.trim();
+                    return !protagonistNameSet.has(trimmed) && !protagonistNameSet.has(this.resolveNpcId(trimmed));
+                });
+                if (hasNonProtagonistParticipant || validFacts.length > 0) {
+                    protagonistPresent = false;
+                }
+            }
+        }
+
         const eventRecord = {
             ...restEvent,
             participants: expandedParticipants,
             earlierParticipants: expandedEarlier,
             floorStamp: restEvent.floorStamp ?? null,
+            protagonistPresent,
+            narratorBackground: Boolean(restEvent.narratorBackground || restEvent.__narratorBackground),
             userMsgPresent: Array.isArray(restEvent.userMsgPresent)
                 ? this.expandParticipants(restEvent.userMsgPresent, expandedParticipants)
                 : null,
@@ -2012,6 +2073,11 @@ export class LongTermEpistemicGraph {
                 isSecret: Boolean(f.isSecret),
                 isCore: isEpisode ? false : Boolean(f.isCore || f.core || f.importance === 'core'),
                 narratorBackground: false,
+                protagonistKnown: typeof f.protagonistKnown === 'boolean'
+                    ? f.protagonistKnown
+                    : ((eventRecord.protagonistPresent === false || eventRecord.narratorBackground === true || Boolean(eventRecord.worldbookSeed))
+                        ? false
+                        : (eventRecord.protagonistPresent === true ? true : null)),
                 subtle: f.subtle === true,
                 inferenceTarget: f.inferenceTarget === true,
                 requiresAbilities: reqAbilities,
@@ -2394,6 +2460,66 @@ export class LongTermEpistemicGraph {
         return false;
     }
 
+    setFactProtagonistKnown(factId, known) {
+        const fact = this.facts.get(factId) || this.resolveFactRef(factId);
+        if (!fact) return { ok: false, reason: 'fact_not_found' };
+        fact.protagonistKnown = Boolean(known);
+        return { ok: true, factId: fact.id, protagonistKnown: fact.protagonistKnown };
+    }
+
+    isFactKnownByProtagonist(fact, options = {}) {
+        if (!fact || typeof fact !== 'object') return false;
+        if (fact.protagonistKnown === true) return true;
+        if (fact.protagonistKnown === false) return false;
+
+        const {
+            userNames = new Set(),
+            protagonistName = '',
+            userDirectFactIds = null,
+            knowersCount = null
+        } = options || {};
+
+        const ev = fact.eventId ? this.events.get(fact.eventId) : null;
+        if (ev?.protagonistPresent === false) return false;
+        if (ev?.narratorBackground === true || Boolean(ev?.worldbookSeed)) {
+            return Boolean(userDirectFactIds?.has(fact.id));
+        }
+        if (ev?.protagonistPresent === true) return true;
+
+        if (userDirectFactIds?.has(fact.id)) return true;
+
+        const userNameSet = userNames instanceof Set
+            ? userNames
+            : new Set(Array.isArray(userNames) ? userNames : []);
+        const entityMatch = Array.isArray(fact.entities) && fact.entities.some(ent => {
+            if (typeof ent !== 'string' || !ent.trim()) return false;
+            const trimmed = ent.trim();
+            return userNameSet.has(trimmed) || userNameSet.has(this.resolveNpcId(trimmed));
+        });
+        const pName = typeof protagonistName === 'string' ? protagonistName.trim() : '';
+        const contentMatch = Boolean(pName && String(fact.content || '').includes(pName));
+
+        let knCount = knowersCount;
+        if (knCount === null || knCount === undefined || !Number.isFinite(Number(knCount))) {
+            knCount = 0;
+            for (const [nid, edges] of this.knowledgeEdges) {
+                if (nid === '__USER__' || userNameSet.has(nid)) continue;
+                const e = edges?.get(fact.id);
+                if (e && e.sourceType !== 'RUMOR_FALSE') {
+                    knCount++;
+                }
+            }
+        }
+
+        if (knCount === 0 && Number.isFinite(fact.messageId) && fact.messageId >= 0) {
+            if (!ev || !Array.isArray(ev.participants) || ev.participants.length === 0 || entityMatch || contentMatch) {
+                return true;
+            }
+            return false;
+        }
+        return Boolean(entityMatch || contentMatch);
+    }
+
     getEffectiveStatusSnapshot(options = {}) {
         const upToFloor = (
             options?.upToFloor !== undefined &&
@@ -2415,10 +2541,18 @@ export class LongTermEpistemicGraph {
         const maxFloor = sortedEvents.length > 0 ? sortedEvents[sortedEvents.length - 1].messageId : 0;
 
         let location = '';
+        let protagonistSceneLocation = '';
+        let protagonistIsPresent = true;
         let latestEventStoryTime = '';
         for (const ev of sortedEvents) {
             if (typeof ev.location === 'string' && ev.location.trim()) {
                 location = ev.location.trim();
+                if (ev.protagonistPresent !== false && !ev.worldbookSeed && !ev.narratorBackground) {
+                    protagonistSceneLocation = ev.location.trim();
+                }
+            }
+            if (!ev.worldbookSeed && !ev.narratorBackground) {
+                protagonistIsPresent = ev.protagonistPresent !== false;
             }
             const normTs = normalizeStoryTime(ev.timestamp);
             if (normTs) {
@@ -2826,8 +2960,8 @@ export class LongTermEpistemicGraph {
             let locationInherited = false;
             let finalLocation = st.location || '';
             if (!finalLocation) {
-                finalLocation = location;
-                locationInherited = true;
+                finalLocation = protagonistSceneLocation;
+                locationInherited = Boolean(protagonistSceneLocation);
             }
 
             const hasStatusData = Boolean(
@@ -2841,13 +2975,20 @@ export class LongTermEpistemicGraph {
                 }
             }
 
+            const userDirectFactIds = new Set();
+            for (const uid of userIdSet) {
+                const uEdges = this.knowledgeEdges.get(uid);
+                if (!uEdges) continue;
+                for (const [fid, e] of uEdges) {
+                    const factObj = this.facts.get(fid);
+                    if (e && (e.learnedAtMsg ?? factObj?.messageId ?? 0) <= upToFloor && e.sourceType !== 'RUMOR_FALSE') {
+                        userDirectFactIds.add(fid);
+                    }
+                }
+            }
+
             const protagonistCoreFacts = [];
             for (const f of allActiveCoreFacts) {
-                const entityMatch = Array.isArray(f.entities) && f.entities.some(ent => {
-                    if (typeof ent !== 'string' || !ent.trim()) return false;
-                    const trimmed = ent.trim();
-                    return userIdSet.has(trimmed) || userIdSet.has(this.resolveNpcId(trimmed));
-                });
                 let nonUserKnowerCount = 0;
                 for (const [nid, edges] of this.knowledgeEdges) {
                     if (userIdSet.has(nid)) continue;
@@ -2856,9 +2997,13 @@ export class LongTermEpistemicGraph {
                         nonUserKnowerCount++;
                     }
                 }
-                const contentMatch = pName ? (typeof f.content === 'string' && f.content.includes(pName)) : false;
 
-                if (entityMatch || contentMatch || nonUserKnowerCount === 0) {
+                if (this.isFactKnownByProtagonist(f, {
+                    userNames: userIdSet,
+                    protagonistName: pName,
+                    userDirectFactIds,
+                    knowersCount: nonUserKnowerCount
+                })) {
                     protagonistCoreFacts.push({
                         factId: f.id,
                         shortId: f.shortId || f.id,
@@ -2873,6 +3018,7 @@ export class LongTermEpistemicGraph {
                 id: matchedProtagonistId,
                 name: pName,
                 isProtagonist: true,
+                isPresent: protagonistIsPresent,
                 location: finalLocation,
                 locationInherited: locationInherited && !overriddenFields.includes('location'),
                 state: st.state || '',
@@ -5828,6 +5974,9 @@ export class LongTermEpistemicGraph {
                     ...v,
                     isCore: Boolean(v.isCore || v.core),
                     narratorBackground: Boolean(v.narratorBackground),
+                    ...(typeof v.protagonistKnown === 'boolean'
+                        ? { protagonistKnown: v.protagonistKnown }
+                        : (v.protagonistKnown === null ? { protagonistKnown: null } : {})),
                     ...(v.isEpisode ? { isEpisode: true } : {}),
                     ...(Array.isArray(v.childFactIds) ? { childFactIds: [...v.childFactIds] } : {}),
                     ...(Array.isArray(v.floorRange) && v.floorRange.length >= 2 ? { floorRange: [Number(v.floorRange[0]), Number(v.floorRange[1])] } : {}),
@@ -5906,6 +6055,9 @@ export class LongTermEpistemicGraph {
                             ...f,
                             isCore: Boolean(f.isCore || f.core),
                             narratorBackground: Boolean(f.narratorBackground),
+                            ...(typeof f.protagonistKnown === 'boolean'
+                                ? { protagonistKnown: f.protagonistKnown }
+                                : (f.protagonistKnown === null ? { protagonistKnown: null } : {})),
                             ...(f.isEpisode ? { isEpisode: true } : {}),
                             ...(Array.isArray(f.childFactIds) ? { childFactIds: [...f.childFactIds] } : {}),
                             ...(Array.isArray(f.floorRange) && f.floorRange.length >= 2 ? { floorRange: [Number(f.floorRange[0]), Number(f.floorRange[1])] } : {}),
