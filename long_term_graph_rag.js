@@ -1543,6 +1543,209 @@ export class LongTermEpistemicGraph {
     }
 
     /**
+     * 全图谱安全更名（无损重映射角色 ID、名称、别名、知识边、事件、事实、在场记录、状态/关系覆写与历史 swipe 分支）。
+     * 若目标新名称与其他已有角色（或其名称/别名）冲突，返回 name_conflict 而不静默合并。
+     */
+    renameNpc(oldIdOrName, rawNewName) {
+        const rawOld = typeof oldIdOrName === 'string' ? oldIdOrName.trim() : '';
+        if (!rawOld) {
+            return { ok: false, reason: 'npc_not_found' };
+        }
+        const oldId = this.resolveNpcId(rawOld);
+        if (oldId === '__USER__') {
+            return { ok: false, reason: 'invalid_npc' };
+        }
+        const npc = this.npcs.get(oldId);
+        if (!npc) {
+            return { ok: false, reason: 'npc_not_found' };
+        }
+
+        const newName = String(rawNewName || '').trim();
+        if (!newName || newName === '__USER__') {
+            return { ok: false, reason: 'invalid_new_name' };
+        }
+        if (newName === oldId && npc.name === newName) {
+            return { ok: true, oldId, newId: oldId, unchanged: true };
+        }
+
+        // 冲突检测：检查是否存在其他 NPC 命中 newName
+        const resolvedNew = this.resolveNpcId(newName);
+        if (resolvedNew && resolvedNew !== oldId && this.npcs.has(resolvedNew)) {
+            return { ok: false, reason: 'name_conflict', conflictNpcId: resolvedNew };
+        }
+        const newLower = newName.toLowerCase();
+        for (const [otherId, otherNpc] of this.npcs) {
+            if (otherId === oldId) continue;
+            if (
+                otherId === newName ||
+                otherId.toLowerCase() === newLower ||
+                otherNpc?.name === newName ||
+                (typeof otherNpc?.name === 'string' && otherNpc.name.trim().toLowerCase() === newLower) ||
+                (Array.isArray(otherNpc?.aliases) && otherNpc.aliases.some(a => typeof a === 'string' && a.trim().toLowerCase() === newLower))
+            ) {
+                return { ok: false, reason: 'name_conflict', conflictNpcId: otherId };
+            }
+        }
+
+        const remap = (v) => (v === oldId ? newName : v);
+
+        // 1. 更新 npcs 与 aliases（保留旧 ID 与旧 name 到 aliases，剔除 newName 自身）
+        const nextAliases = normalizeNpcNameList([
+            ...(Array.isArray(npc.aliases) ? npc.aliases : []),
+            oldId,
+            npc.name
+        ]).filter(a => a.toLowerCase() !== newLower);
+
+        const nextNpc = {
+            ...npc,
+            id: newName,
+            name: newName,
+            aliases: nextAliases
+        };
+        this.npcs.delete(oldId);
+        this.npcs.set(newName, nextNpc);
+
+        // 2. 重映射 knowledgeEdges（自身边 Map 迁移 + 全部角色边的 sourceNpc / conflictRumor.sourceNpc）
+        const oldEdges = this.knowledgeEdges.get(oldId);
+        if (oldEdges) {
+            this.knowledgeEdges.delete(oldId);
+            const remappedOwnEdges = new Map();
+            for (const [fid, edge] of oldEdges) {
+                remappedOwnEdges.set(fid, cloneAndRemapEdge(edge, remap));
+            }
+            this.knowledgeEdges.set(newName, remappedOwnEdges);
+        }
+        for (const [otherNpcId, edgeMap] of this.knowledgeEdges) {
+            if (otherNpcId === newName) continue;
+            const nextEdgeMap = new Map();
+            let changed = false;
+            for (const [fid, edge] of edgeMap) {
+                if (edge?.sourceNpc === oldId || edge?.conflictRumor?.sourceNpc === oldId) {
+                    nextEdgeMap.set(fid, cloneAndRemapEdge(edge, remap));
+                    changed = true;
+                } else {
+                    nextEdgeMap.set(fid, edge);
+                }
+            }
+            if (changed) this.knowledgeEdges.set(otherNpcId, nextEdgeMap);
+        }
+
+        // 3. 重映射 events（participants、earlierParticipants、userMsgPresent、worldbookSeed、statusDelta、relationDelta）
+        for (const [evId, ev] of this.events) {
+            this.events.set(evId, remapEventRecord(ev, remap));
+        }
+
+        // 4. 重映射 facts.entities 并清理词项缓存
+        for (const [fid, fact] of this.facts) {
+            const { _termsCache, ...rest } = fact;
+            if (Array.isArray(fact.entities) && fact.entities.includes(oldId)) {
+                this.facts.set(fid, {
+                    ...rest,
+                    entities: remapRefArray(fact.entities, remap)
+                });
+            } else if (_termsCache) {
+                this.facts.set(fid, rest);
+            }
+        }
+
+        // 5. 重映射 messagePresence
+        for (const [msgId, presentSet] of this.messagePresence) {
+            if (presentSet && presentSet.has(oldId)) {
+                const nextSet = new Set();
+                for (const id of presentSet) {
+                    nextSet.add(remap(id));
+                }
+                this.messagePresence.set(msgId, nextSet);
+            }
+        }
+
+        // 6. 重映射 statusOverrides
+        if (this.statusOverrides.has(oldId)) {
+            const ov = this.statusOverrides.get(oldId);
+            this.statusOverrides.delete(oldId);
+            if (ov && typeof ov === 'object') {
+                this.statusOverrides.set(newName, ov);
+            }
+        }
+
+        // 7. 重映射 relationOverrides
+        for (const [key, ov] of [...this.relationOverrides.entries()]) {
+            if (!ov || (ov.from !== oldId && ov.to !== oldId)) continue;
+            this.relationOverrides.delete(key);
+            const nextFrom = this._normalizeRelationEndpoint(remap(ov.from));
+            const nextTo = this._normalizeRelationEndpoint(remap(ov.to));
+            if (!nextFrom || !nextTo || nextFrom === nextTo) continue;
+            const nextKey = `${nextFrom}\u0000${nextTo}`;
+            this.relationOverrides.set(nextKey, {
+                ...ov,
+                from: nextFrom,
+                to: nextTo
+            });
+        }
+
+        // 8. 重映射 archivedNpcs
+        if (this.archivedNpcs.has(oldId)) {
+            this.archivedNpcs.delete(oldId);
+            this.archivedNpcs.add(newName);
+        }
+
+        // 9. 重映射 swipeBranches
+        for (const [floor, branchMap] of this.swipeBranches) {
+            const nextBranchMap = new Map();
+            for (const [swipeId, snap] of branchMap) {
+                const nextEvents = Array.isArray(snap.events)
+                    ? snap.events.map(([evId, ev]) => [evId, remapEventRecord(ev, remap)])
+                    : [];
+                const nextFacts = Array.isArray(snap.facts)
+                    ? snap.facts.map(([fid, fact]) => {
+                        if (!fact || typeof fact !== 'object') return [fid, fact];
+                        const { _termsCache, ...rest } = fact;
+                        return [
+                            fid,
+                            {
+                                ...rest,
+                                ...(Array.isArray(fact.entities) ? { entities: remapRefArray(fact.entities, remap) } : {})
+                            }
+                        ];
+                    })
+                    : [];
+                const edgeBucket = new Map();
+                for (const [nid, fid, edge] of (Array.isArray(snap.edges) ? snap.edges : [])) {
+                    const mappedNid = remap(nid);
+                    const mappedEdge = cloneAndRemapEdge(edge, remap);
+                    const key = `${mappedNid}\u0000${fid}`;
+                    const prev = edgeBucket.get(key);
+                    edgeBucket.set(key, prev
+                        ? [mappedNid, fid, mergeKnowledgeEdge(prev[2], mappedEdge)]
+                        : [mappedNid, fid, mappedEdge]
+                    );
+                }
+                const nextPresence = snap.presence
+                    ? new Set([...snap.presence].map(id => remap(id)))
+                    : null;
+                nextBranchMap.set(swipeId, {
+                    ...snap,
+                    events: nextEvents,
+                    facts: nextFacts,
+                    edges: [...edgeBucket.values()],
+                    presence: nextPresence
+                });
+            }
+            this.swipeBranches.set(floor, nextBranchMap);
+        }
+
+        // 10. 重建派生索引
+        this.rebuildDerivedIndexes();
+
+        return {
+            ok: true,
+            oldId,
+            newId: newName,
+            preservedAlias: oldId !== newName ? oldId : null
+        };
+    }
+
+    /**
      * 彻底删除角色节点并清理所有悬空引用；
      * 共同记忆完好保留给其他角色，独有记忆默认转为无持有人事实并标记为旁白背景板（preserveFactsAsBackground: true）。
      */
@@ -2093,6 +2296,9 @@ export class LongTermEpistemicGraph {
                     : ((eventRecord.protagonistPresent === false || eventRecord.narratorBackground === true || Boolean(eventRecord.worldbookSeed))
                         ? false
                         : (eventRecord.protagonistPresent === true ? true : null)),
+                ...(typeof f.protagonistKnownSource === 'string' && f.protagonistKnownSource
+                    ? { protagonistKnownSource: f.protagonistKnownSource }
+                    : {}),
                 subtle: f.subtle === true,
                 inferenceTarget: f.inferenceTarget === true,
                 requiresAbilities: reqAbilities,
@@ -2496,13 +2702,35 @@ export class LongTermEpistemicGraph {
         const fact = this.facts.get(factId) || this.resolveFactRef(factId);
         if (!fact) return { ok: false, reason: 'fact_not_found' };
         fact.protagonistKnown = Boolean(known);
+        fact.protagonistKnownSource = 'manual';
         return { ok: true, factId: fact.id, protagonistKnown: fact.protagonistKnown };
+    }
+
+    isProtagonistOwnedSeedFact(fact, ev, userNameSet, pName) {
+        if (!fact || typeof fact !== 'object') return false;
+        if (
+            ev?.worldbookSeed &&
+            typeof ev.worldbookSeed === 'object' &&
+            (ev.worldbookSeed.subject === '__USER__' || (ev.worldbookSeed.subject && userNameSet.has(ev.worldbookSeed.subject)))
+        ) {
+            return true;
+        }
+        if (/^shujuku:(protag|protagonist|skill|quest)[:_]/i.test(String(fact.id || ''))) {
+            return true;
+        }
+        if (
+            ev?.worldbookSeed &&
+            pName &&
+            (String(fact.content || '').startsWith(pName + '技能/能力：') ||
+                String(fact.content || '').startsWith(pName + '背景设定：'))
+        ) {
+            return true;
+        }
+        return false;
     }
 
     isFactKnownByProtagonist(fact, options = {}) {
         if (!fact || typeof fact !== 'object') return false;
-        if (fact.protagonistKnown === true) return true;
-        if (fact.protagonistKnown === false) return false;
 
         const {
             userNames = new Set(),
@@ -2512,6 +2740,21 @@ export class LongTermEpistemicGraph {
         } = options || {};
 
         const ev = fact.eventId ? this.events.get(fact.eventId) : null;
+        const userNameSet = userNames instanceof Set
+            ? userNames
+            : new Set(Array.isArray(userNames) ? userNames : []);
+        const pName = typeof protagonistName === 'string' ? protagonistName.trim() : '';
+
+        // Priority 1: 手动标记绝对优先；否则若 protagonistKnown === true 返回 true；
+        // 若为主角自身设定/技能/任务/总结且非 manual，自动自愈返回 true；其余 false 返回 false
+        if (fact.protagonistKnownSource === 'manual') {
+            if (typeof fact.protagonistKnown === 'boolean') return fact.protagonistKnown;
+        } else {
+            if (fact.protagonistKnown === true) return true;
+            if (this.isProtagonistOwnedSeedFact(fact, ev, userNameSet, pName)) return true;
+            if (fact.protagonistKnown === false) return false;
+        }
+
         if (ev?.protagonistPresent === false) return false;
         if (ev?.narratorBackground === true || Boolean(ev?.worldbookSeed)) {
             return Boolean(userDirectFactIds?.has(fact.id));
@@ -2520,15 +2763,11 @@ export class LongTermEpistemicGraph {
 
         if (userDirectFactIds?.has(fact.id)) return true;
 
-        const userNameSet = userNames instanceof Set
-            ? userNames
-            : new Set(Array.isArray(userNames) ? userNames : []);
         const entityMatch = Array.isArray(fact.entities) && fact.entities.some(ent => {
             if (typeof ent !== 'string' || !ent.trim()) return false;
             const trimmed = ent.trim();
             return userNameSet.has(trimmed) || userNameSet.has(this.resolveNpcId(trimmed));
         });
-        const pName = typeof protagonistName === 'string' ? protagonistName.trim() : '';
         const contentMatch = Boolean(pName && String(fact.content || '').includes(pName));
 
         let knCount = knowersCount;
@@ -6026,6 +6265,9 @@ export class LongTermEpistemicGraph {
                     ...(typeof v.protagonistKnown === 'boolean'
                         ? { protagonistKnown: v.protagonistKnown }
                         : (v.protagonistKnown === null ? { protagonistKnown: null } : {})),
+                    ...(typeof v.protagonistKnownSource === 'string' && v.protagonistKnownSource
+                        ? { protagonistKnownSource: v.protagonistKnownSource }
+                        : {}),
                     ...(v.isEpisode ? { isEpisode: true } : {}),
                     ...(Array.isArray(v.childFactIds) ? { childFactIds: [...v.childFactIds] } : {}),
                     ...(Array.isArray(v.floorRange) && v.floorRange.length >= 2 ? { floorRange: [Number(v.floorRange[0]), Number(v.floorRange[1])] } : {}),
@@ -6107,6 +6349,9 @@ export class LongTermEpistemicGraph {
                             ...(typeof f.protagonistKnown === 'boolean'
                                 ? { protagonistKnown: f.protagonistKnown }
                                 : (f.protagonistKnown === null ? { protagonistKnown: null } : {})),
+                            ...(typeof f.protagonistKnownSource === 'string' && f.protagonistKnownSource
+                                ? { protagonistKnownSource: f.protagonistKnownSource }
+                                : {}),
                             ...(f.isEpisode ? { isEpisode: true } : {}),
                             ...(Array.isArray(f.childFactIds) ? { childFactIds: [...f.childFactIds] } : {}),
                             ...(Array.isArray(f.floorRange) && f.floorRange.length >= 2 ? { floorRange: [Number(f.floorRange[0]), Number(f.floorRange[1])] } : {}),

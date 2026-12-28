@@ -3328,6 +3328,40 @@ const wandActions = {
         refreshMemoryPanel();
         return res;
     },
+    async renameNpc(oldId, newName) {
+        const chatId = currentChatId();
+        if (backfillJob) return { ok: false, reason: 'backfill_running' };
+        if (!chatId || chatId !== activeGraphChatId) return { ok: false, reason: 'invalid_chat' };
+        return enqueueGraphWrite(chatId, async () => {
+            if (backfillJob) return { ok: false, reason: 'backfill_running' };
+            if (!chatId || chatId !== activeGraphChatId) return { ok: false, reason: 'invalid_chat' };
+            if (typeof graph.renameNpc !== 'function') return { ok: false, reason: 'unsupported' };
+            const res = graph.renameNpc(oldId, newName);
+            if (!res || res.ok === false) return res;
+            const s = getSettings();
+            let settingsChanged = false;
+            if (s.pinnedNpc === res.oldId) {
+                s.pinnedNpc = res.newId;
+                settingsChanged = true;
+            }
+            if (s.selectedNpc === res.oldId) {
+                s.selectedNpc = res.newId;
+                settingsChanged = true;
+            }
+            const curSpeaker = s.activeSpeaker ? String(s.activeSpeaker).trim() : '';
+            if (curSpeaker && (curSpeaker === res.oldId || curSpeaker.toLowerCase() === String(res.oldId).toLowerCase())) {
+                s.activeSpeaker = res.newId;
+                settingsChanged = true;
+            }
+            if (settingsChanged) persistSettings();
+            await persistCurrentGraph(chatId);
+            if (mounted && currentChatId() === chatId) {
+                renderStatusBar();
+                updateStatus();
+            }
+            return res;
+        });
+    },
     async createNpc({ name = '', aliases = [], abilities = [] } = {}) {
         const chatId = currentChatId();
         const npcName = String(name || '').trim();

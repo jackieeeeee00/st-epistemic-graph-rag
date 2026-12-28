@@ -308,9 +308,134 @@ async function testScene5_BackfillRulesAndDecode() {
     console.log('[PASS] 5. backfill.js 规则提示词、decodeBatch 解码与入库隔离');
 }
 
+async function testScene6_RenameNpcFullGraph() {
+    const graph = new LongTermEpistemicGraph();
+    await graph.ingestEvent({
+        event: {
+            id: 'ev_rename_1',
+            messageId: 0,
+            timestamp: '第1天·上午',
+            location: '礼堂',
+            participants: ['齐悦涵', '苏晚'],
+            earlierParticipants: ['齐悦涵'],
+            userMsgPresent: ['齐悦涵'],
+            worldbookSeed: { subject: '齐悦涵', knowers: ['齐悦涵', '苏晚'] }
+        },
+        facts: [{
+            id: 'f_rename_1',
+            content: '齐悦涵在礼堂与苏晚交谈。',
+            entities: ['齐悦涵', '苏晚'],
+            isCore: true
+        }],
+        epistemicGrants: [
+            { npcId: '齐悦涵', factId: 'f_rename_1', sourceType: 'ACTOR' },
+            { npcId: '苏晚', factId: 'f_rename_1', sourceType: 'HEARSAY', sourceNpc: '齐悦涵' }
+        ],
+        statusDelta: {
+            '齐悦涵': { location: '礼堂', state: '交谈中' },
+            '苏晚': { location: '礼堂', state: '倾听' }
+        },
+        relationDelta: [
+            { from: '齐悦涵', to: '苏晚', label: '同学' },
+            { from: '苏晚', to: '__USER__', label: '熟人' }
+        ]
+    }, { skipEmbedding: true });
+
+    // 给苏晚的边额外写入一条 conflictRumor.sourceNpc === '齐悦涵'
+    const suEdge = graph.knowledgeEdges.get('苏晚').get('f_rename_1');
+    suEdge.conflictRumor = { sourceNpc: '齐悦涵', distortedContent: '传闻版' };
+
+    // 写入 statusOverrides, relationOverrides, archivedNpcs, swipeBranches (在第 1 楼制造一个历史 swipe 分支)
+    await graph.ingestEvent({
+        event: { id: 'ev_rename_swipe', messageId: 1, timestamp: '第1天·中午', participants: ['齐悦涵'] },
+        facts: [{ id: 'f_rename_swipe', content: '齐悦涵在历史分支中出现。', entities: ['齐悦涵'] }],
+        epistemicGrants: [{ npcId: '齐悦涵', factId: 'f_rename_swipe', sourceType: 'ACTOR' }]
+    }, { skipEmbedding: true });
+    graph.switchSwipeBranch(1, 'swipe_0', 'swipe_1');
+
+    graph.setManualStatusOverride('齐悦涵', 'mood', '平静', 0);
+    graph.relationOverrides.set('齐悦涵\u0000苏晚', { from: '齐悦涵', to: '苏晚', label: '挚友', deleted: false, floor: 0 });
+    graph.archiveNpc('齐悦涵');
+
+    // 1. 撞名冲突测试：重命名为已存在的「苏晚」应返回 name_conflict 且不破坏原数据
+    const conflictRes = graph.renameNpc('齐悦涵', '苏晚');
+    assert.equal(conflictRes.ok, false);
+    assert.equal(conflictRes.reason, 'name_conflict');
+    assert.equal(conflictRes.conflictNpcId, '苏晚');
+    assert.equal(graph.npcs.has('齐悦涵'), true, '撞名失败后原 NPC 应完好保留');
+
+    // 2. 正常全图谱更名：「齐悦涵」 -> 「齐悦涵·觉醒」
+    const renameRes = graph.renameNpc('齐悦涵', '齐悦涵·觉醒');
+    assert.deepEqual(renameRes, {
+        ok: true,
+        oldId: '齐悦涵',
+        newId: '齐悦涵·觉醒',
+        preservedAlias: '齐悦涵'
+    });
+
+    assert.equal(graph.npcs.has('齐悦涵'), false);
+    assert.equal(graph.npcs.has('齐悦涵·觉醒'), true);
+    const renamedNpc = graph.npcs.get('齐悦涵·觉醒');
+    assert.equal(renamedNpc.id, '齐悦涵·觉醒');
+    assert.equal(renamedNpc.name, '齐悦涵·觉醒');
+    assert.ok(renamedNpc.aliases.includes('齐悦涵'), '旧名应保留进 aliases');
+    assert.equal(graph.resolveNpcId('齐悦涵'), '齐悦涵·觉醒', 'resolveNpcId(旧名) 应指向新名');
+
+    // knowledgeEdges
+    assert.equal(graph.knowledgeEdges.has('齐悦涵'), false);
+    assert.equal(graph.knowledgeEdges.get('齐悦涵·觉醒')?.has('f_rename_1'), true);
+    const remappedSuEdge = graph.knowledgeEdges.get('苏晚').get('f_rename_1');
+    assert.equal(remappedSuEdge.sourceNpc, '齐悦涵·觉醒');
+    assert.equal(remappedSuEdge.conflictRumor?.sourceNpc, '齐悦涵·觉醒');
+
+    // events
+    const ev = graph.events.get('ev_rename_1');
+    assert.deepEqual(ev.participants, ['齐悦涵·觉醒', '苏晚']);
+    assert.deepEqual(ev.earlierParticipants, ['齐悦涵·觉醒']);
+    assert.deepEqual(ev.userMsgPresent, ['齐悦涵·觉醒']);
+    assert.equal(ev.worldbookSeed.subject, '齐悦涵·觉醒');
+    assert.deepEqual(ev.worldbookSeed.knowers, ['齐悦涵·觉醒', '苏晚']);
+    assert.equal(ev.statusDelta['齐悦涵'], undefined);
+    assert.equal(ev.statusDelta['齐悦涵·觉醒']?.state, '交谈中');
+    assert.equal(ev.relationDelta.some(r => r.from === '齐悦涵·觉醒' && r.to === '苏晚' && r.label === '同学'), true);
+
+    // facts.entities
+    const fact = graph.facts.get('f_rename_1');
+    assert.deepEqual(fact.entities, ['齐悦涵·觉醒', '苏晚']);
+
+    // messagePresence
+    assert.equal(graph.messagePresence.get(0)?.has('齐悦涵·觉醒'), true);
+    assert.equal(graph.messagePresence.get(0)?.has('齐悦涵'), false);
+
+    // statusOverrides & relationOverrides & archivedNpcs
+    assert.equal(graph.statusOverrides.has('齐悦涵'), false);
+    assert.equal(graph.statusOverrides.get('齐悦涵·觉醒')?.mood?.value, '平静');
+    assert.equal(graph.relationOverrides.has('齐悦涵\u0000苏晚'), false);
+    assert.equal(graph.relationOverrides.get('齐悦涵·觉醒\u0000苏晚')?.label, '挚友');
+    assert.equal(graph.archivedNpcs.has('齐悦涵'), false);
+    assert.equal(graph.archivedNpcs.has('齐悦涵·觉醒'), true);
+
+    // swipeBranches
+    const swipeSnap = graph.swipeBranches.get(1)?.get('swipe_0');
+    assert.ok(swipeSnap, 'swipeBranch 快照应存在');
+    assert.equal(swipeSnap.presence?.has('齐悦涵·觉醒'), true);
+    assert.equal(swipeSnap.presence?.has('齐悦涵'), false);
+
+    // toJSON / fromJSON 往返无损
+    const roundTripped = LongTermEpistemicGraph.fromJSON(graph.toJSON());
+    assert.equal(roundTripped.resolveNpcId('齐悦涵'), '齐悦涵·觉醒');
+    assert.equal(roundTripped.npcs.has('齐悦涵·觉醒'), true);
+    assert.equal(roundTripped.statusOverrides.get('齐悦涵·觉醒')?.mood?.value, '平静');
+    assert.equal(roundTripped.relationOverrides.get('齐悦涵·觉醒\u0000苏晚')?.label, '挚友');
+    assert.equal(roundTripped.archivedNpcs.has('齐悦涵·觉醒'), true);
+
+    console.log('[PASS] 6. renameNpc 全图谱安全更名、撞名保护与序列化往返无损');
+}
+
 await testScene1_AbsentProtagonistAndRoundTrip();
 await testScene2_SameRoomHiddenFact();
 await testScene3_SleepStateSafeguardAndNarratorBackground();
 await testScene4_SetFactProtagonistKnown();
 await testScene5_BackfillRulesAndDecode();
+await testScene6_RenameNpcFullGraph();
 console.log('=== 主角在场与知情隔离全部断言通过 ===');

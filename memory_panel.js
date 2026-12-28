@@ -43,6 +43,7 @@ let clearConfirmTimer = null;
 let noticeTimer = null;
 let panelBatchEditingNpcId = '';
 let panelInlineStatus = null;
+let renamingNpcId = '';
 let relScope = 'present';
 let relFocusNpcId = '';
 let relSearchQuery = '';
@@ -681,7 +682,7 @@ function panelHtml(state = {}) {
     const pluginHiddenCount = Number(inspector.pluginHiddenCount) || 0;
     const timelineLabel = inspector.timeAnchor?.currentLabel ? ` · 时间轴：${escapeHtml(inspector.timeAnchor.currentLabel)}` : '';
     const chatLabel = inspector.chatId || state.chatName || (state.hasChat ? '当前聊天' : '未打开聊天');
-    const version = "v0.9.0-dev.8";
+    const version = "v0.9.0-dev.9";
     const snapRelCount = typeof actions?.getStatusSnapshot === 'function'
         ? (actions.getStatusSnapshot()?.relations?.length || 0)
         : 0;
@@ -1765,14 +1766,22 @@ function renderProfileCardHtml({ isAllView, isProtagonistView, selectedNpcId, cu
             ? '<span class="eg-tag is-absent">背景角色</span>'
             : `<button type="button" class="eg-tag ${isPresent ? 'is-present' : 'is-absent'} eg-presence-toggle" data-action="toggleNpcPresence" data-npc-id="${escapeHtml(targetId)}" data-next-present="${isPresent ? '0' : '1'}" title="点击切换该角色的当前在场 / 离场状态">${isPresent ? '🟢 在场 · 点此离场' : '⚪ 离场 · 点此在场'}</button>`);
 
+    const isRenaming = !isProtagonistView && renamingNpcId === targetId;
+
     return `
     <section class="eg-profile-card" data-wb="profileCard" data-npc-id="${escapeHtml(targetId)}">
       <div class="eg-profile-head">
         <div class="eg-profile-title-wrap">
-          <span class="eg-profile-name">${escapeHtml(displayName)}</span>
+          ${isRenaming ? `
+          <div class="eg-inline-box eg-rename-box" data-wb="renameNpcBox">
+            <input type="text" class="eg-input" data-wb="renameNpcInput" data-npc-id="${escapeHtml(targetId)}" value="${escapeHtml(displayName)}" placeholder="输入新名字" maxlength="40" />
+            <button type="button" class="eg-btn eg-btn-accent eg-btn-sm" data-action="saveRenameNpc" data-npc-id="${escapeHtml(targetId)}">保存</button>
+            <button type="button" class="eg-btn eg-btn-ghost eg-btn-sm" data-action="cancelRenameNpc">取消</button>
+          </div>` : `<span class="eg-profile-name">${escapeHtml(displayName)}</span>`}
           ${roleBadge}
         </div>
         <div class="eg-btn-row">
+          ${!isProtagonistView ? `<button type="button" class="eg-btn eg-btn-ghost eg-btn-sm" data-action="startRenameNpc" data-npc-id="${escapeHtml(targetId)}" title="修改该角色名字（全图谱记忆、状态、关系同步更名，原名自动保留为别名）">✏️ 改名</button>` : ''}
           <button type="button" class="eg-btn ${isBatchEditing ? 'is-acc' : ''} eg-btn-sm" data-action="togglePanelBatchStatus" data-npc-id="${escapeHtml(targetId)}">${isBatchEditing ? '✓ 收起批量编辑' : '✏️ 批量编辑'}</button>
         </div>
       </div>
@@ -3508,6 +3517,7 @@ async function handleClick(event) {
         }
         if (action === 'selectNpc') {
             selectedNpcId = button.dataset.npcId || '';
+            renamingNpcId = '';
             editingFactId = '';
             editingFactDraft = null;
             factRenderLimit = FACT_PAGE_SIZE;
@@ -3515,6 +3525,50 @@ async function handleClick(event) {
             lastFeedFilterKey = '';
             panel?.querySelector('#mobileDrawer')?.classList.remove('open');
             renderWorkbench(actions?.getState?.());
+            return;
+        }
+        if (action === 'startRenameNpc') {
+            const targetId = button.dataset.npcId || '';
+            if (!targetId) return;
+            renamingNpcId = targetId;
+            renderWorkbench(actions?.getState?.(), { listOnly: false });
+            focusInputEl(panel?.querySelector('[data-wb="renameNpcInput"]'));
+            return;
+        }
+        if (action === 'cancelRenameNpc') {
+            renamingNpcId = '';
+            renderWorkbench(actions?.getState?.(), { listOnly: false });
+            return;
+        }
+        if (action === 'saveRenameNpc') {
+            const targetId = button.dataset.npcId || renamingNpcId || '';
+            if (!targetId) return;
+            const input = panel?.querySelector('[data-wb="renameNpcInput"]');
+            const nextName = String(input?.value ?? '').trim();
+            if (!nextName) throw new Error('请输入新名字');
+            const curState = actions?.getState?.();
+            const curInspector = curState?.inspector || {};
+            const allNpcs = [...(curInspector.npcs || []), ...(curInspector.archivedNpcs || [])];
+            const curNpcObj = allNpcs.find(n => n && n.id === targetId);
+            const currentName = String(curNpcObj?.name || targetId).trim();
+            if (nextName === currentName) {
+                renamingNpcId = '';
+                renderWorkbench(curState, { listOnly: false });
+                return;
+            }
+            if (typeof actions?.renameNpc !== 'function') throw new Error('当前版本暂不支持角色改名');
+            const res = await actions.renameNpc(targetId, nextName);
+            if (res?.reason === 'name_conflict') {
+                throw new Error(`已存在同名角色「${res.conflictNpcId || nextName}」，如需合并请点击「合并到…」`);
+            }
+            if (!res || res.ok === false) {
+                const reasonText = res?.reason === 'backfill_running' ? '记忆回填进行中，请稍后再试' : (res?.message || res?.reason || '角色改名失败');
+                throw new Error(reasonText);
+            }
+            renamingNpcId = '';
+            selectedNpcId = res.newId || nextName;
+            setNotice(`✓ 已更名为「${selectedNpcId}」（原名已保留为别名，防止重复建角）`, 'ok');
+            refreshMemoryPanel({ force: true });
             return;
         }
         if (action === 'openFactEditor') {
@@ -4089,6 +4143,18 @@ function bindPanel() {
                 .catch(err => setNotice(err?.message || String(err), 'error', 0));
             return;
         }
+        if (event.target.matches('[data-wb="renameNpcInput"]')) {
+            if (event.key === 'Escape') {
+                event.preventDefault();
+                renamingNpcId = '';
+                renderWorkbench(actions?.getState?.(), { listOnly: false });
+            } else if (event.key === 'Enter') {
+                event.preventDefault();
+                const saveBtn = panel.querySelector('[data-action="saveRenameNpc"]');
+                if (saveBtn) saveBtn.click();
+            }
+            return;
+        }
         if (event.target.matches('[data-panel-inline-input]')) {
             if (event.key === 'Escape') {
                 event.preventDefault();
@@ -4129,6 +4195,7 @@ function bindPanel() {
         }
         if (target.matches('[data-wb="npcSelect"]')) {
             selectedNpcId = target.value;
+            renamingNpcId = '';
             editingFactId = '';
             editingFactDraft = null;
             factRenderLimit = FACT_PAGE_SIZE;
@@ -4704,7 +4771,7 @@ export function refreshMemoryPanel(options = {}) {
 
     const force = Boolean(options?.force);
     const workbenchEl = panel.querySelector('[data-wb="workbench"]');
-    const editingWorkbench = Boolean(panelInlineStatus || panelBatchEditingNpcId || isUserEditingInContainer(workbenchEl));
+    const editingWorkbench = Boolean(panelInlineStatus || panelBatchEditingNpcId || renamingNpcId || isUserEditingInContainer(workbenchEl));
     if (force || !editingWorkbench) {
         renderWorkbench(state);
     }
@@ -4746,6 +4813,7 @@ export function openMemoryCenter(initialTab = 'memories', options = {}) {
         activePopup = popup;
         if (targetNpcId) {
             selectedNpcId = targetNpcId;
+            renamingNpcId = '';
             editingFactId = '';
             editingFactDraft = null;
             factRenderLimit = FACT_PAGE_SIZE;
@@ -4775,6 +4843,7 @@ export function openMemoryCenter(initialTab = 'memories', options = {}) {
     panelRelCollapsed = getSavedBoolFlag(STORAGE_KEY_REL_COLLAPSED, true);
     panelBatchEditingNpcId = '';
     panelInlineStatus = null;
+    renamingNpcId = '';
     selectedNpcId = targetNpcId;
     relScope = focusNpcId ? 'all' : 'present';
     relFocusNpcId = focusNpcId;

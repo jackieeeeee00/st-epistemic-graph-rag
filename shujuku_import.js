@@ -1296,7 +1296,12 @@ export async function applyShujukuDirectImport(graph, tableData, options = {}) {
     }
 
     for (const bioEntry of protagBioEntries) {
+        const factId = `${bioEntry.eventId}:fact`;
         if (graph.events.has(bioEntry.eventId)) {
+            const existingFact = graph.facts?.get?.(factId);
+            if (existingFact && existingFact.protagonistKnownSource !== 'manual') {
+                existingFact.protagonistKnown = true;
+            }
             factsSkippedDuplicate++;
             continue;
         }
@@ -1308,13 +1313,14 @@ export async function applyShujukuDirectImport(graph, tableData, options = {}) {
                 location: protagPatch.location || location || '',
                 participants: [],
                 summary: bioEntry.content.slice(0, 120),
-                worldbookSeed: { knowers: [] }
+                worldbookSeed: { subject: '__USER__', knowers: [] }
             },
             facts: [{
-                id: `${bioEntry.eventId}:fact`,
+                id: factId,
                 content: bioEntry.content,
                 entities: [],
-                timestamp: storyTime || ''
+                timestamp: storyTime || '',
+                protagonistKnown: true
             }],
             epistemicGrants: []
         }, { skipEmbedding: true });
@@ -1330,7 +1336,12 @@ export async function applyShujukuDirectImport(graph, tableData, options = {}) {
             const readable = formatRowReadable(headers, row);
             if (!readable) continue;
             const eventId = `acu:protag:${sheetUid}:${rowId}`;
+            const factId = `${eventId}:fact`;
             if (graph.events.has(eventId)) {
+                const existingFact = graph.facts?.get?.(factId);
+                if (existingFact && existingFact.protagonistKnownSource !== 'manual') {
+                    existingFact.protagonistKnown = true;
+                }
                 factsSkippedDuplicate++;
                 continue;
             }
@@ -1343,13 +1354,14 @@ export async function applyShujukuDirectImport(graph, tableData, options = {}) {
                     location: protagPatch.location || location || '',
                     participants: [],
                     summary: content.slice(0, 120),
-                    worldbookSeed: { knowers: [] }
+                    worldbookSeed: { subject: '__USER__', knowers: [] }
                 },
                 facts: [{
-                    id: `${eventId}:fact`,
+                    id: factId,
                     content,
                     entities: [],
-                    timestamp: storyTime || ''
+                    timestamp: storyTime || '',
+                    protagonistKnown: true
                 }],
                 epistemicGrants: []
             }, { skipEmbedding: true });
@@ -1609,9 +1621,11 @@ export async function applyShujukuDirectImport(graph, tableData, options = {}) {
     }
 
     // 4. 纪要表 / 任务与事件表 / 其他自定义表
+    const protagKnownNarrativeSheets = new Set(byCategory.quests.map(([, s]) => s));
     const narrativeSheets = [...byCategory.chronicle, ...byCategory.quests, ...byCategory.other];
     for (const [sheetKey, sheet] of narrativeSheets) {
         const sheetUid = sheet.uid || sheetKey;
+        const isProtagKnownNarrative = protagKnownNarrativeSheets.has(sheet);
         const { headers, rows } = getSheetHeadersAndRows(sheet);
         for (let rIdx = 0; rIdx < rows.length; rIdx++) {
             const row = rows[rIdx];
@@ -1620,7 +1634,14 @@ export async function applyShujukuDirectImport(graph, tableData, options = {}) {
             if (!readable) continue;
 
             const eventId = `acu:row:${sheetUid}:${rowId}`;
+            const factId = `${eventId}:fact`;
             if (graph.events.has(eventId)) {
+                if (isProtagKnownNarrative) {
+                    const existingFact = graph.facts?.get?.(factId);
+                    if (existingFact && existingFact.protagonistKnownSource !== 'manual') {
+                        existingFact.protagonistKnown = true;
+                    }
+                }
                 factsSkippedDuplicate++;
                 continue;
             }
@@ -1637,7 +1658,6 @@ export async function applyShujukuDirectImport(graph, tableData, options = {}) {
                 knowers = [];
             }
 
-            const factId = `${eventId}:fact`;
             const content = `[${sheet.name}] ${readable}`;
             await graph.ingestEvent({
                 event: {
@@ -1653,7 +1673,8 @@ export async function applyShujukuDirectImport(graph, tableData, options = {}) {
                     id: factId,
                     content,
                     entities: knowers,
-                    timestamp: rowTime
+                    timestamp: rowTime,
+                    ...(isProtagKnownNarrative ? { protagonistKnown: true } : {})
                 }],
                 epistemicGrants: knowers.map(npcId => ({
                     npcId,

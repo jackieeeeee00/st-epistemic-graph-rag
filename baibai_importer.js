@@ -666,6 +666,7 @@ function compileLeafPayload(leaf, state, options) {
                 content: `${protagonistName || '主角'}档案：${profileText}`,
                 entities: [protagonistId],
                 isCore: true,
+                protagonistKnown: true,
                 timestamp,
             }, [], true);
         }
@@ -714,6 +715,7 @@ function compileLeafPayload(leaf, state, options) {
                 content: `${npcId}档案：${profileText}`,
                 entities: [npcId],
                 isCore: Boolean(n.important),
+                ...(leaf.isSeed === true ? { protagonistKnown: false } : {}),
                 timestamp,
             }, grants, false);
         }
@@ -749,6 +751,7 @@ function compileLeafPayload(leaf, state, options) {
                 content: `${npcId}对${protagonistName || '主角'}的真实心意：${parts.join('；')}`,
                 entities: [npcId, protagonistId],
                 isSecret: true,
+                protagonistKnown: false,
                 timestamp,
             }, [{
                 npcId,
@@ -1004,6 +1007,7 @@ function compileLeafPayload(leaf, state, options) {
                     content: `${npcId}已知/认为关于${protagonistName || '主角'}：${op.text.trim()}`,
                     entities: [protagonistId, npcId],
                     isSecret: true,
+                    protagonistKnown: false,
                     timestamp,
                 }, [{
                     npcId,
@@ -1026,6 +1030,7 @@ function compileLeafPayload(leaf, state, options) {
                     content: `${rawNpc}已知/认为关于${protagonistName || '主角'}：${text}`,
                     entities: [protagonistId, rawNpc],
                     isSecret: true,
+                    protagonistKnown: false,
                     supersedesFactId: prev?.factId || null,
                     timestamp,
                 }, [{
