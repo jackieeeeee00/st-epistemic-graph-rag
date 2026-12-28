@@ -3660,6 +3660,56 @@ const wandActions = {
             return { ok: Boolean(cleared), from: graph.resolveNpcId(from), to: graph.resolveNpcId(to) };
         });
     },
+    async setNpcPresence(npcId, present) {
+        const chatId = currentChatId();
+        if (!chatId || chatId !== activeGraphChatId || backfillJob) {
+            return { ok: false, reason: backfillJob ? 'backfill_running' : 'invalid_chat' };
+        }
+        const ctx = getContext();
+        const currentFloor = Math.max(0, (Array.isArray(ctx?.chat) ? ctx.chat.length : 1) - 1);
+        return enqueueGraphWrite(chatId, async () => {
+            if (!chatId || chatId !== activeGraphChatId || backfillJob) {
+                return { ok: false, reason: backfillJob ? 'backfill_running' : 'invalid_chat' };
+            }
+            const res = graph.setManualNpcPresence(npcId, present, currentFloor);
+            if (!res?.ok) return res;
+            if (mounted && currentChatId() === chatId) {
+                renderStatusBar();
+                updateStatus();
+            }
+            await persistCurrentGraph(chatId);
+            if (mounted && currentChatId() === chatId) {
+                renderStatusBar();
+                updateStatus();
+            }
+            return res;
+        });
+    },
+    async clearAllPresence() {
+        const chatId = currentChatId();
+        if (!chatId || chatId !== activeGraphChatId || backfillJob) {
+            return { ok: false, reason: backfillJob ? 'backfill_running' : 'invalid_chat' };
+        }
+        const ctx = getContext();
+        const currentFloor = Math.max(0, (Array.isArray(ctx?.chat) ? ctx.chat.length : 1) - 1);
+        return enqueueGraphWrite(chatId, async () => {
+            if (!chatId || chatId !== activeGraphChatId || backfillJob) {
+                return { ok: false, reason: backfillJob ? 'backfill_running' : 'invalid_chat' };
+            }
+            const res = graph.clearCurrentPresence(currentFloor);
+            if (!res?.ok) return res;
+            if (mounted && currentChatId() === chatId) {
+                renderStatusBar();
+                updateStatus();
+            }
+            await persistCurrentGraph(chatId);
+            if (mounted && currentChatId() === chatId) {
+                renderStatusBar();
+                updateStatus();
+            }
+            return res;
+        });
+    },
     async setStatusBarEnabled(enabled) {
         const nextEnabled = Boolean(enabled);
         await wandActions.saveConfig({ statusBarEnabled: nextEnabled });
@@ -3926,7 +3976,7 @@ const wandActions = {
             warnings: [...(extracted.warnings || []), ...(preview.warnings || [])]
         };
     },
-    async runShujukuImport({ source = 'online', rawJson = '', isolationKey, selectedSheetKeys = null, mode = 'direct', knowerMode = 'mentioned' } = {}, onProgress = null) {
+    async runShujukuImport({ source = 'online', rawJson = '', isolationKey, selectedSheetKeys = null, mode = 'direct', knowerMode = 'mentioned', syncPresence = false } = {}, onProgress = null) {
         if (backfillJob) throw Error('回填期间不能导入龙血数据库');
         const chatId = currentChatId();
         if (!chatId || chatId !== activeGraphChatId) throw Error('请先打开聊天');
@@ -3957,7 +4007,8 @@ const wandActions = {
                     selectedSheetKeys,
                     knowerMode,
                     protagonistName: protagonistProfile.name,
-                    currentFloor
+                    currentFloor,
+                    syncPresence: Boolean(syncPresence)
                 });
                 await persistCurrentGraph(chatId);
                 return res;
@@ -3985,7 +4036,8 @@ const wandActions = {
                 selectedSheetKeys: structuredKeys,
                 knowerMode,
                 protagonistName: protagonistProfile.name,
-                currentFloor
+                currentFloor,
+                syncPresence: Boolean(syncPresence)
             });
             await persistCurrentGraph(chatId);
             return res;

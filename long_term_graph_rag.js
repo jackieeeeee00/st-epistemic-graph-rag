@@ -2057,6 +2057,71 @@ export class LongTermEpistemicGraph {
         return maxFloor;
     }
 
+    _getMaxPresenceOrEventFloor() {
+        let maxFloor = this._getMaxNonNegativeEventFloor();
+        if (this.messagePresence instanceof Map) {
+            for (const msgId of this.messagePresence.keys()) {
+                if (Number.isFinite(msgId) && msgId >= 0 && msgId > maxFloor) {
+                    maxFloor = msgId;
+                }
+            }
+        }
+        return Math.max(0, maxFloor);
+    }
+
+    setManualNpcPresence(npcId, present, floor = null) {
+        const rawNpc = typeof npcId === 'string' ? npcId.trim() : '';
+        if (!rawNpc || rawNpc === '__USER__') {
+            return { ok: false, reason: 'invalid_npc' };
+        }
+        const resolvedNpc = this.resolveNpcId(rawNpc);
+        if (!resolvedNpc || resolvedNpc === '__USER__' || !this.npcs.has(resolvedNpc)) {
+            return { ok: false, reason: 'npc_not_found' };
+        }
+        const baseMaxFloor = this._getMaxPresenceOrEventFloor();
+        const targetFloor = (floor !== null && floor !== undefined && Number.isFinite(Number(floor)))
+            ? Math.max(0, Math.floor(Number(floor)), baseMaxFloor)
+            : baseMaxFloor;
+
+        let set = this.messagePresence.get(targetFloor);
+        if (!(set instanceof Set)) {
+            const baseline = this.getEffectiveStatusSnapshot({ upToFloor: targetFloor }).presentNpcIds || [];
+            set = new Set(baseline);
+        } else {
+            set = new Set(set);
+        }
+
+        const nextPresent = Boolean(present);
+        if (nextPresent) {
+            set.add(resolvedNpc);
+        } else {
+            set.delete(resolvedNpc);
+        }
+        this.messagePresence.set(targetFloor, set);
+
+        return {
+            ok: true,
+            npcId: resolvedNpc,
+            present: nextPresent,
+            floor: targetFloor,
+            presentNpcIds: [...set]
+        };
+    }
+
+    clearCurrentPresence(floor = null) {
+        const baseMaxFloor = this._getMaxPresenceOrEventFloor();
+        const targetFloor = (floor !== null && floor !== undefined && Number.isFinite(Number(floor)))
+            ? Math.max(0, Math.floor(Number(floor)), baseMaxFloor)
+            : baseMaxFloor;
+        const prevPresent = this.getEffectiveStatusSnapshot({ upToFloor: targetFloor }).presentNpcIds || [];
+        this.messagePresence.set(targetFloor, new Set());
+        return {
+            ok: true,
+            floor: targetFloor,
+            clearedCount: prevPresent.length
+        };
+    }
+
     setManualStatusOverride(npcId, field, value, floor = null) {
         if (typeof field !== 'string' || !STATUS_FIELDS.includes(field)) {
             return { ok: false, reason: 'invalid_field' };
@@ -2267,7 +2332,7 @@ export class LongTermEpistemicGraph {
             let bestPresenceSet = null;
             for (const [msgId, set] of this.messagePresence.entries()) {
                 if (!Number.isFinite(msgId) || msgId < 0 || msgId > upToFloor) continue;
-                if (set && set.size > 0 && msgId > bestPresenceFloor) {
+                if (set instanceof Set && msgId > bestPresenceFloor) {
                     bestPresenceFloor = msgId;
                     bestPresenceSet = set;
                 }

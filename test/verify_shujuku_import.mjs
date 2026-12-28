@@ -889,7 +889,7 @@ async function testMemoryPanelShujukuUi() {
 
     const panel = docStub.getElementById('eg-memory-panel');
     assert.ok(panel, '记忆中心面板应已渲染');
-    assert.ok(panel.innerHTML.includes('v0.9.0-dev.3'), '顶栏版本号应为 v0.9.0-dev.3');
+    assert.ok(panel.innerHTML.includes('v0.9.0-dev.4'), '顶栏版本号应为 v0.9.0-dev.4');
     const backfillTab = panel.querySelector('[data-tabpanel="backfill"]');
     const settingsTab = panel.querySelector('[data-tabpanel="settings"]');
     assert.ok(backfillTab?.querySelector('.eg-shujuku-card'), '提取与整理页签应直接包含龙血数据库导入卡片');
@@ -923,6 +923,10 @@ async function testMemoryPanelShujukuUi() {
     knowerSelect.value = 'all_npcs';
     await panel.dispatchEvent({ type: 'change', target: knowerSelect })[0];
 
+    const syncPresenceCheck = panel.querySelector('[data-wb="shujukuSyncPresence"]');
+    assert.ok(syncPresenceCheck, '预览区应渲染同步在场状态复选框');
+    assert.equal(syncPresenceCheck.checked, false, '同步在场状态复选框默认必须不勾选');
+
     // 取消勾选最后一张表，点击确认导入
     checks[7].checked = false;
     await panel.dispatchEvent({ type: 'change', target: checks[7] })[0];
@@ -931,6 +935,7 @@ async function testMemoryPanelShujukuUi() {
     assert.equal(runCalls.length, 1, '应触发一次 runShujukuImport');
     assert.equal(runCalls[0].mode, 'direct');
     assert.equal(runCalls[0].knowerMode, 'all_npcs');
+    assert.equal(runCalls[0].syncPresence, false, '默认未勾选时 syncPresence 必须为 false');
     assert.equal(runCalls[0].selectedSheetKeys.length, 7, '取消勾选 1 张表后应只传 7 张');
     assert.ok(panel.querySelector('[data-wb="shujukuResultBox"]').textContent.includes('新增角色 2'), '完成后应展示结果回执');
 
@@ -972,7 +977,7 @@ async function testLiveBugRegressions() {
     assert.equal(gRestored.npcs.has('__USER__'), false, 'deserialize 必须自动清理历史脏 __USER__');
     assert.equal(gRestored.npcs.has('苏晚'), true, 'deserialize 应保留正常 NPC');
 
-    // Bug 2: 龙血直导后 storyTime 不被冲回 '第1天·初始'，且在场 NPC 自动写入 messagePresence
+    // Bug 2: 龙血直导后 storyTime 不被冲回 '第1天·初始'，且默认 syncPresence=false 不把全员塞入 messagePresence
     const regTable = {
         sheet_0: {
             uid: 'sheet_0',
@@ -996,7 +1001,8 @@ async function testLiveBugRegressions() {
             content: [
                 ['row_id', '姓名', '位置', '当前状态', '是否离场'],
                 ['1', '苏晚', '旧港码头', '待命', '否'],
-                ['2', '顾沉', '安全屋', '休整', '是']
+                ['2', '顾沉', '安全屋', '休整', '是'],
+                ['3', '白芷', '酒馆', '休息', '']
             ]
         },
         sheet_3: {
@@ -1023,10 +1029,51 @@ async function testLiveBugRegressions() {
     const snapAfter = g.getEffectiveStatusSnapshot({ protagonistName: '林东', userNames: ['林东', '__USER__'] });
     assert.equal(snapAfter.storyTime, '第3天 22:40 雨夜', '导入后的 storyTime 必须保持为 第3天 22:40 雨夜');
     assert.equal(snapAfter.npcs.some(n => n.id === '__USER__'), false, '导入后 snapshot.npcs 不得包含 __USER__');
-    assert.ok(snapAfter.presentNpcIds.includes('苏晚'), '是否离场=否 的角色必须在 presentNpcIds 中为在场');
-    assert.ok(!snapAfter.presentNpcIds.includes('顾沉'), '是否离场=是 的角色不得标为在场');
+    assert.deepEqual(snapAfter.presentNpcIds, [], '默认 syncPresence=false 时 presentNpcIds 必须保持为空');
 
-    console.log('[PASS] v0.9.0-dev.2 真机 Bug 回归断言全部通过');
+    // 显式传 syncPresence: true 时，仅明确 是否离场=否 的角色标为在场，空单元格与 是 均不标为在场
+    const gSync = new LongTermEpistemicGraph({ chatId: 'live-reg-sync' });
+    await applyShujukuDirectImport(gSync, regTable, {
+        knowerMode: 'mentioned',
+        protagonistName: '林东',
+        currentFloor: 2,
+        syncPresence: true
+    });
+    const snapSync = gSync.getEffectiveStatusSnapshot({ protagonistName: '林东', userNames: ['林东', '__USER__'] });
+    assert.deepEqual(snapSync.presentNpcIds, ['苏晚'], 'syncPresence=true 时仅明确 是否离场=否 的角色应标为在场，空单元格和 是 不得在场');
+
+    // 无 是否离场 / 是否在场 列的 5 角色表，即使 syncPresence=true 也不得全员标为在场
+    const noPresenceColTable = {
+        sheet_2: {
+            uid: 'sheet_no_col',
+            name: '重要角色表',
+            content: [
+                ['row_id', '姓名', '当前状态'],
+                ['1', '角色A', '待命'],
+                ['2', '角色B', '待命'],
+                ['3', '角色C', '待命'],
+                ['4', '角色D', '待命'],
+                ['5', '角色E', '待命']
+            ]
+        }
+    };
+    const gNoCol = new LongTermEpistemicGraph({ chatId: 'live-reg-nocol' });
+    await applyShujukuDirectImport(gNoCol, noPresenceColTable, { currentFloor: 0, syncPresence: true });
+    assert.deepEqual(gNoCol.getEffectiveStatusSnapshot().presentNpcIds, [], '无在场/离场列时即使 syncPresence=true 也不得标为在场');
+
+    // 测试 setManualNpcPresence 与 clearCurrentPresence（含更早楼层旧在场防回捞）
+    gSync.messagePresence.set(0, new Set(['顾沉']));
+    const manualAdd = gSync.setManualNpcPresence('白芷', true, 2);
+    assert.equal(manualAdd.ok, true);
+    assert.deepEqual(gSync.getEffectiveStatusSnapshot().presentNpcIds.sort(), ['白芷', '苏晚'].sort());
+    const manualDel = gSync.setManualNpcPresence('苏晚', false, 2);
+    assert.equal(manualDel.ok, true);
+    assert.deepEqual(gSync.getEffectiveStatusSnapshot().presentNpcIds, ['白芷']);
+    const cleared = gSync.clearCurrentPresence(2);
+    assert.equal(cleared.ok, true);
+    assert.deepEqual(gSync.getEffectiveStatusSnapshot().presentNpcIds, [], 'clearCurrentPresence 后不得回退捞出 0 楼旧在场角色');
+
+    console.log('[PASS] v0.9.0-dev.4 真机 Bug 回归与手动在场切换断言全部通过');
 }
 
 async function main() {
