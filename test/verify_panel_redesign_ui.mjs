@@ -889,7 +889,7 @@ function parseHtmlFragment(html) {
 // 5. v0.9.0-dev.6 修复回归：防刷新冲毁输入框 + 主角 __USER__ 统一 + 失败明确提示
 // ===========================================================================
 {
-    assert.match(memoryPanelJs, /const version = "v0\.9\.0-dev\.7";/, 'memory_panel.js 顶栏版本号应更新为 v0.9.0-dev.7');
+    assert.match(memoryPanelJs, /const version = "v0\.9\.0-dev\.8";/, 'memory_panel.js 顶栏版本号应更新为 v0.9.0-dev.8');
 
     // 5a. status_bar.js 主角卡片使用 __USER__，编辑态下外部 update() 不破坏输入框，保存失败显示明确错误提示
     const sheld = new MiniElement('div', { id: 'sheld' });
@@ -1208,6 +1208,128 @@ function parseHtmlFragment(html) {
     assert.match(sbarHtml, /<span class="eg-sbar-presence-badge is-absent">未在场<\/span>/, 'status_bar.js 在 protagonist.isPresent === false 时应渲染 未在场 徽章');
 
     console.log('[PASS] 6. v0.9.0-dev.7 主角知情隔离 UI + 状态栏未在场徽章回归');
+}
+
+// ===========================================================================
+// 7. v0.9.0-dev.8 全员状态速览一键清除全部手改锁定按钮回归
+// ===========================================================================
+{
+    const vmSrc = memoryPanelJs
+        .replace(/^import[\s\S]*?;\r?\n/gm, '')
+        .replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)/g, '');
+    const menu = new MiniElement('div', { id: 'extensionsMenu' });
+    const fakeDoc = {
+        activeElement: null,
+        documentElement: new MiniElement('html'),
+        body: new MiniElement('body'),
+        getElementById: id => (id === 'extensionsMenu' ? menu : menu.querySelector(`#${id}`)),
+        querySelector: sel => (sel === '#extensionsMenu' ? menu : null),
+        createElement: tag => new MiniElement(tag)
+    };
+    const storageMap = new Map();
+    let lastPopup = null;
+    class MockPopup {
+        constructor(html, _type, _input, opts = {}) {
+            this.dlg = new MiniElement('div');
+            this.dlg.innerHTML = html;
+            this.opts = opts;
+            lastPopup = this;
+        }
+        show() { this.opts.onOpen?.(); }
+        complete() { this.opts.onClose?.(); }
+        completeCancelled() { this.opts.onClose?.(); }
+    }
+    const sandbox = {
+        Popup: MockPopup,
+        POPUP_TYPE: { DISPLAY: 1 },
+        HARO_CLOSED_DATA_URL,
+        HARO_OPEN_DATA_URL,
+        document: fakeDoc,
+        localStorage: {
+            getItem: k => (storageMap.has(k) ? storageMap.get(k) : null),
+            setItem: (k, v) => { storageMap.set(k, String(v)); }
+        },
+        console, URL, Map, Set, JSON, Math, Number, Array, String, Boolean, Promise, RegExp, Object, Error, Blob,
+        setTimeout: () => 0,
+        clearTimeout: () => {}
+    };
+    vm.createContext(sandbox);
+    vm.runInContext(vmSrc, sandbox, { filename: 'memory_panel.js' });
+
+    let clearAllCalls = 0;
+    let mockOverrideMode = 'status'; // 'status' | 'relation' | 'none'
+    const state = {
+        hasChat: true,
+        running: false,
+        mode: 'gap',
+        progress: '就绪',
+        profiles: [],
+        summaryApi: { mode: 'tavern' },
+        vectorApi: { mode: 'disabled' },
+        settings: { recentWindowSize: 16, topK: 8, maxPromptChars: 3200, showHaroFab: true, statusBarEnabled: true },
+        inspector: {
+            chatId: 'dev8-clear-override-test',
+            sceneParticipation: { floor: 1, present: ['Eileen'], heardPlayer: [] },
+            protagonist: { id: '__USER__', name: '陈默', isPresent: true, factCount: 1, coreCount: 0, soloCount: 0 },
+            npcs: [{ id: 'Eileen', name: '艾琳', aliases: [], abilities: [], factCount: 1, coreCount: 0 }],
+            archivedNpcs: [],
+            factCount: 1,
+            coveredFloorCount: 1,
+            pluginHiddenCount: 0
+        }
+    };
+    const actions = {
+        getState: () => state,
+        inspectAllFacts: () => ({ items: [{
+            factId: 'f1',
+            shortId: 'f1',
+            messageId: 1,
+            content: '艾琳在仓库观察。',
+            entities: ['艾琳'],
+            keywords: ['仓库'],
+            knowers: [{ id: 'Eileen', name: '艾琳', sourceType: 'ACTOR' }],
+            involvesProtagonist: true,
+            protagonistKnown: true,
+            soloProtagonist: false
+        }] }),
+        inspectProtagonist: () => ({ items: [] }),
+        inspectNpc: () => ({ items: [] }),
+        listNarratorCandidates: () => [],
+        getStatusSnapshot: () => ({
+            storyTime: '第1天·夜',
+            location: '旧港区',
+            protagonist: { id: '__USER__', name: '陈默', isPresent: true, state: '警戒', overriddenFields: mockOverrideMode === 'status' ? ['state'] : [] },
+            npcs: [{ id: 'Eileen', name: '艾琳', isPresent: true, state: '密谈', overriddenFields: [] }],
+            presentNpcIds: ['Eileen'],
+            relations: mockOverrideMode === 'relation' ? [{ from: '__USER__', to: 'Eileen', label: '盟友', overridden: true }] : []
+        }),
+        async clearAllManualOverrides() {
+            clearAllCalls += 1;
+            mockOverrideMode = 'none';
+            return { ok: true, clearedStatusFields: 1, clearedRelations: 1 };
+        },
+        onPanelStateChange() {}
+    };
+
+    assert.equal(sandbox.mountMemoryWand(actions), true);
+    assert.equal(sandbox.openMemoryCenter('memories', { npcId: '__ALL__' }), true);
+    const panel = lastPopup.dlg.querySelector('#eg-memory-panel');
+    const clearBtn = panel.querySelector('[data-action="clearAllManualOverrides"]');
+    assert.ok(clearBtn, '存在状态手改覆写时，全员状态速览应渲染 🔓 清除全部手改锁定 按钮');
+
+    // 验证仅存在关系手改覆写时也渲染该按钮
+    mockOverrideMode = 'relation';
+    assert.equal(sandbox.openMemoryCenter('memories', { npcId: '__ALL__' }), true);
+    const panelRel = lastPopup.dlg.querySelector('#eg-memory-panel');
+    const clearBtnRel = panelRel.querySelector('[data-action="clearAllManualOverrides"]');
+    assert.ok(clearBtnRel, '存在关系手改覆写时，全员状态速览应渲染 🔓 清除全部手改锁定 按钮');
+
+    await panelRel.dispatch('click', clearBtnRel);
+    assert.equal(clearAllCalls, 1, '点击 🔓 清除全部手改锁定 应触发 actions.clearAllManualOverrides()');
+    const clearBtnAfter = panelRel.querySelector('[data-action="clearAllManualOverrides"]');
+    assert.equal(clearBtnAfter, null, '没有任何手改覆写时，不应渲染 🔓 清除全部手改锁定 按钮');
+
+    console.log('[PASS] 7. v0.9.0-dev.8 全员状态速览一键清除全部手改锁定按钮回归');
 }
 
 console.log('=== Stage B 前端与验收全部测试通过 🚀 ===');

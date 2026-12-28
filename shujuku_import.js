@@ -1151,6 +1151,39 @@ export async function applyShujukuDirectImport(graph, tableData, options = {}) {
     let factsSkippedDuplicate = 0;
     const warnings = [];
 
+    const prevBaselineEv = graph.events?.get?.('shujuku:status_baseline');
+    const baselineStatus = {};
+    if (prevBaselineEv?.shujukuBaseline && prevBaselineEv.statusDelta && typeof prevBaselineEv.statusDelta === 'object') {
+        for (const [npcKey, fields] of Object.entries(prevBaselineEv.statusDelta)) {
+            if (fields && typeof fields === 'object' && Object.keys(fields).length > 0) {
+                baselineStatus[npcKey] = { ...fields };
+            }
+        }
+    }
+    const baselineRelMap = new Map();
+    if (prevBaselineEv?.shujukuBaseline && Array.isArray(prevBaselineEv.relationDelta)) {
+        for (const rel of prevBaselineEv.relationDelta) {
+            if (!rel || typeof rel !== 'object') continue;
+            const from = typeof rel.from === 'string' ? rel.from.trim() : '';
+            const to = typeof rel.to === 'string' ? rel.to.trim() : '';
+            const label = typeof rel.label === 'string' ? rel.label.trim() : '';
+            if (from && to && from !== to && label) {
+                baselineRelMap.set(`${from}\u0000${to}`, { from, to, label });
+            }
+        }
+    }
+    const addBaselineRelation = (rawFrom, rawTo, rawLabel) => {
+        const fromTrim = typeof rawFrom === 'string' ? rawFrom.trim() : '';
+        const toTrim = typeof rawTo === 'string' ? rawTo.trim() : '';
+        const from = fromTrim === '__USER__' ? '__USER__' : (typeof graph.resolveNpcId === 'function' ? graph.resolveNpcId(fromTrim) : fromTrim);
+        const to = toTrim === '__USER__' ? '__USER__' : (typeof graph.resolveNpcId === 'function' ? graph.resolveNpcId(toTrim) : toTrim);
+        const label = typeof rawLabel === 'string' ? rawLabel.trim().slice(0, 60) : '';
+        if (!from || !to || from === to || !label) return false;
+        baselineRelMap.set(`${from}\u0000${to}`, { from, to, label });
+        relationsUpserted++;
+        return true;
+    };
+
     const byCategory = {
         global: [],
         protagonist: [],
@@ -1254,11 +1287,12 @@ export async function applyShujukuDirectImport(graph, tableData, options = {}) {
         protagPatch.items = itemParts.join('、').slice(0, 120);
     }
 
-    if (Object.keys(protagPatch).length > 0 && typeof graph.setManualStatusOverridesBatch === 'function') {
-        const res = graph.setManualStatusOverridesBatch('__USER__', protagPatch, floor);
-        if (res?.ok && Array.isArray(res.updatedFields)) {
-            protagonistUpdatedFields += res.updatedFields.length;
-        }
+    if (Object.keys(protagPatch).length > 0) {
+        baselineStatus['__USER__'] = {
+            ...(baselineStatus['__USER__'] || {}),
+            ...protagPatch
+        };
+        protagonistUpdatedFields += Object.keys(protagPatch).length;
     }
 
     for (const bioEntry of protagBioEntries) {
@@ -1396,12 +1430,13 @@ export async function applyShujukuDirectImport(graph, tableData, options = {}) {
             if (nPers) npcPatch.personality = nPers;
 
             let updatedThisNpc = false;
-            if (Object.keys(npcPatch).length > 0 && typeof graph.setManualStatusOverridesBatch === 'function') {
-                const res = graph.setManualStatusOverridesBatch(npcId, npcPatch, floor);
-                if (res?.ok) {
-                    npcsUpdated++;
-                    updatedThisNpc = true;
-                }
+            if (Object.keys(npcPatch).length > 0) {
+                baselineStatus[npcId] = {
+                    ...(baselineStatus[npcId] || {}),
+                    ...npcPatch
+                };
+                npcsUpdated++;
+                updatedThisNpc = true;
             }
             if (!isNew && !updatedThisNpc) {
                 npcsUpdated++;
@@ -1446,13 +1481,12 @@ export async function applyShujukuDirectImport(graph, tableData, options = {}) {
     }
 
     // Pass 2: 解析重要角色表中的所有关系列（支持 NPC↔主角 与 NPC↔NPC）
-    if (typeof graph.upsertManualRelation === 'function' && resolvedNpcRows.length > 0) {
+    if (resolvedNpcRows.length > 0) {
         const knownNpcEntries = buildKnownNpcTermEntries(graph);
         for (const { headers, row, npcId } of resolvedNpcRows) {
             const protagRelCells = findAllCellsByHeaderPredicate(headers, row, h => PROTAG_REL_HEADER_RE.test(h));
             for (const { value } of protagRelCells) {
-                const relRes = graph.upsertManualRelation(npcId, '__USER__', value, floor);
-                if (relRes?.ok) relationsUpserted++;
+                addBaselineRelation(npcId, '__USER__', value);
             }
 
             const generalRelCells = findAllCellsByHeaderPredicate(
@@ -1465,8 +1499,7 @@ export async function applyShujukuDirectImport(graph, tableData, options = {}) {
                 for (const clause of clauses) {
                     const targets = resolveClauseTargetNpcIds(clause, npcId, graph, knownNpcEntries, resolvedProtagName);
                     for (const targetId of targets) {
-                        const relRes = graph.upsertManualRelation(npcId, targetId, clause, floor);
-                        if (relRes?.ok) relationsUpserted++;
+                        addBaselineRelation(npcId, targetId, clause);
                     }
                 }
             }
@@ -1474,53 +1507,102 @@ export async function applyShujukuDirectImport(graph, tableData, options = {}) {
     }
 
     // 3b. 独立人际关系表 / 关系网表
-    if (typeof graph.upsertManualRelation === 'function') {
-        for (const [, sheet] of byCategory.relations) {
-            const { headers, rows } = getSheetHeadersAndRows(sheet);
-            const nameCols = [];
-            for (let i = 0; i < headers.length; i++) {
-                const h = headers[i];
-                if (!h || /^row_id$/i.test(h)) continue;
-                if (/姓名|角色|人物|名字|名称|发起方|甲方|主体|来源|对象|乙方|目标|对方|from|to|source|target/i.test(h)
-                    && !/关系|描述|态度|印象|立场|说明|标签/.test(h)) {
-                    nameCols.push(i);
+    for (const [, sheet] of byCategory.relations) {
+        const { headers, rows } = getSheetHeadersAndRows(sheet);
+        const nameCols = [];
+        for (let i = 0; i < headers.length; i++) {
+            const h = headers[i];
+            if (!h || /^row_id$/i.test(h)) continue;
+            if (/姓名|角色|人物|名字|名称|发起方|甲方|主体|来源|对象|乙方|目标|对方|from|to|source|target/i.test(h)
+                && !/关系|描述|态度|印象|立场|说明|标签/.test(h)) {
+                nameCols.push(i);
+            }
+        }
+
+        for (const row of rows) {
+            let fromRaw = findCellByPatterns(headers, row, [
+                /^(角色A|人物A|人物1|发起方|甲方|主体|来源|角色甲|from|source)$/i,
+                /角色A|人物A|人物1|发起方|甲方|主体|来源|角色甲/
+            ]);
+            let toRaw = findCellByPatterns(headers, row, [
+                /^(角色B|人物B|人物2|对象|乙方|目标|对方|角色乙|to|target)$/i,
+                /角色B|人物B|人物2|对象|乙方|目标|对方|角色乙/
+            ]);
+            if (!fromRaw && nameCols.length >= 1) fromRaw = String(row?.[nameCols[0]] ?? '').trim();
+            if (!toRaw && nameCols.length >= 2) toRaw = String(row?.[nameCols[1]] ?? '').trim();
+
+            const label = findCellWithExclude(
+                headers,
+                row,
+                /关系|描述|态度|印象|立场|说明|标签|label|relation/i,
+                /反向|双向|对方|回向/
+            );
+            const reverseLabel = findCellByPatterns(headers, row, [/反向关系|双向关系|对方态度|对方印象|回向关系/]);
+
+            if (!fromRaw || !toRaw) continue;
+            const fromRes = resolveOrRegisterRelationEndpoint(graph, fromRaw, resolvedProtagName);
+            if (fromRes.registered) npcsRegistered++;
+            const toRes = resolveOrRegisterRelationEndpoint(graph, toRaw, resolvedProtagName);
+            if (toRes.registered) npcsRegistered++;
+
+            if (!fromRes.id || !toRes.id) continue;
+            if (label) {
+                addBaselineRelation(fromRes.id, toRes.id, label);
+            }
+            if (reverseLabel) {
+                addBaselineRelation(toRes.id, fromRes.id, reverseLabel);
+            }
+        }
+    }
+
+    const baselineRelations = [...baselineRelMap.values()];
+    if (Object.keys(baselineStatus).length > 0 || baselineRelations.length > 0) {
+        await graph.ingestEvent({
+            event: {
+                id: 'shujuku:status_baseline',
+                messageId: 0,
+                shujukuBaseline: true,
+                shujukuImport: true,
+                location: location || '',
+                timestamp: storyTime || '',
+                participants: [],
+                protagonistPresent: true
+            },
+            facts: [],
+            epistemicGrants: [],
+            status: baselineStatus,
+            relations: baselineRelations
+        }, { skipEmbedding: true });
+
+        // 自动迁移清理旧版假「手改」锁定（仅清理与底表同值的条目，保留玩家真实修改）
+        const storedBaseline = graph.events?.get?.('shujuku:status_baseline');
+        const storedStatus = storedBaseline?.statusDelta || baselineStatus;
+        if (graph.statusOverrides instanceof Map && typeof graph.clearManualStatusOverride === 'function') {
+            for (const [targetId, patch] of Object.entries(storedStatus)) {
+                if (!patch || typeof patch !== 'object') continue;
+                const resolvedTarget = targetId === '__USER__' ? '__USER__' : (graph.resolveNpcId?.(targetId) || targetId);
+                const ovMap = graph.statusOverrides.get(resolvedTarget);
+                if (!ovMap || typeof ovMap !== 'object') continue;
+                for (const [field, rawVal] of Object.entries(patch)) {
+                    const cleanVal = typeof rawVal === 'string' ? rawVal.trim() : '';
+                    if (!cleanVal) continue;
+                    if (ovMap[field]?.value === cleanVal) {
+                        graph.clearManualStatusOverride(resolvedTarget, field);
+                    }
                 }
             }
-
-            for (const row of rows) {
-                let fromRaw = findCellByPatterns(headers, row, [
-                    /^(角色A|人物A|人物1|发起方|甲方|主体|来源|角色甲|from|source)$/i,
-                    /角色A|人物A|人物1|发起方|甲方|主体|来源|角色甲/
-                ]);
-                let toRaw = findCellByPatterns(headers, row, [
-                    /^(角色B|人物B|人物2|对象|乙方|目标|对方|角色乙|to|target)$/i,
-                    /角色B|人物B|人物2|对象|乙方|目标|对方|角色乙/
-                ]);
-                if (!fromRaw && nameCols.length >= 1) fromRaw = String(row?.[nameCols[0]] ?? '').trim();
-                if (!toRaw && nameCols.length >= 2) toRaw = String(row?.[nameCols[1]] ?? '').trim();
-
-                const label = findCellWithExclude(
-                    headers,
-                    row,
-                    /关系|描述|态度|印象|立场|说明|标签|label|relation/i,
-                    /反向|双向|对方|回向/
-                );
-                const reverseLabel = findCellByPatterns(headers, row, [/反向关系|双向关系|对方态度|对方印象|回向关系/]);
-
-                if (!fromRaw || !toRaw) continue;
-                const fromRes = resolveOrRegisterRelationEndpoint(graph, fromRaw, resolvedProtagName);
-                if (fromRes.registered) npcsRegistered++;
-                const toRes = resolveOrRegisterRelationEndpoint(graph, toRaw, resolvedProtagName);
-                if (toRes.registered) npcsRegistered++;
-
-                if (!fromRes.id || !toRes.id) continue;
-                if (label) {
-                    const relRes = graph.upsertManualRelation(fromRes.id, toRes.id, label, floor);
-                    if (relRes?.ok) relationsUpserted++;
-                }
-                if (reverseLabel) {
-                    const revRes = graph.upsertManualRelation(toRes.id, fromRes.id, reverseLabel, floor);
-                    if (revRes?.ok) relationsUpserted++;
+        }
+        const storedRelations = storedBaseline?.relationDelta || baselineRelations;
+        if (graph.relationOverrides instanceof Map && typeof graph.clearManualRelationOverride === 'function') {
+            for (const rel of storedRelations) {
+                if (!rel || typeof rel !== 'object') continue;
+                const from = rel.from === '__USER__' ? '__USER__' : (graph.resolveNpcId?.(rel.from) || rel.from);
+                const to = rel.to === '__USER__' ? '__USER__' : (graph.resolveNpcId?.(rel.to) || rel.to);
+                const label = typeof rel.label === 'string' ? rel.label.trim() : '';
+                if (!from || !to || !label) continue;
+                const ov = graph.relationOverrides.get(`${from}\u0000${to}`);
+                if (ov && !ov.deleted && ov.label === label) {
+                    graph.clearManualRelationOverride(from, to);
                 }
             }
         }

@@ -3649,6 +3649,43 @@ const wandActions = {
             return { ok: Boolean(cleared), npcId: graph.resolveNpcId(npcId), field: field || null };
         });
     },
+    async clearAllManualOverrides() {
+        const chatId = currentChatId();
+        if (!chatId || chatId !== activeGraphChatId || backfillJob) {
+            return { ok: false, reason: backfillJob ? 'backfill_running' : 'invalid_chat' };
+        }
+        return enqueueGraphWrite(chatId, async () => {
+            if (!chatId || chatId !== activeGraphChatId || backfillJob) {
+                return { ok: false, reason: backfillJob ? 'backfill_running' : 'invalid_chat' };
+            }
+            let clearedStatusFields = 0;
+            let clearedRelations = 0;
+            if (typeof graph.clearAllManualOverrides === 'function') {
+                const res = graph.clearAllManualOverrides() || {};
+                clearedStatusFields = Number(res.clearedStatusFields) || 0;
+                clearedRelations = Number(res.clearedRelations) || 0;
+            } else {
+                if (graph.statusOverrides instanceof Map) {
+                    for (const fieldMap of graph.statusOverrides.values()) {
+                        if (fieldMap && typeof fieldMap === 'object') {
+                            clearedStatusFields += Object.keys(fieldMap).length;
+                        }
+                    }
+                    graph.statusOverrides.clear();
+                }
+                if (graph.relationOverrides instanceof Map) {
+                    clearedRelations = graph.relationOverrides.size;
+                    graph.relationOverrides.clear();
+                }
+            }
+            await persistCurrentGraph(chatId);
+            if (mounted && currentChatId() === chatId) {
+                renderStatusBar();
+                updateStatus();
+            }
+            return { ok: true, clearedStatusFields, clearedRelations };
+        });
+    },
     async setStatusOverridesBatch(chatIdOrNpcId, npcIdOrPatch, maybePatch) {
         let chatId = chatIdOrNpcId;
         let npcId = npcIdOrPatch;

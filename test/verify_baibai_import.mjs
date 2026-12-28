@@ -1281,4 +1281,139 @@ function makeMockApi(chat, chatId, { snapshotVars = { clue: { count: 99 }, fromA
     console.log('[PASS] 柏宝书导入同名/括号变体 NPC 去重合并全部通过');
 }
 
+// 9. 柏宝书不写假手改锁 + 兼容龙血第0楼底表 + 可被哈罗旧记忆/回填覆盖
+{
+    console.log('--- 9. 柏宝书不冒充手改锁 & 龙血/柏宝书/哈罗回填三方协同 ---');
+    const g = createGraph();
+    g.registerNpc('苏晚', '苏晚');
+
+    // 9a. 先写入龙血 shujuku:status_baseline（落在 messageId: 0）
+    await g.ingestEvent({
+        event: {
+            id: 'shujuku:status_baseline',
+            shujukuBaseline: true,
+            messageId: 0,
+            timestamp: '第1天 08:00',
+            location: '龙血大厅',
+            participants: ['苏晚'],
+            summary: '龙血数据库状态底表',
+            statusDelta: {
+                '苏晚': { state: '龙血初始状态', location: '龙血大厅' }
+            },
+            relationDelta: [
+                { from: '苏晚', to: '林东', label: '龙血初识' }
+            ]
+        },
+        facts: [],
+        epistemicGrants: []
+    }, { skipEmbedding: true });
+
+    // 9b. 再导入柏宝书第 0 楼叶子：不得被 shujuku:status_baseline 误判为 non_baibai_floor_event 跳过
+    const floor0Chat = [
+        {
+            is_user: false,
+            is_system: false,
+            name: '旁白',
+            mes: '第0楼开场，苏晚在教室里看书。',
+            swipe_id: 0,
+            extra: {
+                bbs_leaf: {
+                    id: 'leaf_floor0_coop',
+                    text: '苏晚在教室里看书，对林东态度友善。',
+                    createdAt: 6000,
+                    swipe: 0,
+                    timeEnd: '第1天 09:00',
+                    v: 1,
+                    delta: {
+                        sceneFocus: {
+                            situation: '教室早读',
+                            location: '柏宝书教室',
+                            participants: ['苏晚'],
+                        },
+                        npcs: {
+                            add: [
+                                {
+                                    name: '苏晚',
+                                    title: '学习委员',
+                                    condition: '柏宝书状态',
+                                    location: '柏宝书教室',
+                                    relation: '柏宝书同桌',
+                                    affinityInner: 1,
+                                    affinityOuter: 1,
+                                },
+                            ],
+                        },
+                    },
+                },
+            },
+        },
+    ];
+    const res = await importBaiBaiToGraph(
+        { chatId: 'baibai-coop-test', name1: '林东', chat: floor0Chat },
+        g,
+        { conflictStrategy: 'skip_covered', api: null }
+    );
+    assert.equal(res.importedEvents, 1, '先有龙血 shujuku:status_baseline(messageId:0) 时，柏宝书第 0 楼不得被误跳过');
+    assert.equal(g.statusOverrides.size, 0, '柏宝书导入不得产生任何假 statusOverrides');
+    assert.equal(g.relationOverrides.size, 0, '柏宝书导入不得产生任何假 relationOverrides');
+
+    const snapAfterBaiBai = g.getEffectiveStatusSnapshot({
+        protagonistName: '林东',
+        userNames: ['林东', 'user']
+    });
+    const suwanAfterBaiBai = snapAfterBaiBai.npcs.find(n => n.id === '苏晚');
+    assert.ok(suwanAfterBaiBai, '快照中应包含苏晚');
+    assert.deepEqual(suwanAfterBaiBai.overriddenFields, [], '柏宝书导入后苏晚 overriddenFields 必须为空');
+    assert.equal(suwanAfterBaiBai.state, '柏宝书状态', '柏宝书第 0 楼状态应覆盖龙血底表');
+    assert.equal(suwanAfterBaiBai.location, '柏宝书教室', '柏宝书第 0 楼地点应覆盖龙血底表');
+    const relAfterBaiBai = snapAfterBaiBai.relations.find(r =>
+        r.from === '苏晚' && (r.to === '林东' || r.to === '__USER__')
+    );
+    assert.ok(relAfterBaiBai && relAfterBaiBai.label.includes('柏宝书同桌'), '柏宝书第 0 楼关系应覆盖龙血底表');
+    assert.equal(Boolean(relAfterBaiBai.overridden), false, '柏宝书关系不得标为 overridden');
+
+    // 9c. 随后导入哈罗旧记忆/回填（更高楼层非柏宝书事件）可干净覆盖柏宝书状态和关系
+    await g.ingestEvent({
+        event: {
+            id: 'ev_haro_backfill_coop_1',
+            messageId: 1,
+            timestamp: '第1天 12:00',
+            location: '哈罗天台',
+            participants: ['苏晚'],
+            summary: '午休时苏晚和林东在天台约定一起复习',
+            statusDelta: {
+                '苏晚': { state: '哈罗回填状态', location: '哈罗天台' }
+            },
+            relationDelta: [
+                { from: '苏晚', to: '林东', label: '哈罗挚友' }
+            ]
+        },
+        facts: [{
+            id: 'fact_haro_coop_1',
+            content: '午休时苏晚和林东在天台约定一起复习',
+            entities: ['苏晚', '林东'],
+            timestamp: '第1天 12:00'
+        }],
+        epistemicGrants: [{
+            npcId: '苏晚',
+            factId: 'fact_haro_coop_1',
+            sourceType: 'ACTOR'
+        }]
+    }, { skipEmbedding: true });
+
+    const snapAfterHaro = g.getEffectiveStatusSnapshot({
+        protagonistName: '林东',
+        userNames: ['林东', 'user']
+    });
+    const suwanAfterHaro = snapAfterHaro.npcs.find(n => n.id === '苏晚');
+    assert.equal(suwanAfterHaro.state, '哈罗回填状态', '哈罗旧记忆/回填应能干净覆盖柏宝书状态');
+    assert.equal(suwanAfterHaro.location, '哈罗天台', '哈罗旧记忆/回填应能干净覆盖柏宝书地点');
+    const relAfterHaro = snapAfterHaro.relations.find(r =>
+        r.from === '苏晚' && (r.to === '林东' || r.to === '__USER__')
+    );
+    assert.equal(relAfterHaro?.label, '哈罗挚友', '哈罗旧记忆/回填应能干净覆盖柏宝书关系');
+    assertGraphInvariants(g, 'baibai-shujuku-haro-coop');
+    console.log('[PASS] 柏宝书不冒充手改锁 & 龙血/柏宝书/哈罗回填三方协同全部通过');
+}
+
 console.log('ALL BAIBAI IMPORT VERIFICATIONS PASSED');
