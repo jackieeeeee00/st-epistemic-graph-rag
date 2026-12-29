@@ -4225,7 +4225,7 @@ const wandActions = {
             warnings: [...(extracted.warnings || []), ...(preview.warnings || [])]
         };
     },
-    async runShujukuImport({ source = 'online', rawJson = '', isolationKey, selectedSheetKeys = null, mode = 'direct', knowerMode = 'mentioned', presenceMode = undefined, syncPresence = undefined } = {}, onProgress = null) {
+    async runShujukuImport({ source = 'online', rawJson = '', isolationKey, selectedSheetKeys = null, mode = 'direct', knowerMode = 'mentioned', presenceMode = undefined, syncPresence = undefined, createEpisodes = true } = {}, onProgress = null) {
         if (backfillJob) throw Error('回填期间不能导入龙血数据库');
         const chatId = currentChatId();
         if (!chatId || chatId !== activeGraphChatId) throw Error('请先打开聊天');
@@ -4281,7 +4281,7 @@ const wandActions = {
         // mode === 'ai': 先对结构化表走 0 Token 直导建立基座，再对纪要/任务/自定义表走 AI 智能补知情边界
         const allSheetKeys = Object.keys(tableData).filter(k => k !== 'mate' && tableData[k] && typeof tableData[k] === 'object' && typeof tableData[k].name === 'string');
         const selectedSet = Array.isArray(selectedSheetKeys) ? new Set(selectedSheetKeys.map(String)) : new Set(allSheetKeys);
-        const structuredCategories = new Set(['global', 'protagonist', 'skills', 'inventory', 'npcs']);
+        const structuredCategories = new Set(['global', 'protagonist', 'skills', 'inventory', 'npcs', 'relations']);
         const structuredKeys = [...selectedSet].filter(k => tableData[k] && structuredCategories.has(classifyShujukuSheet(k, tableData[k])));
 
         onProgress?.({ stage: 'direct', current: 0, total: 1, message: '第 1 步：正在直导主角、NPC 与全局状态基座…' });
@@ -4315,6 +4315,7 @@ const wandActions = {
                 aiBatchesTotal: 0,
                 aiBatchesSucceeded: 0,
                 aiBatchesFailed: 0,
+                aiEpisodesCreated: 0,
                 aiErrors: [],
                 warnings: [...(extracted.warnings || []), ...(directReceipt.warnings || [])]
             };
@@ -4333,6 +4334,7 @@ const wandActions = {
         let aiBatchesSucceeded = 0;
         let aiBatchesFailed = 0;
         let aiFactsImported = 0;
+        let aiEpisodesCreated = 0;
         const aiErrors = [];
 
         for (let bIdx = 0; bIdx < batches.length; bIdx++) {
@@ -4364,6 +4366,7 @@ const wandActions = {
                 });
                 const batchSaved = await enqueueGraphWrite(chatId, async () => {
                     let count = 0;
+                    let batchEpisodes = 0;
                     for (const item of decoded) {
                         if (!item?.event) continue;
                         item.event.messageId = -1;
@@ -4388,15 +4391,53 @@ const wandActions = {
                             item.event.worldbookSeed = { knowers: wbKnowers };
                         }
                         await graph.ingestEvent(item);
-                        count += Array.isArray(item.facts) ? item.facts.length : 0;
+                        const itemFacts = Array.isArray(item.facts) ? item.facts : [];
+                        count += itemFacts.length;
+                        if (createEpisodes !== false && typeof graph.applyEpisodeConsolidation === 'function') {
+                            const groups = new Map();
+                            for (const rawF of itemFacts) {
+                                const f = rawF?.id ? graph.facts.get(rawF.id) : null;
+                                if (!f || f.isCore || f.isEpisode || f.consolidatedInto) continue;
+                                const sig = graph.computeFactKnowersSignature(f.id) || '__NONE__';
+                                const pk = f.protagonistKnown === false ? '0' : '1';
+                                const key = `${sig}|${pk}`;
+                                if (!groups.has(key)) groups.set(key, []);
+                                groups.get(key).push(f);
+                            }
+                            for (const groupFacts of groups.values()) {
+                                if (groupFacts.length < 2) continue;
+                                const rawEvSum = typeof item.event.summary === 'string' ? item.event.summary.trim() : '';
+                                const isPlaceholder = !rawEvSum || /^(无|暂无|无摘要|待补充|N\/A|none|null|-+)$/i.test(rawEvSum);
+                                let epSummary = (!isPlaceholder && rawEvSum.length >= 10)
+                                    ? rawEvSum
+                                    : groupFacts.slice(0, 2).map(gf => String(gf.content || '').trim()).filter(Boolean).join('；');
+                                if (!epSummary) continue;
+                                if (epSummary.length < 10) {
+                                    epSummary = `[纪要摘要] ${epSummary}`;
+                                }
+                                if (epSummary.length > 120) {
+                                    epSummary = epSummary.slice(0, 120);
+                                }
+                                const ep = graph.applyEpisodeConsolidation({
+                                    childIds: groupFacts.map(gf => gf.id),
+                                    summary: epSummary,
+                                    timestamp: item.event.timestamp || '',
+                                    timeRange: item.event.timestamp || '',
+                                    location: item.event.location || '',
+                                    allowNoNpcKnowers: true
+                                });
+                                if (ep) batchEpisodes++;
+                            }
+                        }
                     }
                     await persistCurrentGraph(chatId);
-                    return count;
+                    return { count, batchEpisodes };
                 });
-                if (batchSaved === null || batchSaved === undefined) {
+                if (!batchSaved) {
                     throw Error('当前聊天已切换，导入已取消');
                 }
-                aiFactsImported += batchSaved;
+                aiFactsImported += batchSaved.count;
+                aiEpisodesCreated += batchSaved.batchEpisodes;
                 aiBatchesSucceeded++;
                 renderStatusBar();
                 updateStatus();
@@ -4415,6 +4456,7 @@ const wandActions = {
             aiBatchesTotal: batches.length,
             aiBatchesSucceeded,
             aiBatchesFailed,
+            aiEpisodesCreated,
             aiErrors,
             warnings: [...(extracted.warnings || []), ...(directReceipt.warnings || [])]
         };

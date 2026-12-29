@@ -17,7 +17,7 @@ import {
     inferLatestFloorPresenceFromChat
 } from '../shujuku_import.js';
 import { EmbeddingService } from '../embedding_service.js';
-import { LongTermEpistemicGraph } from '../long_term_graph_rag.js';
+import { LongTermEpistemicGraph, formatChronologicalLabel } from '../long_term_graph_rag.js';
 import * as backfill from '../backfill.js';
 import * as ghostHide from '../ghost_hide.js';
 import * as backendSync from '../backend_sync.js';
@@ -904,7 +904,7 @@ async function testMemoryPanelShujukuUi() {
 
     const panel = docStub.getElementById('eg-memory-panel');
     assert.ok(panel, '记忆中心面板应已渲染');
-    assert.ok(panel.innerHTML.includes('v0.9.0-dev.9'), '顶栏版本号应为 v0.9.0-dev.9');
+    assert.ok(panel.innerHTML.includes('v0.9.0-dev.10'), '顶栏版本号应为 v0.9.0-dev.10');
     const backfillTab = panel.querySelector('[data-tabpanel="backfill"]');
     const settingsTab = panel.querySelector('[data-tabpanel="settings"]');
     assert.ok(backfillTab?.querySelector('.eg-shujuku-card'), '提取与整理页签应直接包含龙血数据库导入卡片');
@@ -929,10 +929,18 @@ async function testMemoryPanelShujukuUi() {
     modeSelect.value = 'ai';
     await panel.dispatchEvent({ type: 'change', target: modeSelect })[0];
     assert.equal(knowerWrap.hidden, true, 'AI 模式下应隐藏知情者策略');
+    assert.ok(panel.innerHTML.includes('AI 阅读纪要转写为哈罗摘要与知情记忆'), '龙血预览区应包含 AI 阅读纪要转写为哈罗摘要与知情记忆 文案');
+    const createEpisodesCb = panel.querySelector('[data-wb="shujukuCreateEpisodes"]');
+    assert.ok(createEpisodesCb, '应渲染 [data-wb="shujukuCreateEpisodes"] 复选框');
+    assert.equal(createEpisodesCb.checked, true, 'shujukuCreateEpisodes 默认应勾选');
+    const aiOptsWrap = panel.querySelector('[data-wb="shujukuAiOptsWrap"]');
+    assert.ok(aiOptsWrap, '应渲染 [data-wb="shujukuAiOptsWrap"] 容器');
+    assert.equal(aiOptsWrap.hidden, false, 'AI 模式下 shujukuAiOptsWrap 应可见');
 
     modeSelect.value = 'direct';
     await panel.dispatchEvent({ type: 'change', target: modeSelect })[0];
     assert.equal(knowerWrap.hidden, false, '直导模式下应显示知情者策略');
+    assert.equal(aiOptsWrap.hidden, true, '直导模式下 shujukuAiOptsWrap 应隐藏');
 
     const knowerSelect = panel.querySelector('[data-wb="shujukuKnowerMode"]');
     knowerSelect.value = 'all_npcs';
@@ -1569,6 +1577,301 @@ async function testProtagonistOwnedSeedFactsKnown() {
     console.log('[PASS] v0.9.0-dev.9 主角自身背景/技能/任务/总结知情回归与旧档自愈全部通过');
 }
 
+async function testAiSummaryEpisodesAndFiveTierPriority() {
+    console.log('--- 9. 测试 v0.9.0-dev.10 龙血 AI 阅读纪要转写为哈罗摘要、大事件折叠与 5 档优先级 ---');
+
+    // 9.1 单元测试：LongTermEpistemicGraph 序列化 acuAiKey、5 档优先级、applyEpisodeConsolidation(allowNoNpcKnowers) 与 floorLabel
+    const gUnit = new LongTermEpistemicGraph(new EmbeddingService({ enableRemoteVector: false }));
+    gUnit.registerNpc('苏晚');
+    gUnit.registerNpc('赵铁柱');
+
+    await gUnit.ingestEvent({
+        event: { id: 'shujuku:baseline:0', messageId: -1, shujukuBaseline: true, participants: [] },
+        facts: [],
+        epistemicGrants: [],
+        statusDelta: { '苏晚': { state: '静态底表状态', mood: '平静', outfit: '青衫' } },
+        relationDelta: [{ from: '苏晚', to: '__USER__', label: '底表初识' }]
+    }, { skipEmbedding: true });
+
+    await gUnit.ingestEvent({
+        event: {
+            id: 'acu_ai:uid_chronicle:10',
+            acuAiKey: 'acu_ai:uid_chronicle:10',
+            messageId: -1,
+            timestamp: '第2天·夜',
+            location: '青石镇西巷',
+            participants: ['苏晚'],
+            protagonistPresent: true
+        },
+        facts: [
+            { id: 'acu_ai:uid_chronicle:10/0', messageId: -1, content: '陈默独自前往青石镇西巷查看暗记。', isCore: false, entities: [] },
+            { id: 'acu_ai:uid_chronicle:10/1', messageId: -1, content: '陈默在西巷墙角找到半枚铜钱信物。', isCore: false, entities: [] },
+            { id: 'acu_ai:uid_chronicle:10/2', messageId: -1, content: '赵铁柱在暗处偷听并记下了暗号。', isCore: false, isSecret: true, protagonistKnown: false, entities: ['赵铁柱'] }
+        ],
+        epistemicGrants: [
+            { npcId: '赵铁柱', factId: 'acu_ai:uid_chronicle:10/2', sourceType: 'ACTOR' }
+        ],
+        statusDelta: { '苏晚': { state: '西巷接头中', mood: '警惕' } },
+        relationDelta: [{ from: '苏晚', to: '__USER__', label: '密信盟友' }]
+    }, { skipEmbedding: true });
+
+    assert.equal(gUnit.facts.get('acu_ai:uid_chronicle:10/0')?.protagonistKnown, true, 'acuAiKey 事件未显式指定 protagonistKnown 时应跟随 protagonistPresent: true');
+    assert.equal(gUnit.facts.get('acu_ai:uid_chronicle:10/2')?.protagonistKnown, false, '显式 protagonistKnown: false 不应被覆盖');
+
+    const snapAfterAcuAi = gUnit.getEffectiveStatusSnapshot({ protagonistName: '陈默', userNames: ['陈默', '__USER__'] });
+    assert.equal(snapAfterAcuAi.npcs.find(n => n.id === '苏晚')?.state, '西巷接头中', '第1档 acuAiKey (-0.35) 应覆盖第0档 shujukuBaseline (-0.5)');
+    assert.equal(snapAfterAcuAi.npcs.find(n => n.id === '苏晚')?.outfit, '青衫', '底表独有字段应保留');
+    assert.equal(snapAfterAcuAi.relations.find(r => r.from === '苏晚' && r.to === '__USER__')?.label, '密信盟友');
+
+    // 验证序列化往返保留 acuAiKey
+    const gRoundTrip = LongTermEpistemicGraph.fromJSON(gUnit.toJSON());
+    assert.equal(gRoundTrip.events.get('acu_ai:uid_chronicle:10')?.acuAiKey, 'acu_ai:uid_chronicle:10', 'toJSON/fromJSON 应无损保留 acuAiKey');
+
+    // 验证 allowNoNpcKnowers 折叠仅主角知情事实且绝不混入 protagonistKnown: false 事实
+    const epSolo = gUnit.applyEpisodeConsolidation({
+        childIds: ['acu_ai:uid_chronicle:10/0', 'acu_ai:uid_chronicle:10/1', 'acu_ai:uid_chronicle:10/2'],
+        summary: '陈默独自前往青石镇西巷查看暗记，并在墙角找到半枚铜钱信物。',
+        allowNoNpcKnowers: true
+    });
+    assert.ok(epSolo, 'allowNoNpcKnowers: true 时应允许折叠无 NPC 知情者的仅主角事实');
+    assert.equal(epSolo.isEpisode, true);
+    assert.deepEqual(epSolo.floorRange, [-1, -1]);
+    assert.equal(epSolo.protagonistKnown, true);
+    assert.equal(epSolo.childFactIds.length, 2);
+    assert.ok(!epSolo.childFactIds.includes('acu_ai:uid_chronicle:10/2'), 'protagonistKnown: false 暗线事实绝不能混入大事件');
+    assert.ok(formatChronologicalLabel(epSolo).includes('前情纪要'), 'floorRange [-1, -1] 的大事件应显示前情纪要而非第-1~-1楼');
+
+    // 9.2 端到端：模式 2（mode: 'ai', createEpisodes: true）含重要角色表、独立人际关系表与纪要表
+    const tableV10 = {
+        mate: { type: 'ACU', version: 2 },
+        sheet_npcs: {
+            uid: 'uid_npcs',
+            name: '重要角色表',
+            orderNo: 0,
+            content: [
+                ['row_id', '姓名', '性别/年龄', '与主角关系', '当前状态', '情绪', '是否离场'],
+                ['1', '苏晚', '女/22', '初识', '擦拭酒杯', '平静', '否'],
+                ['2', '赵铁柱', '男/35', '点头之交', '打铁', '平静', '是']
+            ]
+        },
+        sheet_relations: {
+            uid: 'uid_relations',
+            name: '独立人际关系表',
+            orderNo: 1,
+            content: [
+                ['row_id', '角色A', '角色B', '关系描述'],
+                ['1', '苏晚', '陈默', '暗中试探']
+            ]
+        },
+        sheet_chronicle: {
+            uid: 'uid_chronicle',
+            name: '纪要表',
+            orderNo: 2,
+            content: [
+                ['row_id', '时间跨度', '地点', '纪要', '概览', '编码索引'],
+                ['10', '第2天·夜', '青石镇西巷', '陈默与苏晚在西巷接头并交出密信，随后陈默与苏晚约定前往城南旧仓；赵铁柱在暗处偷听了暗号。', '西巷密信接头', 'C010']
+            ]
+        }
+    };
+
+    let indexSrc = readFileSync(join(__dirname, '../index.js'), 'utf-8');
+    indexSrc = indexSrc.replace(/^\s*import\s+[\s\S]*?from\s+['"][^'"]+['"];?\s*$/gm, '');
+    indexSrc = indexSrc.replace(/export\s+(async\s+)?function\s+/g, '$1function ');
+    indexSrc = indexSrc.replace(/export\s+const\s+/g, 'const ');
+    indexSrc = indexSrc.replace(/export\s+\{[^}]*\};?/g, '');
+
+    let capturedActions = null;
+    const graphInstance = new LongTermEpistemicGraph(new EmbeddingService({ enableRemoteVector: false }));
+    const context = {
+        chatId: 'shujuku-v10-test',
+        name2: '苏晚',
+        characters: [{ name: '苏晚' }],
+        chat: [
+            { is_user: false, name: '苏晚', mes: '第0楼：青石镇酒馆。' },
+            { is_user: false, name: '陈默', mes: '第1楼：陈默推门而入。' },
+            { is_user: false, name: '苏晚', mes: '第2楼：苏晚迎上前来。' }
+        ],
+        chatMetadata: {},
+        loadWorldInfo: async () => null,
+        saveMetadata: async () => {},
+        saveChat: async () => {}
+    };
+    const settings = {
+        'st-epistemic-graph-rag': {
+            enabled: true,
+            statusBarEnabled: true,
+            summaryApi: { mode: 'openai-compatible', baseUrl: 'https://mock.local/v1', model: 'mock-gpt' }
+        }
+    };
+    providerApi.setSessionApiKey('summary', settings['st-epistemic-graph-rag'].summaryApi, 'mock-key');
+
+    let readyPromise;
+    function jquery(arg) {
+        if (typeof arg === 'function') { readyPromise = Promise.resolve().then(arg); return; }
+        return { length: 0, on() { return this; }, val() { return this; }, text() { return this; }, prop() { return false; }, attr() { return this; }, insertAdjacentHTML() {} };
+    }
+
+    const mockGenerateSummary = async (_cfg, { prompt }) => {
+        const decodedPrompt = prompt.replace(/\\u([0-9a-fA-F]{4})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+        const sourceCount = (decodedPrompt.match(/SOURCE \d+/g) || []).length || 1;
+        const items = [];
+        for (let i = 0; i < sourceCount; i++) {
+            items.push({
+                sourceIndex: i,
+                storyTime: '第2天·夜',
+                location: '青石镇西巷',
+                participants: ['苏晚'],
+                protagonistPresent: true,
+                status: {
+                    '苏晚': { state: '西巷密谈中', mood: '紧张' }
+                },
+                relations: [
+                    { from: '苏晚', to: '__USER__', label: '密信盟友' }
+                ],
+                facts: [
+                    {
+                        id: 'f0',
+                        content: '陈默与苏晚在青石镇西巷接头并交出密信。',
+                        quote: '陈默与苏晚在西巷接头并交出密信',
+                        isCore: false,
+                        protagonistKnown: true,
+                        entities: ['苏晚']
+                    },
+                    {
+                        id: 'f1',
+                        content: '陈默与苏晚约定随后前往城南旧仓汇合。',
+                        quote: '随后陈默与苏晚约定前往城南旧仓',
+                        isCore: false,
+                        protagonistKnown: true,
+                        entities: ['苏晚']
+                    },
+                    {
+                        id: 'f2',
+                        content: '赵铁柱一直在暗处偷听两人的暗号。',
+                        quote: '赵铁柱在暗处偷听了暗号',
+                        isSecret: true,
+                        isCore: false,
+                        protagonistKnown: false,
+                        entities: ['赵铁柱']
+                    }
+                ],
+                grants: [
+                    { npcId: '苏晚', factId: 'f0', sourceType: 'ACTOR', quote: '陈默与苏晚在西巷接头并交出密信' },
+                    { npcId: '苏晚', factId: 'f1', sourceType: 'ACTOR', quote: '随后陈默与苏晚约定前往城南旧仓' },
+                    { npcId: '赵铁柱', factId: 'f2', sourceType: 'ACTOR', quote: '赵铁柱在暗处偷听了暗号' }
+                ]
+            });
+        }
+        return JSON.stringify({ items });
+    };
+
+    const sandbox = {
+        ...backfill,
+        ...ghostHide,
+        ...backendSync,
+        ...providerApi,
+        ...worldbookSeed,
+        ...shujukuImport,
+        generateSummary: mockGenerateSummary,
+        AutoCardUpdaterAPI: {
+            exportTableAsJson: () => tableV10,
+            getTableHistoryContext: () => ({ isolationKey: 'default' })
+        },
+        mountMemoryWand: (actions) => { capturedActions = actions; return true; },
+        refreshMemoryPanel: () => {},
+        openMemoryCenter: () => true,
+        toggleMemoryCenter: () => true,
+        isMemoryCenterOpen: () => false,
+        createHaroFab: () => ({ mount: () => true, unmount: () => {}, setVisible: () => {}, sync: () => {} }),
+        createStatusBarController: () => ({ mount: () => true, update: () => {}, collapse: () => {}, destroy: () => {} }),
+        ensureDisplayHideRegex: () => false,
+        importGraphJsonImpl: async () => ({}),
+        exportGraphJsonImpl: () => '{}',
+        buildExportFilename: () => 'test.json',
+        runBatchEpisodeConsolidation: async () => ({}),
+        listWorldbookSeedEntries: () => [],
+        previewWorldbookSeed: () => ({}),
+        importWorldbookSeed: async () => ({}),
+        console, URL, Map, Set, JSON, Math, Number, Array, String, Boolean, Promise, RegExp, Object, Error, AbortController,
+        setTimeout, clearTimeout, setInterval, clearInterval,
+        requestAnimationFrame: (fn) => { fn(); return 1; },
+        toastr: undefined,
+        document: { getElementById: () => null, querySelector: () => null },
+        jQuery: jquery,
+        extension_settings: settings,
+        eventSource: { on: () => {}, removeListener: () => {} },
+        event_types: { CHAT_CHANGED: 'chat_changed', SETTINGS_UPDATED: 'settings_updated' },
+        extension_prompt_types: { IN_CHAT: 1 },
+        setExtensionPrompt: () => {},
+        saveSettings: async () => {},
+        saveSettingsDebounced: () => {},
+        getContext: () => context,
+        GraphStorage: class {
+            async loadGraph() { return null; }
+            async saveGraph() {}
+            async saveGraphWithUid() {}
+            async loadGraphByMeta() { return null; }
+            async deleteGraph() {}
+        },
+        EmbeddingService,
+        LongTermEpistemicGraph: class extends LongTermEpistemicGraph {
+            constructor() { return graphInstance; }
+        },
+        STATUS_FIELDS: ['location', 'state', 'mood', 'outfit', 'goal', 'items', 'personality']
+    };
+    sandbox.globalThis = sandbox;
+    sandbox.window = sandbox;
+
+    vm.runInNewContext(indexSrc, sandbox, { filename: 'index.js' });
+    await readyPromise;
+    await new Promise(r => setTimeout(r, 30));
+
+    const res = await capturedActions.runShujukuImport({
+        source: 'online',
+        mode: 'ai',
+        createEpisodes: true,
+        protagonistName: '陈默',
+        userNames: ['陈默', '__USER__']
+    });
+    assert.equal(res.ok, true);
+    assert.ok(res.relationsUpserted >= 1, '第1步应已直导独立人际关系表（不漏表）');
+    assert.ok((res.aiEpisodesCreated || 0) >= 1, `应自动将 2 条同知情非核心事实折叠成至少 1 个哈罗原生大事件摘要: ${JSON.stringify({ res: { aiBatchesTotal: res.aiBatchesTotal, aiBatchesSucceeded: res.aiBatchesSucceeded, aiBatchesFailed: res.aiBatchesFailed, aiEpisodesCreated: res.aiEpisodesCreated, aiErrors: res.aiErrors }, facts: [...graphInstance.facts.values()].map(f => ({ id: f.id, isCore: f.isCore, pk: f.protagonistKnown, sig: graphInstance.computeFactKnowersSignature(f.id) })) })}`);
+
+    // 验证 acuAiKey 提取的 status 与 relations 立即生效（覆盖静态龙血底表）
+    const snapAi = graphInstance.getEffectiveStatusSnapshot({ protagonistName: '陈默', userNames: ['陈默', '__USER__'] });
+    assert.equal(snapAi.npcs.find(n => n.id === '苏晚')?.state, '西巷密谈中', 'acuAiKey 提取的 status 应覆盖静态龙血底表');
+    assert.equal(snapAi.npcs.find(n => n.id === '苏晚')?.mood, '紧张');
+    assert.equal(snapAi.relations.find(r => r.from === '苏晚' && r.to === '__USER__')?.label, '密信盟友', 'acuAiKey 提取的 relations 应覆盖底表');
+
+    // 真实楼层 2 应能覆盖 acuAiKey (-0.35)
+    await graphInstance.ingestEvent({
+        event: { id: 'floor_2_real', messageId: 2, timestamp: '第3天·清晨', participants: ['苏晚'] },
+        facts: [],
+        epistemicGrants: [],
+        statusDelta: { '苏晚': { state: '楼层2真实状态' } },
+        relationDelta: [{ from: '苏晚', to: '__USER__', label: '楼层2真实关系' }]
+    }, { skipEmbedding: true });
+    const snapFloor2 = graphInstance.getEffectiveStatusSnapshot({ protagonistName: '陈默', userNames: ['陈默', '__USER__'] });
+    assert.equal(snapFloor2.npcs.find(n => n.id === '苏晚')?.state, '楼层2真实状态', '真实楼层 2 应覆盖 acuAiKey (-0.35)');
+    assert.equal(snapFloor2.relations.find(r => r.from === '苏晚' && r.to === '__USER__')?.label, '楼层2真实关系');
+
+    // 验证大事件折叠边界：2 条知情非核心事实被折叠，暗线秘密事实 f2 绝未被混入
+    const epFacts = [...graphInstance.facts.values()].filter(f => f.isEpisode);
+    assert.ok(epFacts.length >= 1, '图谱中应存在 isEpisode: true 大事件摘要');
+    const ep = epFacts[0];
+    const secretFact = graphInstance.facts.get('acu_ai:uid_chronicle:10/2');
+    assert.ok(secretFact, '暗线秘密事实应已入库');
+    assert.ok(!ep.childFactIds.includes(secretFact.id), 'protagonistKnown: false 的暗线秘密事实绝不能混入该大事件');
+    assert.equal(secretFact.consolidatedInto || null, null, '暗线秘密事实应保持独立未折叠');
+    assert.equal(
+        graphInstance.isFactKnownByProtagonist(secretFact, { protagonistName: '陈默', userNames: new Set(['陈默', '__USER__']) }),
+        false,
+        '暗线秘密事实应保持主角不知情'
+    );
+
+    console.log('[PASS] v0.9.0-dev.10 龙血 AI 阅读纪要转写为哈罗摘要、大事件折叠与 5 档优先级全部通过');
+}
+
 async function main() {
     await testChannels();
     await testPreviewAndDirectImport();
@@ -1578,6 +1881,7 @@ async function main() {
     await testDedupAndNpcToNpcRelations();
     await testShujukuBaselinePriorityAndOverrideCleanup();
     await testProtagonistOwnedSeedFactsKnown();
+    await testAiSummaryEpisodesAndFiveTierPriority();
     console.log('\n=== verify_shujuku_import: ALL PASSED ===');
 }
 
