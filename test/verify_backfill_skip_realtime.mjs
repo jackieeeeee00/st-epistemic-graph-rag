@@ -8,7 +8,12 @@ import {
     rawFloorStamp,
     planSources,
     nextBatch,
-    countSkippedCoveredSources
+    countSkippedCoveredSources,
+    SUBSTANTIVE_FLOOR_MIN_CHARS,
+    BACKFILL_SUBSTANTIVE_AI_FLOOR_MIN_CHARS,
+    cleanStoryProseLength,
+    countEmptyFactShellFloors,
+    isBackfillItemUsable
 } from '../backfill.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -132,6 +137,106 @@ function getBatchFloors(batch) {
 
     assert.equal(settingsBody.includes('eg-shujuku-card'), false, 'settingsTabHtml 不应再包含 .eg-shujuku-card');
     assert.equal(settingsBody.includes('eg-baibai-card'), false, 'settingsTabHtml 不应再包含 .eg-baibai-card');
+}
+
+// =========================================================================
+// 测试 5：空壳事件识别、防误跳过、countEmptyFactShellFloors 与 isBackfillItemUsable 守卫
+// =========================================================================
+{
+    assert.equal(SUBSTANTIVE_FLOOR_MIN_CHARS, 120);
+    assert.equal(BACKFILL_SUBSTANTIVE_AI_FLOOR_MIN_CHARS, 200);
+
+    const longAiProse = '林岚推开档案室厚重的铁门，空气里弥漫着陈年纸张与潮湿铁锈的气味。她打开手电筒，光束扫过一排排编号凌乱的金属柜，最终停在角落里那只上了铜锁的木箱上。她蹲下身仔细检查锁孔周围的刮痕，发现有人在不久前刚刚撬动过这把锁，木箱缝隙里还夹着半片带血迹的蓝色布料与一枚陌生的银色徽章。';
+    assert.ok(longAiProse.length >= SUBSTANTIVE_FLOOR_MIN_CHARS);
+
+    const chat = [
+        { is_user: false, is_system: false, name: 'Narrator', mes: '开场白短过渡。' },
+        { is_user: true, is_system: false, name: 'Lin', mes: '我决定去档案室看看。' },
+        {
+            is_user: false,
+            is_system: false,
+            name: 'Narrator',
+            mes: `${longAiProse}\n<thinking>internal</thinking>\n<StatusPlaceHolderImpl/>`
+        },
+        { is_user: true, is_system: false, name: 'Lin', mes: '先把布料收好。' },
+        { is_user: false, is_system: false, name: 'Narrator', mes: '林岚点头把门重新掩上，继续沿着走廊往前走。' }
+    ];
+
+    assert.equal(cleanStoryProseLength(chat[2]), longAiProse.length, 'cleanStoryProseLength 应剥离噪声标签与 StatusPlaceHolderImpl');
+
+    // 5a: 带 emptyFactsShell: true 与老存档不带该标记两种情况
+    for (const withFlag of [true, false]) {
+        const graph = new LongTermEpistemicGraph({ chatId: `shell-test-${withFlag}` });
+        for (let i = 0; i < chat.length; i++) {
+            graph.coveredFloors.set(i, floorStamp(chat[i]));
+        }
+        const shellEvent = {
+            id: 'turn_2_scene_1',
+            messageId: 2,
+            coveredPairFloors: [1, 2],
+            storyTime: '第1天·夜',
+            participants: ['林岚']
+        };
+        if (withFlag) shellEvent.emptyFactsShell = true;
+        graph.events.set(shellEvent.id, shellEvent);
+
+        // 极短日常/过渡 AI 楼层 F4（< 120 字）有事件但 0 事实，仍应正常跳过不死循环
+        graph.events.set('turn_4_scene_1', {
+            id: 'turn_4_scene_1',
+            messageId: 4,
+            coveredPairFloors: [3, 4],
+            storyTime: '第1天·夜',
+            participants: ['林岚']
+        });
+
+        const sources = planSources({ chat, chatId: `shell-test-${withFlag}` }, '', null, false, { tailReserve: 0 });
+        const batch = nextBatch(sources, graph, { maxCount: 64, maxTokens: 100000, rawChat: chat });
+        assert.deepEqual(
+            getBatchFloors(batch),
+            [0, 1, 2],
+            `withFlag=${withFlag}: 空壳 AI 楼 F2 及其配对玩家楼 F1 绝不可跳过，短过渡楼 F3/F4 正常跳过`
+        );
+        assert.equal(countEmptyFactShellFloors(graph, chat), 1, `withFlag=${withFlag}: 应准确统计出 1 个空壳楼层`);
+
+        // 5b: 写入 1 条真实事实后（带 emptyFactsShell 标记时同步落盘 backfill 回执），nextBatch 跳过 F1/F2，且 countEmptyFactShellFloors 归零
+        graph.facts.set('fact_2_1', {
+            id: 'fact_2_1',
+            eventId: 'bf_turn_2',
+            messageId: 2,
+            content: '林岚在档案室木箱缝隙发现带血蓝色布料与银色徽章。'
+        });
+        if (withFlag) {
+            for (const src of [sources[1], sources[2]]) {
+                graph.events.set(src.key, {
+                    id: src.key,
+                    messageId: src.refs[0][0],
+                    backfill: { stamp: src.stamp, usable: true }
+                });
+            }
+        }
+        const batchAfter = nextBatch(sources, graph, { maxCount: 64, maxTokens: 100000, rawChat: chat });
+        assert.deepEqual(getBatchFloors(batchAfter), [0], '写入真实事实后，F1/F2 必须恢复正常跳过');
+        assert.equal(countEmptyFactShellFloors(graph, chat), 0, '写入真实事实后，空壳计数必须归零');
+    }
+
+    // 5c: isBackfillItemUsable 长 AI 剧情楼 0 事实守卫 vs 短过渡楼放行
+    const emptyItem = {
+        event: { id: 'bf_2', messageId: 2, backfill: { stamp: 's2', refs: [[2, 's2']], book: '' } },
+        facts: [],
+        attemptedFacts: 0,
+        skippedFacts: 0
+    };
+    assert.equal(isBackfillItemUsable(emptyItem), true, '省略 source 时保持 100% 向后兼容');
+    assert.equal(
+        isBackfillItemUsable(emptyItem, { book: false, isAiFloor: true, proseLength: 260 }),
+        false,
+        '200 字以上长剧情 AI 楼 0 事实时不可标为 usable'
+    );
+    assert.equal(
+        isBackfillItemUsable(emptyItem, { book: false, isAiFloor: true, proseLength: 30 }),
+        true,
+        '短过渡 AI 楼 0 事实时允许标为 usable'
+    );
 }
 
 console.log('ALL BACKFILL SKIP REALTIME VERIFICATIONS PASSED');

@@ -889,7 +889,7 @@ function parseHtmlFragment(html) {
 // 5. v0.9.0-dev.6 修复回归：防刷新冲毁输入框 + 主角 __USER__ 统一 + 失败明确提示
 // ===========================================================================
 {
-    assert.match(memoryPanelJs, /const version = "v0\.9\.0-dev\.10";/, 'memory_panel.js 顶栏版本号应更新为 v0.9.0-dev.10');
+    assert.match(memoryPanelJs, /const version = "v0\.9\.0-dev\.11";/, 'memory_panel.js 顶栏版本号应更新为 v0.9.0-dev.11');
 
     // 5a. status_bar.js 主角卡片使用 __USER__，编辑态下外部 update() 不破坏输入框，保存失败显示明确错误提示
     const sheld = new MiniElement('div', { id: 'sheld' });
@@ -1477,6 +1477,101 @@ function parseHtmlFragment(html) {
     assert.match(panel.querySelector('.eg-profile-name')?.textContent || '', /艾琳·改/, '改名成功后档案卡标题应更新为新名字');
 
     console.log('[PASS] 8. v0.9.0-dev.9 角色档案卡原地「✏️ 改名」交互与防重绘保护回归');
+}
+
+// ===========================================================================
+// 9. v0.9.0-dev.11 空壳楼层提醒横幅展示与动态刷新回归
+// ===========================================================================
+{
+    const vmSrc = memoryPanelJs
+        .replace(/^import[\s\S]*?;\r?\n/gm, '')
+        .replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)/g, '');
+    const menu = new MiniElement('div', { id: 'extensionsMenu' });
+    const fakeDoc = {
+        activeElement: null,
+        documentElement: new MiniElement('html'),
+        body: new MiniElement('body'),
+        getElementById: id => (id === 'extensionsMenu' ? menu : menu.querySelector(`#${id}`)),
+        querySelector: sel => (sel === '#extensionsMenu' ? menu : null),
+        createElement: tag => new MiniElement(tag)
+    };
+    const storageMap = new Map();
+    let lastPopup = null;
+    class MockPopup {
+        constructor(html, _type, _input, opts = {}) {
+            this.dlg = new MiniElement('div');
+            this.dlg.innerHTML = html;
+            this.opts = opts;
+            lastPopup = this;
+        }
+        show() { this.opts.onOpen?.(); }
+        complete() { this.opts.onClose?.(); }
+        completeCancelled() { this.opts.onClose?.(); }
+    }
+    const sandbox = {
+        Popup: MockPopup,
+        POPUP_TYPE: { DISPLAY: 1 },
+        HARO_CLOSED_DATA_URL,
+        HARO_OPEN_DATA_URL,
+        document: fakeDoc,
+        localStorage: {
+            getItem: k => (storageMap.has(k) ? storageMap.get(k) : null),
+            setItem: (k, v) => { storageMap.set(k, String(v)); }
+        },
+        console, URL, Map, Set, JSON, Math, Number, Array, String, Boolean, Promise, RegExp, Object, Error, Blob,
+        setTimeout: () => 0,
+        clearTimeout: () => {}
+    };
+    vm.createContext(sandbox);
+    vm.runInContext(vmSrc, sandbox, { filename: 'memory_panel.js' });
+
+    const state = {
+        hasChat: true,
+        running: false,
+        mode: 'gap',
+        progress: '就绪',
+        profiles: [],
+        summaryApi: { mode: 'tavern' },
+        vectorApi: { mode: 'disabled' },
+        settings: { recentWindowSize: 16, topK: 8, maxPromptChars: 3200, showHaroFab: true, statusBarEnabled: true },
+        inspector: {
+            chatId: 'dev11-empty-shell-ui',
+            factCount: 1,
+            coveredFloorCount: 0,
+            pluginHiddenCount: 0,
+            emptyShellFloorCount: 3,
+            npcs: [],
+            archivedNpcs: []
+        }
+    };
+    const actions = {
+        getState: () => state,
+        inspectAllFacts: () => ({ items: [] }),
+        inspectProtagonist: () => ({ items: [] }),
+        inspectNpc: () => ({ items: [], npc: null }),
+        listNarratorCandidates: () => [],
+        getStatusSnapshot: () => ({ storyTime: '', location: '', protagonist: null, npcs: [], presentNpcIds: [], relations: [] })
+    };
+
+    sandbox.mountMemoryWand(actions);
+    sandbox.openMemoryCenter();
+    const panel = lastPopup.dlg.querySelector('#eg-memory-panel');
+    assert.ok(panel, '应挂载记忆中心面板');
+
+    const banner = panel.querySelector('[data-wb="emptyShellBanner"]');
+    assert.ok(banner, '提取与整理页签应渲染 [data-wb="emptyShellBanner"]');
+    assert.equal(banner.hidden, false, 'emptyShellFloorCount = 3 时 [data-wb="emptyShellBanner"] 应可见');
+    assert.ok(
+        banner.textContent.includes('检测到 3 个楼层仅有时间/角色但缺少具体记忆'),
+        'emptyShellBanner 应包含检测到 3 个楼层的提示文案'
+    );
+
+    state.inspector.emptyShellFloorCount = 0;
+    sandbox.refreshMemoryPanel();
+    const bannerAfter = panel.querySelector('[data-wb="emptyShellBanner"]');
+    assert.equal(bannerAfter.hidden, true, 'emptyShellFloorCount = 0 时 [data-wb="emptyShellBanner"] 应隐藏');
+
+    console.log('[PASS] 9. v0.9.0-dev.11 空壳楼层提醒横幅展示与动态刷新回归');
 }
 
 console.log('=== Stage B 前端与验收全部测试通过 🚀 ===');

@@ -686,9 +686,10 @@ function panelHtml(state = {}) {
     const npcCount = Array.isArray(inspector.npcs) ? inspector.npcs.length : 0;
     const coveredFloorCount = Number(inspector.coveredFloorCount) || 0;
     const pluginHiddenCount = Number(inspector.pluginHiddenCount) || 0;
+    const emptyShellCount = Number(inspector.emptyShellFloorCount) || 0;
     const timelineLabel = inspector.timeAnchor?.currentLabel ? ` · 时间轴：${escapeHtml(inspector.timeAnchor.currentLabel)}` : '';
     const chatLabel = inspector.chatId || state.chatName || (state.hasChat ? '当前聊天' : '未打开聊天');
-    const version = "v0.9.0-dev.10";
+    const version = "v0.9.0-dev.11";
     const snapRelCount = typeof actions?.getStatusSnapshot === 'function'
         ? (actions.getStatusSnapshot()?.relations?.length || 0)
         : 0;
@@ -899,6 +900,7 @@ function backfillTabHtml(state = {}) {
     const vectorEnabled = (state.vectorApi?.mode || 'disabled') !== 'disabled';
     const coveredFloorCount = Number(inspector.coveredFloorCount) || 0;
     const pluginHiddenCount = Number(inspector.pluginHiddenCount) || 0;
+    const emptyShellCount = Number(inspector.emptyShellFloorCount) || 0;
     const skipSummary = state.skipSummary || inspector.skipSummary || '';
     const inlineConsolidateOn = s.inlineConsolidateEnabled !== false;
     const autoHideOn = s.autoHideCoveredFloors !== false;
@@ -945,6 +947,7 @@ function backfillTabHtml(state = {}) {
               <div class="egm-progress-bar"></div>
             </div>
             <div class="egm-skip-summary" data-state="skipSummary" data-role="skipSummary" style="margin-bottom:8px;font-size:12px;color:var(--egm-warn, #d98218);${skipSummary ? '' : 'display:none;'}" ${skipSummary ? '' : 'hidden'}>${escapeHtml(skipSummary ? `跳过提示：${skipSummary}` : '')}</div>
+            <div class="eg-hint-text" data-wb="emptyShellBanner" ${emptyShellCount > 0 ? '' : 'hidden'} style="color:var(--hr-amber,#eab308);margin-top:6px;">⚠️ 检测到 ${emptyShellCount} 个楼层仅有时间/角色但缺少具体记忆（空壳记录），点击下方「智能补缺」即可自动补全。</div>
             <div style="display:flex; gap: 12px; margin-bottom: 8px; flex-wrap: wrap;" role="radiogroup" aria-label="提取方式">
               <label><input type="radio" name="egm-mode" value="gap" ${mode === 'gap' ? 'checked' : ''}> 智能补缺（保留最近 <span data-state="recentWindow">${recentWindow}</span> 楼原文）</label>
               <label><input type="radio" name="egm-mode" value="book" ${mode === 'book' ? 'checked' : ''}> 仅世界书</label>
@@ -4591,6 +4594,7 @@ export function refreshMemoryPanel(options = {}) {
     const npcCount = Array.isArray(inspector.npcs) ? inspector.npcs.length : 0;
     const coveredFloorCount = Number(inspector.coveredFloorCount) || 0;
     const pluginHiddenCount = Number(inspector.pluginHiddenCount) || 0;
+    const emptyShellCount = Number(inspector.emptyShellFloorCount) || 0;
     const chatLabel = inspector.chatId || state.chatName || (state.hasChat ? '当前聊天' : '未打开聊天');
 
     const chatNode = panel.querySelector('[data-state="chat"]');
@@ -4603,6 +4607,11 @@ export function refreshMemoryPanel(options = {}) {
     if (countsNode) countsNode.textContent = `${npcCount} 位角色 · ${factCount} 条记忆 · 已覆盖 ${coveredFloorCount} 楼 · 小幽灵隐藏 ${pluginHiddenCount} 楼${timelineSuffix}`;
     const coverageNode = panel.querySelector('[data-state="coverageCounts"]');
     if (coverageNode) coverageNode.textContent = `已覆盖 ${coveredFloorCount} 楼 · 小幽灵隐藏 ${pluginHiddenCount} 楼`;
+    const emptyShellBanner = panel.querySelector('[data-wb="emptyShellBanner"]');
+    if (emptyShellBanner) {
+        emptyShellBanner.hidden = emptyShellCount <= 0;
+        emptyShellBanner.textContent = `⚠️ 检测到 ${emptyShellCount} 个楼层仅有时间/角色但缺少具体记忆（空壳记录），点击下方「智能补缺」即可自动补全。`;
+    }
     const backendSyncNode = panel.querySelector('[data-state="backendSync"]');
     if (backendSyncNode) backendSyncNode.textContent = `酒馆后端同步状态：${formatBackendSyncText(inspector)}`;
 
