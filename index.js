@@ -43,7 +43,7 @@ import {
     computeBackfillResponseLength
 } from './backfill.js';
 import { mountMemoryWand, refreshMemoryPanel, openMemoryCenter, toggleMemoryCenter, isOpen as isMemoryCenterOpen } from './memory_panel.js';
-import { generateSummary, normalizeProviderConfig, setSessionApiKey, getSavedApiKeyState, testProviderApi, fetchProviderModels, detectTransAmKernel, isTransAmPluginToolDisabled, supportsHaroMemoryTakeover, buildBackfillSystemPrompt, detectProviderModelInfo } from './provider_api.js';
+import { generateSummary, normalizeProviderConfig, setSessionApiKey, getSavedApiKeyState, testProviderApi, fetchProviderModels, detectTransAmKernel, isTransAmPluginToolDisabled, supportsHaroMemoryTakeover, buildBackfillSystemPrompt, detectProviderModelInfo, recordSummaryRpmHit } from './provider_api.js';
 import { ensureDisplayHideRegex } from './display_regex.js';
 import { createHaroFab } from './haro_fab.js';
 import { createStatusBarController } from './status_bar.js';
@@ -140,7 +140,7 @@ const defaultSettings = {
     includeRegex: '',
     excludeTags: '',
     excludeRegex: '',
-    summaryApi: { mode: 'tavern' },
+    summaryApi: { mode: 'tavern', maxRpm: 2, minIntervalSec: 20 },
     vectorApi: { mode: 'disabled' }
 };
 
@@ -260,6 +260,14 @@ async function waitForWriteQueue(timeoutMs = 2500) {
             clearTimeout(timer);
         }
     }
+}
+
+function formatRpmWaitMessage({ waitMs, usedInWindow, maxRpm, reason } = {}) {
+    const sec = Math.max(1, Math.ceil((waitMs || 0) / 1000));
+    if (reason === 'rpm') {
+        return `⏳ RPM 防封号限速：本分钟已请求 ${usedInWindow}/${maxRpm} 次，等待 ${sec} 秒后继续…`;
+    }
+    return `⏳ 请求间隔保护：冷却中，等待 ${sec} 秒后继续…`;
 }
 
 function setMemoryProgress(text) {
@@ -533,6 +541,16 @@ function getSettings() {
     extension_settings[EXTENSION_NAME].backfillBatchTokens = normalizeBackfillBatchTokens(extension_settings[EXTENSION_NAME].backfillBatchTokens);
     extension_settings[EXTENSION_NAME].summaryTimeoutSec = normalizeSummaryTimeoutSec(extension_settings[EXTENSION_NAME].summaryTimeoutSec);
     extension_settings[EXTENSION_NAME].maxUncoveredOldFloors = normalizeMaxUncoveredOldFloors(extension_settings[EXTENSION_NAME].maxUncoveredOldFloors);
+    if (!extension_settings[EXTENSION_NAME].summaryApi || typeof extension_settings[EXTENSION_NAME].summaryApi !== 'object') {
+        extension_settings[EXTENSION_NAME].summaryApi = { ...defaultSettings.summaryApi };
+    } else {
+        if (extension_settings[EXTENSION_NAME].summaryApi.maxRpm === undefined) {
+            extension_settings[EXTENSION_NAME].summaryApi.maxRpm = 2;
+        }
+        if (extension_settings[EXTENSION_NAME].summaryApi.minIntervalSec === undefined) {
+            extension_settings[EXTENSION_NAME].summaryApi.minIntervalSec = 20;
+        }
+    }
     return extension_settings[EXTENSION_NAME];
 }
 
@@ -1887,6 +1905,7 @@ async function startBackfill(mode = 'gap') {
                 op: useInternalEscape ? 'repair' : 'backfill',
                 signal: controller?.signal,
                 timeoutMs: resolveSummaryTimeoutMs(getSettings()),
+                onRpmWait: info => setProgress(formatRpmWaitMessage(info)),
                 onMeta: (meta) => { lastMeta = meta; },
             }, ctx);
         };
@@ -4075,6 +4094,11 @@ const wandActions = {
                 providerSettings: s.summaryApi,
                 ctx,
                 onProgress,
+                onRpmWait: info => {
+                    const msg = formatRpmWaitMessage(info);
+                    setMemoryProgress(msg);
+                    onProgress?.({ message: msg });
+                },
                 timeoutMs: resolveSummaryTimeoutMs(getSettings())
             });
             if (result.consolidatedCount > 0) {
@@ -4376,7 +4400,13 @@ const wandActions = {
                     systemPrompt: sysPrompt,
                     prompt,
                     op: 'backfill',
-                    timeoutMs: resolveSummaryTimeoutMs(getSettings())
+                    timeoutMs: resolveSummaryTimeoutMs(getSettings()),
+                    onRpmWait: info => onProgress?.({
+                        stage: 'ai',
+                        current: bIdx + 1,
+                        total: batches.length,
+                        message: formatRpmWaitMessage(info)
+                    })
                 }, ctx);
                 const decoded = decodeBatch(rawOut, batch, {
                     fallbackStoryTime: graph.timeAnchor?.currentLabel || directReceipt.storyTime || '',
@@ -4566,6 +4596,22 @@ const wandActions = {
     async saveApis({ summary, vector }) {
         if (backfillJob) throw Error('请在当前记忆任务结束后保存连接');
         const summaryApi = normalizeProviderConfig('summary', summary);
+        const clampInt = (val, fallback, min, max) => {
+            if (val === undefined || val === null || val === '') return fallback;
+            const n = Number(val);
+            if (!Number.isFinite(n)) return fallback;
+            return Math.max(min, Math.min(max, Math.round(n)));
+        };
+        if (summaryApi.maxRpm === undefined) {
+            summaryApi.maxRpm = clampInt(summary?.maxRpm, 2, 0, 120);
+        } else {
+            summaryApi.maxRpm = clampInt(summaryApi.maxRpm, 2, 0, 120);
+        }
+        if (summaryApi.minIntervalSec === undefined) {
+            summaryApi.minIntervalSec = clampInt(summary?.minIntervalSec, 20, 0, 300);
+        } else {
+            summaryApi.minIntervalSec = clampInt(summaryApi.minIntervalSec, 20, 0, 300);
+        }
         const vectorApi = normalizeProviderConfig('vector', vector);
         const settings = getSettings();
         const previous = { summaryApi: settings.summaryApi, vectorApi: settings.vectorApi };
@@ -5179,8 +5225,21 @@ jQuery(async () => {
             });
         }
 
+        if (event_types.GENERATION_STARTED) {
+            eventSource.on(event_types.GENERATION_STARTED, (type, _options, dryRun) => {
+                if (dryRun) return;
+                if (type && !ASSISTANT_GENERATION_TYPES.has(type)) return;
+                if (getSettings().summaryApi?.mode === 'tavern' && typeof recordSummaryRpmHit === 'function') {
+                    recordSummaryRpmHit('tavern');
+                }
+            });
+        }
+
         if (event_types.MESSAGE_SENT) {
             eventSource.on(event_types.MESSAGE_SENT, async () => {
+                if (!event_types.GENERATION_STARTED && getSettings().summaryApi?.mode === 'tavern' && typeof recordSummaryRpmHit === 'function') {
+                    recordSummaryRpmHit('tavern');
+                }
                 if (mounted && currentChatId()) updateStatus();
             });
         }

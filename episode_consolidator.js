@@ -154,6 +154,7 @@ export async function runBatchEpisodeConsolidation({
     providerSettings = { mode: 'tavern' },
     ctx = {},
     onProgress = null,
+    onRpmWait = null,
     signal = null,
     timeoutMs = 600000,
     rateLimitPaceMs = 1200,
@@ -222,6 +223,22 @@ export async function runBatchEpisodeConsolidation({
             const mode = providerSettings?.mode || 'tavern';
             const takeoverSupported = typeof supportsHaroMemoryTakeover === 'function' && supportsHaroMemoryTakeover(ctx?.env || globalThis);
             const supportsKernelFallback = !takeoverSupported && (mode === 'tavern' || mode === 'profile');
+            const effectiveOnRpmWait = typeof onRpmWait === 'function'
+                ? onRpmWait
+                : (typeof onProgress === 'function'
+                    ? (waitInfo) => {
+                        const waitSec = Math.max(1, Math.ceil((waitInfo?.waitMs || 0) / 1000));
+                        onProgress({
+                            current: i + 1,
+                            total: groups.length,
+                            group,
+                            consolidatedCount,
+                            foldedFactsCount,
+                            rpmWait: waitInfo,
+                            statusText: `⏳ RPM 防封号限速，等待 ${waitSec}s…`
+                        });
+                    }
+                    : null);
             const rawText = await requestWithBackoff(
                 ({ bypassTransAmFetch }) => generateSummary(providerSettings, {
                     systemPrompt,
@@ -229,7 +246,8 @@ export async function runBatchEpisodeConsolidation({
                     timeoutMs,
                     signal,
                     bypassTransAmFetch,
-                    op: 'consolidation'
+                    op: 'consolidation',
+                    ...(effectiveOnRpmWait ? { onRpmWait: effectiveOnRpmWait } : {})
                 }, ctx),
                 {
                     signal,

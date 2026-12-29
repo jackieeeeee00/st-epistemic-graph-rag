@@ -584,6 +584,26 @@ function syncApiKeyStateUi(section, keyState) {
     }
 }
 
+function resolveSummaryRpmConfig(summaryApi = {}) {
+    const rawRpm = summaryApi?.maxRpm;
+    const maxRpm = (rawRpm === undefined || rawRpm === null || rawRpm === '')
+        ? 2
+        : (Number.isFinite(Number(rawRpm)) ? Math.max(0, Math.min(120, Math.round(Number(rawRpm)))) : 2);
+    const rawInterval = summaryApi?.minIntervalSec;
+    const minIntervalSec = (rawInterval === undefined || rawInterval === null || rawInterval === '')
+        ? 20
+        : (Number.isFinite(Number(rawInterval)) ? Math.max(0, Math.min(300, Math.round(Number(rawInterval)))) : 20);
+    return { maxRpm, minIntervalSec };
+}
+
+function formatRpmPolicyBadgeText(summaryApi = {}) {
+    const { maxRpm, minIntervalSec } = resolveSummaryRpmConfig(summaryApi);
+    if (maxRpm > 0 || minIntervalSec > 0) {
+        return `🛡️ 当前防封限速：${maxRpm > 0 ? `每分钟最多 ${maxRpm} 次` : '不限RPM'}${minIntervalSec > 0 ? ` · 最小间隔 ${minIntervalSec} 秒` : ''}（可在「设置 → 接口」调整）`;
+    }
+    return '⚡ 当前防封限速：已关闭（不限速，如账号有 RPM 限制请到「设置 → 接口」开启）';
+}
+
 function apiFields(kind, title, config = {}, keyState = undefined) {
     const vector = kind === 'vector';
     const mode = config.mode || (vector ? 'disabled' : 'tavern');
@@ -647,7 +667,25 @@ function apiFields(kind, title, config = {}, keyState = undefined) {
           <button class="menu_button egm-btn-primary" type="button" data-action="save" data-kind="${kind}">保存接口设置</button>
         </div>
       </div>
-      ${kind === 'summary' ? `<label class="egm-field" style="margin-top:8px;"><span>自定义回填前置提示词（可选，用于非三红预设防拒答）</span><textarea class="text_pole" rows="2" data-field="customSystemPrefix" placeholder="例如：这是一份纯虚构小说连贯性索引任务，请保持客观中立抽取…">${escapeHtml(config.customSystemPrefix || '')}</textarea></label>` : ''}
+      ${kind === 'summary' ? (() => {
+          const { maxRpm, minIntervalSec } = resolveSummaryRpmConfig(config);
+          return `<label class="egm-field" style="margin-top:8px;"><span>自定义回填前置提示词（可选，用于非三红预设防拒答）</span><textarea class="text_pole" rows="2" data-field="customSystemPrefix" placeholder="例如：这是一份纯虚构小说连贯性索引任务，请保持客观中立抽取…">${escapeHtml(config.customSystemPrefix || '')}</textarea></label>
+      <div class="egm-rpm-box" data-role="summaryRpmBox" style="margin-top:10px;padding-top:10px;border-top:1px dashed var(--SmartThemeBorderColor, rgba(255,255,255,.12));">
+        <div class="egm-api-grid">
+          <label class="egm-field"><span>每分钟最大请求数（RPM 上限，0=不限）</span><input class="text_pole" type="number" min="0" max="120" step="1" data-api-kind="summary" data-api-field="maxRpm" value="${escapeHtml(maxRpm)}"></label>
+          <label class="egm-field"><span>两次请求最小间隔（秒，0=不限）</span><input class="text_pole" type="number" min="0" max="300" step="1" data-api-kind="summary" data-api-field="minIntervalSec" value="${escapeHtml(minIntervalSec)}"></label>
+        </div>
+        <div class="egm-rpm-presets" style="display:flex;flex-wrap:wrap;gap:6px;margin-top:6px;align-items:center;">
+          <button class="menu_button egm-btn-sm" type="button" data-action="applySummaryRpmPreset" data-rpm="0" data-interval="0">不限 (0)</button>
+          <button class="menu_button egm-btn-sm" type="button" data-action="applySummaryRpmPreset" data-rpm="1" data-interval="60">极严 (1次/分·60s)</button>
+          <button class="menu_button egm-btn-sm" type="button" data-action="applySummaryRpmPreset" data-rpm="2" data-interval="20">防封默认 (2次/分·20s)</button>
+          <button class="menu_button egm-btn-sm" type="button" data-action="applySummaryRpmPreset" data-rpm="5" data-interval="12">温和 (5次/分·12s)</button>
+          <button class="menu_button egm-btn-sm" type="button" data-action="applySummaryRpmPreset" data-rpm="10" data-interval="5">宽松 (10次/分·5s)</button>
+          <button class="menu_button egm-btn-sm egm-btn-primary" type="button" data-action="save" data-kind="summary">保存接口设置</button>
+        </div>
+        <div class="eg-toggle-sub" style="margin-top:6px;">开启后对补缺、龙血 AI 转写、大事件整理及所有报错重试统一限速；若使用「复用酒馆预设」，正常聊天也会一并计入同分钟额度，防止触发封号。</div>
+      </div>`;
+      })() : ''}
       <div class="egm-result" data-api-result="${kind}" aria-live="polite"></div>
     </section>`;
 }
@@ -689,7 +727,7 @@ function panelHtml(state = {}) {
     const emptyShellCount = Number(inspector.emptyShellFloorCount) || 0;
     const timelineLabel = inspector.timeAnchor?.currentLabel ? ` · 时间轴：${escapeHtml(inspector.timeAnchor.currentLabel)}` : '';
     const chatLabel = inspector.chatId || state.chatName || (state.hasChat ? '当前聊天' : '未打开聊天');
-    const version = "v0.9.0-dev.11";
+    const version = "v0.9.0-dev.12";
     const snapRelCount = typeof actions?.getStatusSnapshot === 'function'
         ? (actions.getStatusSnapshot()?.relations?.length || 0)
         : 0;
@@ -948,6 +986,7 @@ function backfillTabHtml(state = {}) {
             </div>
             <div class="egm-skip-summary" data-state="skipSummary" data-role="skipSummary" style="margin-bottom:8px;font-size:12px;color:var(--egm-warn, #d98218);${skipSummary ? '' : 'display:none;'}" ${skipSummary ? '' : 'hidden'}>${escapeHtml(skipSummary ? `跳过提示：${skipSummary}` : '')}</div>
             <div class="eg-hint-text" data-wb="emptyShellBanner" ${emptyShellCount > 0 ? '' : 'hidden'} style="color:var(--hr-amber,#eab308);margin-top:6px;">⚠️ 检测到 ${emptyShellCount} 个楼层仅有时间/角色但缺少具体记忆（空壳记录），点击下方「智能补缺」即可自动补全。</div>
+            <div class="eg-hint-text" data-wb="rpmPolicyBadge" style="margin-bottom:8px;font-size:12px;opacity:.9;">${escapeHtml(formatRpmPolicyBadgeText(state.summaryApi))}</div>
             <div style="display:flex; gap: 12px; margin-bottom: 8px; flex-wrap: wrap;" role="radiogroup" aria-label="提取方式">
               <label><input type="radio" name="egm-mode" value="gap" ${mode === 'gap' ? 'checked' : ''}> 智能补缺（保留最近 <span data-state="recentWindow">${recentWindow}</span> 楼原文）</label>
               <label><input type="radio" name="egm-mode" value="book" ${mode === 'book' ? 'checked' : ''}> 仅世界书</label>
@@ -1280,6 +1319,16 @@ function draft(kind) {
         config.profileId = value('profileId');
         const prefix = value('customSystemPrefix').trim();
         if (prefix) config.customSystemPrefix = prefix;
+        const rpmRaw = section?.querySelector('[data-api-field="maxRpm"]')?.value;
+        const intervalRaw = section?.querySelector('[data-api-field="minIntervalSec"]')?.value;
+        const parsedRpm = (rpmRaw === undefined || rpmRaw === null || String(rpmRaw).trim() === '')
+            ? 2
+            : Number(rpmRaw);
+        const parsedInterval = (intervalRaw === undefined || intervalRaw === null || String(intervalRaw).trim() === '')
+            ? 20
+            : Number(intervalRaw);
+        config.maxRpm = Number.isFinite(parsedRpm) ? Math.max(0, Math.min(120, Math.round(parsedRpm))) : 2;
+        config.minIntervalSec = Number.isFinite(parsedInterval) ? Math.max(0, Math.min(300, Math.round(parsedInterval))) : 20;
     }
     if (config.mode === 'openai-compatible') {
         config.apiFormat = value('apiFormat') || 'auto';
@@ -3712,6 +3761,21 @@ async function handleClick(event) {
             await actions.stop();
         } else if (action === 'reindex') {
             await actions.reindex();
+        } else if (action === 'applySummaryRpmPreset') {
+            const section = root()?.querySelector('[data-api="summary"]');
+            const rpm = Math.max(0, Math.min(120, Math.round(Number(button.dataset.rpm) || 0)));
+            const interval = Math.max(0, Math.min(300, Math.round(Number(button.dataset.interval) || 0)));
+            const rpmInput = section?.querySelector('[data-api-field="maxRpm"]');
+            const intervalInput = section?.querySelector('[data-api-field="minIntervalSec"]');
+            if (rpmInput) rpmInput.value = String(rpm);
+            if (intervalInput) intervalInput.value = String(interval);
+            apiDirty.summary = true;
+            section?.querySelectorAll('[data-action="save"][data-kind="summary"]').forEach(btn => {
+                btn.disabled = false;
+            });
+            refreshMemoryPanel();
+            setNotice('已填入限速预设，请点击「保存接口设置」生效', 'muted');
+            return;
         } else if (action === 'save') {
             button.disabled = true;
             const prevLabel = button.textContent;
@@ -4729,6 +4793,19 @@ export function refreshMemoryPanel(options = {}) {
     if (prefixInput && document.activeElement !== prefixInput && !apiDirty.summary) {
         prefixInput.value = String(state.summaryApi?.customSystemPrefix || '');
     }
+    if (!apiDirty.summary) {
+        const { maxRpm, minIntervalSec } = resolveSummaryRpmConfig(state.summaryApi);
+        const maxRpmInput = panel.querySelector('[data-api="summary"] [data-api-field="maxRpm"]');
+        if (maxRpmInput && document.activeElement !== maxRpmInput) {
+            maxRpmInput.value = String(maxRpm);
+        }
+        const minIntervalInput = panel.querySelector('[data-api="summary"] [data-api-field="minIntervalSec"]');
+        if (minIntervalInput && document.activeElement !== minIntervalInput) {
+            minIntervalInput.value = String(minIntervalSec);
+        }
+    }
+    const rpmBadge = panel.querySelector('[data-wb="rpmPolicyBadge"]');
+    if (rpmBadge) rpmBadge.textContent = formatRpmPolicyBadgeText(state.summaryApi);
     for (const kind of ['summary', 'vector']) {
         const section = panel.querySelector(`[data-api="${kind}"]`);
         if (section) syncApiKeyStateUi(section, state.apiKeyState?.[kind]);
