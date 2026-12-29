@@ -31,6 +31,9 @@ import {
     floorStamp,
     floorStampMatches,
     NARRATIVE_STRIP_RE,
+    QUERY_NOISE_TAG_RE,
+    stripPostInjectedPlaceholders,
+    countEmptyFactShellFloors,
     previewBackfillFloor,
     formatBackfillSkipSummary,
     formatEmptySmartBackfillMessage,
@@ -801,6 +804,10 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
                 }
             }
 
+            const rawStorySource = rawChat ? String(rawChat?.[messageId]?.mes || '') : String(messageText || '');
+            const storyProseLen = stripPostInjectedPlaceholders(rawStorySource.replace(QUERY_NOISE_TAG_RE, '')).trim().length;
+            const isEmptyFactsShell = normalizedFacts.length === 0 && !rawChat?.[messageId]?.is_user && storyProseLen >= 120;
+
             const refused = await targetGraph.ingestEvent({
                 event: {
                     id: eventId,
@@ -813,7 +820,8 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
                     floorStamp: options.stamp ?? null,
                     userMsgPresent: cleanedUserPresent,
                     ...(typeof protagonistPresent === 'boolean' ? { protagonistPresent } : {}),
-                    ...(coveredPairFloors.length ? { coveredPairFloors } : {})
+                    ...(coveredPairFloors.length ? { coveredPairFloors } : {}),
+                    ...(isEmptyFactsShell ? { emptyFactsShell: true } : {})
                 },
                 facts: normalizedFacts,
                 epistemicGrants: cleanedGrants,
@@ -822,7 +830,9 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
             }, {
                 isFilteredCardTitle: (name) => isFilteredCardTitle(name) || looksLikeCardTitleLabel(name)
             });
-            if (rawChat) {
+            if (isEmptyFactsShell) {
+                log('空壳建图拦截（仅有时间/角色但 0 条事实），暂不标记已覆盖，可在智能补缺补全', eventId, '正文长度=', storyProseLen);
+            } else if (rawChat) {
                 for (const idx of coveredPairFloors) {
                     const m = rawChat[idx];
                     if (m) targetGraph.coveredFloors.set(idx, floorStamp(m));
@@ -2119,6 +2129,7 @@ async function startBackfill(mode = 'gap') {
                 }
                 for (const id of replace) staged.events.delete(id);
                 staged.rebuildDerivedIndexes();
+                const sourceMap = new Map(sources.map(s => [s.key, s]));
                 for (const item of decoded) {
                     for (const f of (item.facts || [])) {
                         if (preservedCoreIds.has(f.id) || preservedCoreByContent.has(`${item.event.id}::${String(f.content || '').trim()}`)) {
@@ -2135,7 +2146,17 @@ async function startBackfill(mode = 'gap') {
                             g => !isProtagonistOrUserIdentity(g?.npcId, protagonistProfile.userNames, staged)
                         );
                     }
-                    const usable = isBackfillItemUsable(item);
+                    const src = sourceMap.get(item.event?.id);
+                    const firstFloorIdx = Number.isInteger(src?.refs?.[0]?.[0]) ? src.refs[0][0] : null;
+                    const firstFloorMsg = (!src?.book && firstFloorIdx !== null && Array.isArray(rawChat)) ? rawChat[firstFloorIdx] : null;
+                    const srcMeta = src ? {
+                        book: Boolean(src?.book),
+                        isAiFloor: Boolean(firstFloorMsg && !firstFloorMsg.is_user),
+                        proseLength: firstFloorMsg
+                            ? stripPostInjectedPlaceholders(String(firstFloorMsg.mes || '').replace(QUERY_NOISE_TAG_RE, '')).trim().length
+                            : 0
+                    } : undefined;
+                    const usable = isBackfillItemUsable(item, srcMeta);
                     item.event.backfill.usable = usable;
                     if (usable && item.facts.length === 0 && !item.event.backfill.book) {
                         item.event.backfill.emptyConfirmed = true;
@@ -2538,7 +2559,7 @@ Rules:
 7. For any setting, split a plainly perceptible cue from its interpretation. On a fact, mark easy-to-miss cues with "subtle":true and set "requiresAbilities" to the exact established ability names needed to perceive or interpret it. Ordinary observations need no ability. Names are story-specific. Never invent a skill or grant everyone a detail just because they share a scene.
 8. For a subtle or skilled direct observation, include "noticedCue" on the grant: the concrete opportunity, access and attention during this scene. For INFERRED, list the IDs (or shortIds like "f1") of clues already known to that character in "basisFactIds". Keep uncertain interpretations as guesses in prose. Mere presence, profession, a narrator's statement or the correct answer itself cannot supply a premise. Grant testimony separately as what the listener heard.
 9. Optional "core":true on a fact ONLY for lasting relationship/attitude turning points (usually 0-1 per scene; never routine dialogue).
-10. If nothing graph-worthy happened, still emit the block with empty arrays.
+10. For any substantive story scene (dialogue, action, movement, discovery, interaction, or emotional beat), ALWAYS extract at least 1 concrete atomic fact in "facts" — NEVER emit only storyTime/present with an empty "facts":[] array on a real plot turn. An empty "facts":[] array is ONLY allowed for trivial OOC/system/1-line filler.
 11. Set "isSecret":true ONLY for deliberate secrets, private conspiracies, hidden items/disguises, or undisclosed private matters; ordinary dialogue, public actions, and visible scene changes must be "isSecret":false.
 12. "location" must strictly match the current place explicitly stated in the prose; if no scene change occurred, keep the current scene location and never use a distant place merely mentioned in dialogue.
 13. "protagonistPresent" (boolean): set to true ONLY when the protagonist is physically present and awake/conscious (or actively participating via real-time communication); for perspective-switches, off-screen/non-protagonist subplots, or when the protagonist is sleeping, unconscious, absent, or behind a closed door unable to hear, ALWAYS set "protagonistPresent":false. Even when "protagonistPresent":true, if a specific fact is an NPC's inner monologue, whispered behind the protagonist's back, or a covert action unseen by the protagonist, mark that fact with "protagonistKnown":false. When "protagonistPresent":false, do NOT write another scene's location into the protagonist's status.location (you may still record the protagonist's own state such as "熟睡中").`;
@@ -2845,6 +2866,7 @@ function buildInspectorState() {
         eventCount: graph.events.size,
         legacyVectorCount: graph.getLegacyUnboundVectors().length,
         coveredFloorCount: graph.coveredFloors.size,
+        emptyShellFloorCount: typeof countEmptyFactShellFloors === 'function' ? countEmptyFactShellFloors(graph, rawChat) : 0,
         pluginHiddenCount: pluginHidden,
         totalHiddenCount: totalHidden,
         autoHideCoveredFloors: Boolean(getSettings().autoHideCoveredFloors),
@@ -2911,7 +2933,7 @@ const wandActions = {
             inspector: hasChat ? Object.assign(buildInspectorState(), { skipSummary }) : {
                 chatId: '', activeSpeaker: '', npcs: [], archivedNpcs: [], archivedNpcCount: 0,
                 factCount: 0, eventCount: 0, legacyVectorCount: 0,
-                coveredFloorCount: 0, pluginHiddenCount: 0, totalHiddenCount: 0,
+                coveredFloorCount: 0, emptyShellFloorCount: 0, pluginHiddenCount: 0, totalHiddenCount: 0,
                 autoHideCoveredFloors: Boolean(s.autoHideCoveredFloors),
                 backendSyncStatus: 'idle', backendSyncBytes: 0, backendSyncError: '',
                 probeStatus: lastProbeStatus,
@@ -5036,6 +5058,7 @@ function renderStatusBar() {
         npcCount: snap ? snap.npcs.length : activeNpcEntries().length,
         factCount: graph.facts.size,
         coveredFloorCount: graph.coveredFloors.size,
+        emptyShellFloorCount: typeof countEmptyFactShellFloors === 'function' ? countEmptyFactShellFloors(graph, ctx?.chat) : 0,
         pluginHiddenCount: pluginHidden,
         backendSyncLabel: syncLabel
     };

@@ -58,8 +58,16 @@ export function summaryBook(ctx) {
     return (meta?.book || (meta?.ownerChatId ? '' : ctx.chatMetadata?.world_info) || '').trim();
 }
 
+export const SUBSTANTIVE_FLOOR_MIN_CHARS = 120;
+export const BACKFILL_SUBSTANTIVE_AI_FLOOR_MIN_CHARS = 200;
+
 export const NARRATIVE_STRIP_RE = /<(ta_graph_delta|ta_graph_retcon|graph_op|ta_npc_inner|tw_npc_inner|ta_inner|ta_plan|ta_resolve|thinking|think|thought|bbs_start|bbs_end|bbs_items|bbs_vars)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi;
 export const QUERY_NOISE_TAG_RE = /<(ta_graph_delta|ta_graph_retcon|graph_op|ta_npc_inner|tw_npc_inner|ta_inner|ta_plan|ta_resolve|thinking|think|thought|ta_status|ta_choices|ta_hub|ta_record|UpdateVariable|JSONPatch|bbs_start|bbs_end|bbs_items|bbs_vars)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)|\[第\d+楼历史隔离：[^\]]*\]|【本角色未注意到该段细节】|【未察觉细节】/gi;
+
+export function cleanStoryProseLength(msg) {
+    const raw = String(msg?.mes || '');
+    return stripPostInjectedPlaceholders(raw).replace(QUERY_NOISE_TAG_RE, '').trim().length;
+}
 
 export const DEFAULT_BACKFILL_STORY_FILTER = Object.freeze({
     includeTags: '',
@@ -1315,6 +1323,21 @@ export function estimateBatchTokens(batch, { overheadTokens = 900, perSourceOver
     return Math.ceil(total);
 }
 
+function eventHasRecordedFacts(ev, graph) {
+    if (!ev || !graph?.facts?.values) return false;
+    for (const f of graph.facts.values()) {
+        if (
+            f &&
+            !f.supersededBy &&
+            (f.eventId === ev.id ||
+                (Number.isInteger(ev.messageId) && ev.messageId >= 0 && f.messageId === ev.messageId))
+        ) {
+            return true;
+        }
+    }
+    return false;
+}
+
 function isSourceCoveredByExistingNonBackfill(s, graph, rawChat = null) {
     if (!Array.isArray(s?.refs) || !s.refs.length || !graph?.events || !graph?.coveredFloors) return false;
     return s.refs.every(ref => {
@@ -1336,13 +1359,37 @@ function isSourceCoveredByExistingNonBackfill(s, graph, rawChat = null) {
                 }
                 continue;
             }
-            if (ev.worldbookSeed) continue;
+            if (ev.worldbookSeed || ev.shujukuBaseline || ev.shujukuImport) continue;
+            if (ev.emptyFactsShell === true) continue;
             if (ev.messageId === floor || (Array.isArray(ev.coveredPairFloors) && ev.coveredPairFloors.includes(floor))) {
+                if (!eventHasRecordedFacts(ev, graph)) {
+                    const targetMsg = rawChat?.[ev.messageId] ?? rawChat?.[floor];
+                    if (targetMsg && !targetMsg.is_user && cleanStoryProseLength(targetMsg) >= SUBSTANTIVE_FLOOR_MIN_CHARS) {
+                        continue;
+                    }
+                }
                 return true;
             }
         }
         return false;
     });
+}
+
+export function countEmptyFactShellFloors(graph, rawChat = []) {
+    if (!graph?.events?.values) return 0;
+    const shellFloors = new Set();
+    for (const ev of graph.events.values()) {
+        if (!ev || ev.backfill || ev.worldbookSeed || ev.shujukuBaseline || ev.shujukuImport) continue;
+        if (!Number.isInteger(ev.messageId) || ev.messageId < 0) continue;
+        if (shellFloors.has(ev.messageId)) continue;
+        if (eventHasRecordedFacts(ev, graph)) continue;
+        const msg = rawChat?.[ev.messageId];
+        const isSubstantiveAi = Boolean(msg && !msg.is_user && cleanStoryProseLength(msg) >= SUBSTANTIVE_FLOOR_MIN_CHARS);
+        if (ev.emptyFactsShell === true || isSubstantiveAi) {
+            shellFloors.add(ev.messageId);
+        }
+    }
+    return shellFloors.size;
 }
 
 export function countSkippedCoveredSources(sources, graph, rawChat = null) {
@@ -1686,11 +1733,21 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime } = {}
     return decoded;
 }
 
-export function isBackfillItemUsable(item) {
+export function isBackfillItemUsable(item, source = null) {
     if (!item || typeof item !== 'object') return false;
     if (Array.isArray(item.facts) && item.facts.length > 0) return true;
     if (item.event?.backfill?.book) return false;
-    return Number(item.attemptedFacts || 0) === 0 && Number(item.skippedFacts || 0) === 0;
+    if (Number(item.attemptedFacts || 0) !== 0 || Number(item.skippedFacts || 0) !== 0) return false;
+    if (source && !source.book) {
+        const isAi = source.isAiFloor === true || Boolean(source.rawFloorMsg && !source.rawFloorMsg.is_user);
+        const proseLength = Number.isFinite(source.proseLength)
+            ? source.proseLength
+            : (source.rawFloorMsg ? cleanStoryProseLength(source.rawFloorMsg) : 0);
+        if (isAi && proseLength >= BACKFILL_SUBSTANTIVE_AI_FLOOR_MIN_CHARS) {
+            return false;
+        }
+    }
+    return true;
 }
 
 export function updateCoverage(graph, sources) {
