@@ -157,6 +157,7 @@ let generationEpoch = 0;
 let writeQueue = Promise.resolve();
 let backfillJob = null;
 let lastBackfillDiagnostics = null;
+let lastMissingSummaryBookName = '';
 let memoryProgress = '可开始或继续当前聊天的回填';
 let lastProbeStatus = 'idle';
 let lastOverflowGuardInfo = null;
@@ -1739,7 +1740,11 @@ async function startBackfill(mode = 'gap') {
         if (!active() || summaryBook(live) !== bookName) throw Error('聊天或总结书已切换');
         const book = bookName ? await live.loadWorldInfo(bookName) : null;
         if (job.stop) throw abortErr();
-        if (bookName && !book) throw Error('无法读取当前聊天的总结书，请导入并绑定原总结世界书后重试');
+        if (bookName && !book) {
+            lastMissingSummaryBookName = bookName;
+            updateStatus();
+            throw Error('无法读取当前聊天的总结书，请导入并绑定原总结世界书后重试；若已主动删除旧大总结世界书，请在「提取与整理」点击「🔓 解绑已删除的总结书」保留旧记忆并恢复按楼层补缺');
+        }
         if (!active() || summaryBook(getContext()) !== bookName) throw Error('聊天或总结书已切换');
         const s = getSettings();
         const tailReserve = onlyBook ? 0 : (s.recentWindowSize !== undefined ? Number(s.recentWindowSize) : 16);
@@ -1765,7 +1770,7 @@ async function startBackfill(mode = 'gap') {
                     continue;
                 }
                 const bookLabel = typeof originalBook === 'string' ? '《' + originalBook + '》' : '';
-                throw Error('无法核对已有总结记忆的来源，已保留旧记忆。请导入并绑定原总结世界书' + bookLabel + '，确认总结条目与楼层仍匹配后重试');
+                throw Error('无法核对已有总结记忆的来源，已保留旧记忆。请导入并绑定原总结世界书' + bookLabel + '，确认总结条目与楼层仍匹配后重试；若已主动删除该世界书，请在「提取与整理」点击「🔓 解绑已删除的总结书（保留旧记忆并恢复补缺）」后再重试');
             }
         }
         lastBackfillDiagnostics = diagnostics;
@@ -2853,10 +2858,28 @@ function getSceneParticipation(rawChat) {
 }
 
 function buildInspectorState() {
-    const rawChat = getContext()?.chat;
+    const ctx = getContext();
+    const rawChat = ctx?.chat;
     const { pluginHidden, totalHidden } = countGhostHiddenFloors(rawChat);
     const activeNpcs = activeNpcEntries();
     const archivedNpcs = archivedNpcEntries();
+    const boundBook = summaryBook(ctx);
+    const savedBookNamesSet = new Set();
+    const savedBookEventsList = [];
+    for (const ev of graph.events.values()) {
+        const b = ev?.backfill?.book;
+        if (b) {
+            savedBookNamesSet.add(b);
+            savedBookEventsList.push(ev);
+        }
+    }
+    const savedBookNames = [...savedBookNamesSet];
+    const orphanedSummaryBooks = savedBookNames.filter(b => b !== boundBook);
+    if (lastMissingSummaryBookName && lastMissingSummaryBookName === boundBook && !orphanedSummaryBooks.includes(lastMissingSummaryBookName)) {
+        orphanedSummaryBooks.push(lastMissingSummaryBookName);
+    }
+    const orphanedBookSet = new Set(orphanedSummaryBooks);
+    const orphanedSummaryEventCount = savedBookEventsList.filter(ev => orphanedBookSet.has(ev.backfill.book)).length;
     
     let protagonistInfo = null;
     if (graph) {
@@ -2894,7 +2917,10 @@ function buildInspectorState() {
         backendSyncError,
         probeStatus: lastProbeStatus,
         overflowGuard: lastOverflowGuardInfo ? { ...lastOverflowGuardInfo } : null,
-        timeAnchor: graph.timeAnchor ? { ...graph.timeAnchor } : null
+        timeAnchor: graph.timeAnchor ? { ...graph.timeAnchor } : null,
+        orphanedSummaryBooks,
+        orphanedSummaryEventCount,
+        hasOrphanedSummaryBook: orphanedSummaryBooks.length > 0
     };
 }
 
@@ -2957,6 +2983,9 @@ const wandActions = {
                 backendSyncStatus: 'idle', backendSyncBytes: 0, backendSyncError: '',
                 probeStatus: lastProbeStatus,
                 overflowGuard: null,
+                orphanedSummaryBooks: [],
+                orphanedSummaryEventCount: 0,
+                hasOrphanedSummaryBook: false,
                 skipSummary
             }
         };
@@ -4573,6 +4602,65 @@ const wandActions = {
         updateStatus();
         return res;
     },
+    async detachOrphanedSummaryBook() {
+        if (backfillJob) throw Error('回填期间不能解绑总结书');
+        const chatId = currentChatId();
+        if (!chatId || chatId !== activeGraphChatId) throw Error('请先打开聊天');
+        const res = await enqueueGraphWrite(chatId, async () => {
+            const ctx = getContext();
+            let detachedEvents = 0;
+            const preservedFloorSet = new Set();
+            let clearedBrokenBinding = false;
+            for (const ev of graph.events.values()) {
+                if (!ev?.backfill?.book) continue;
+                const oldBook = String(ev.backfill.book || '').trim();
+                const floorSet = new Set(
+                    Array.isArray(ev.coveredPairFloors)
+                        ? ev.coveredPairFloors.filter(f => Number.isInteger(f) && f >= 0)
+                        : []
+                );
+                const refs = Array.isArray(ev.backfill.refs) ? ev.backfill.refs : [];
+                for (const ref of refs) {
+                    if (!Array.isArray(ref)) continue;
+                    const [floor, rawStamp] = ref;
+                    if (!Number.isInteger(floor) || floor < 0) continue;
+                    floorSet.add(floor);
+                    const stamp = rawStamp || (ctx?.chat?.[floor] ? floorStamp(ctx.chat[floor]) : '');
+                    if (stamp) {
+                        graph.coveredFloors.set(floor, stamp);
+                        preservedFloorSet.add(floor);
+                    }
+                }
+                if (floorSet.size > 0) {
+                    ev.coveredPairFloors = [...floorSet].sort((a, b) => a - b);
+                }
+                ev.detachedFromBook = oldBook;
+                delete ev.backfill;
+                detachedEvents++;
+            }
+            const boundBook = summaryBook(ctx);
+            if (boundBook && typeof ctx?.loadWorldInfo === 'function') {
+                const loaded = await ctx.loadWorldInfo(boundBook).catch(() => null);
+                if (!loaded && ctx?.chatMetadata && typeof ctx.chatMetadata === 'object') {
+                    ctx.chatMetadata.world_info = '';
+                    await ctx.saveMetadata?.();
+                    clearedBrokenBinding = true;
+                }
+            }
+            lastMissingSummaryBookName = '';
+            await persistCurrentGraph(chatId);
+            return {
+                ok: true,
+                detachedEvents,
+                preservedFloors: preservedFloorSet.size,
+                clearedBrokenBinding
+            };
+        });
+        if (!res) throw Error('当前聊天已切换，解绑已取消');
+        renderStatusBar();
+        updateStatus();
+        return res;
+    },
     async clearGraph() {
         if (backfillJob) throw Error('回填期间不能清空图谱');
         const chatId = currentChatId();
@@ -5216,6 +5304,7 @@ jQuery(async () => {
                 backendSyncBytes = 0;
                 backendSyncError = '';
                 lastProbeStatus = 'idle';
+                lastMissingSummaryBookName = '';
                 floorSwipeMap.clear();
                 lastChatFloorStamps = [];
                 setMemoryProgress('可开始或继续当前聊天的回填');

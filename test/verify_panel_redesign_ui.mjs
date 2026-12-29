@@ -889,7 +889,7 @@ function parseHtmlFragment(html) {
 // 5. v0.9.0-dev.6 修复回归：防刷新冲毁输入框 + 主角 __USER__ 统一 + 失败明确提示
 // ===========================================================================
 {
-    assert.match(memoryPanelJs, /const version = "v0\.9\.0-dev\.12";/, 'memory_panel.js 顶栏版本号应更新为 v0.9.0-dev.12');
+    assert.match(memoryPanelJs, /const version = "v0\.9\.0-dev\.13";/, 'memory_panel.js 顶栏版本号应更新为 v0.9.0-dev.13');
 
     // 5a. status_bar.js 主角卡片使用 __USER__，编辑态下外部 update() 不破坏输入框，保存失败显示明确错误提示
     const sheld = new MiniElement('div', { id: 'sheld' });
@@ -1694,6 +1694,110 @@ function parseHtmlFragment(html) {
     assert.ok(badge.textContent.includes('已关闭'), '0/0 时 rpmPolicyBadge 应显示已关闭');
 
     console.log('[PASS] 10. v0.9.0-dev.12 防封限速（RPM / 最小间隔）表单、快捷档与状态提示回归');
+}
+
+// ===========================================================================
+// 11. v0.9.0-dev.13 孤儿总结世界书提醒横幅展示、动态刷新与一键解绑回归
+// ===========================================================================
+{
+    const vmSrc = memoryPanelJs
+        .replace(/^import[\s\S]*?;\r?\n/gm, '')
+        .replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)/g, '');
+    const menu = new MiniElement('div', { id: 'extensionsMenu' });
+    const fakeDoc = {
+        activeElement: null,
+        documentElement: new MiniElement('html'),
+        body: new MiniElement('body'),
+        getElementById: id => (id === 'extensionsMenu' ? menu : menu.querySelector(`#${id}`)),
+        querySelector: sel => (sel === '#extensionsMenu' ? menu : null),
+        createElement: tag => new MiniElement(tag)
+    };
+    const storageMap = new Map();
+    let lastPopup = null;
+    class MockPopup {
+        constructor(html, _type, _input, opts = {}) {
+            this.dlg = new MiniElement('div');
+            this.dlg.innerHTML = html;
+            this.opts = opts;
+            lastPopup = this;
+        }
+        show() { this.opts.onOpen?.(); }
+        complete() { this.opts.onClose?.(); }
+        completeCancelled() { this.opts.onClose?.(); }
+    }
+    const sandbox = {
+        Popup: MockPopup,
+        POPUP_TYPE: { DISPLAY: 1 },
+        HARO_CLOSED_DATA_URL,
+        HARO_OPEN_DATA_URL,
+        document: fakeDoc,
+        localStorage: {
+            getItem: k => (storageMap.has(k) ? storageMap.get(k) : null),
+            setItem: (k, v) => { storageMap.set(k, String(v)); }
+        },
+        console, URL, Map, Set, JSON, Math, Number, Array, String, Boolean, Promise, RegExp, Object, Error, Blob,
+        setTimeout: () => 0,
+        clearTimeout: () => {}
+    };
+    vm.createContext(sandbox);
+    vm.runInContext(vmSrc, sandbox, { filename: 'memory_panel.js' });
+
+    const state = {
+        hasChat: true,
+        running: false,
+        mode: 'gap',
+        progress: '就绪',
+        profiles: [],
+        summaryApi: { mode: 'tavern' },
+        vectorApi: { mode: 'disabled' },
+        settings: { recentWindowSize: 16, topK: 8, maxPromptChars: 3200, showHaroFab: true, statusBarEnabled: true },
+        inspector: {
+            chatId: 'dev13-orphaned-book-ui',
+            factCount: 2,
+            coveredFloorCount: 2,
+            pluginHiddenCount: 0,
+            emptyShellFloorCount: 0,
+            hasOrphanedSummaryBook: true,
+            orphanedSummaryBooks: ['旧大总结书'],
+            orphanedSummaryEventCount: 3,
+            npcs: [],
+            archivedNpcs: []
+        }
+    };
+    let detachCalls = 0;
+    const actions = {
+        getState: () => state,
+        inspectAllFacts: () => ({ items: [] }),
+        inspectProtagonist: () => ({ items: [] }),
+        inspectNpc: () => ({ items: [], npc: null }),
+        listNarratorCandidates: () => [],
+        getStatusSnapshot: () => ({ storyTime: '', location: '', protagonist: null, npcs: [], presentNpcIds: [], relations: [] }),
+        detachOrphanedSummaryBook: async () => {
+            detachCalls++;
+            state.inspector.hasOrphanedSummaryBook = false;
+            state.inspector.orphanedSummaryBooks = [];
+            state.inspector.orphanedSummaryEventCount = 0;
+            return { ok: true, detachedEvents: 3, preservedFloors: 2, clearedBrokenBinding: true };
+        }
+    };
+
+    sandbox.mountMemoryWand(actions);
+    sandbox.openMemoryCenter();
+    const panel = lastPopup.dlg.querySelector('#eg-memory-panel');
+    assert.ok(panel, '应挂载记忆中心面板');
+
+    const banner = panel.querySelector('[data-wb="orphanedBookBanner"]');
+    assert.ok(banner, '提取与整理页签应渲染 [data-wb="orphanedBookBanner"]');
+    assert.equal(banner.hidden, false, 'hasOrphanedSummaryBook = true 时 [data-wb="orphanedBookBanner"] 应可见');
+    assert.ok(banner.textContent.includes('《旧大总结书》') && banner.textContent.includes('3 条总结记录'), '横幅应展示旧书名与条数');
+
+    const detachBtn = banner.querySelector('[data-action="detachOrphanedSummaryBook"]');
+    assert.ok(detachBtn, '横幅内应包含 detachOrphanedSummaryBook 按钮');
+    await detachBtn.click();
+    assert.equal(detachCalls, 1, '点击按钮应触发 actions.detachOrphanedSummaryBook()');
+    assert.equal(banner.hidden, true, '解绑后 refreshMemoryPanel 应隐藏 [data-wb="orphanedBookBanner"]');
+
+    console.log('[PASS] 11. v0.9.0-dev.13 孤儿总结世界书提醒横幅展示、动态刷新与一键解绑回归');
 }
 
 console.log('=== Stage B 前端与验收全部测试通过 🚀 ===');

@@ -370,6 +370,171 @@ assert.equal(summary, '1 楼未命中正文包含规则、1 楼排除后为空',
     const bookEmpty = await runSmartBackfill({ chat: chat10, mode: 'book' });
     assert.equal(bookEmpty.calls.length, 0);
     assert.equal(bookEmpty.panelProgress, '当前聊天没有绑定大总结世界书，可选择世界书优先补缺');
+
+    // 3e. v0.9.0-dev.13 孤儿总结世界书一键无损解绑 & 恢复按楼层补缺端到端回归
+    for (const testCase of [
+        { name: 'unbound_empty_world_info', worldInfo: '', expectClearedBinding: false },
+        { name: 'dangling_deleted_world_info', worldInfo: 'Original', expectClearedBinding: true },
+    ]) {
+        const chat20 = Array.from({ length: 20 }, (_, i) => ({
+            is_user: i % 2 === 1,
+            name: i % 2 === 1 ? '访客' : '林岚',
+            mes: `第${i}楼：林岚检查了编号D${i}的档案。`,
+        }));
+        const calls = [];
+        let wandActionsRef = null;
+        let saveMetadataCalls = 0;
+        const settings = {
+            'st-epistemic-graph-rag': {
+                enabled: true,
+                recentWindowSize: 16,
+                backfillBatchTokens: 0,
+                includeTags: '',
+                autoHideCoveredFloors: false,
+                skipRefusedSources: false,
+                summaryApi: { mode: 'tavern' },
+            },
+        };
+        const context = {
+            chatId: `bf-orphan-${testCase.name}`,
+            name2: '林岚',
+            characters: [{ name: '林岚' }],
+            chat: chat20,
+            chatMetadata: testCase.worldInfo ? { world_info: testCase.worldInfo } : {},
+            loadWorldInfo: async () => null,
+            saveMetadata: async () => { saveMetadataCalls++; },
+            saveChat: async () => {},
+        };
+        const graphInstance = new LongTermEpistemicGraph(new EmbeddingService({ enableRemoteVector: false }));
+        let readyPromise;
+        function jquery(arg) {
+            if (typeof arg === 'function') {
+                readyPromise = Promise.resolve().then(arg);
+                return;
+            }
+            return {
+                length: 0,
+                on() { return this; },
+                val() { return this; },
+                text() { return this; },
+                prop() { return false; },
+                attr() { return this; },
+                insertAdjacentHTML() {},
+            };
+        }
+        const sandbox = {
+            ...backfill,
+            ...ghostHide,
+            ...backendSync,
+            ...providerApi,
+            ...worldbookSeed,
+            generateSummary: async (_cfg, opts) => {
+                calls.push(opts);
+                const matches = [...opts.prompt.matchAll(/\[?SOURCE (\d+)\]?\n([\s\S]*?)(?=\n\n\[?SOURCE \d+\]?\n|$)/g)];
+                return JSON.stringify({
+                    items: matches.map((m) => {
+                        const idx = Number(m[1]);
+                        const line = m[2].trim();
+                        const floor = line.match(/第(\d+)楼/)?.[1] || String(idx);
+                        return {
+                            source: idx,
+                            storyTime: `第1天·第${floor}楼`,
+                            facts: [{ id: `new_f_${floor}`, content: `林岚在第${floor}楼检查了档案。`, quote: line.slice(0, 24) }],
+                            participants: ['林岚'],
+                            grants: [{ npcId: '林岚', factId: `new_f_${floor}`, sourceType: 'ACTOR', quote: line.slice(0, 24) }],
+                        };
+                    }),
+                });
+            },
+            mountMemoryWand: (actions) => { wandActionsRef = actions; return true; },
+            refreshMemoryPanel: () => {},
+            openMemoryCenter: () => true,
+            toggleMemoryCenter: () => true,
+            isMemoryCenterOpen: () => false,
+            createHaroFab: () => ({ mount: () => true, unmount: () => {}, setVisible: () => {}, sync: () => {} }),
+            ensureDisplayHideRegex: () => false,
+            importGraphJson: async () => ({}),
+            exportGraphJson: () => '{}',
+            console, URL, Map, Set, JSON, Math, Number, Array, String, Boolean, Promise, RegExp, Object, Error,
+            setTimeout: () => 0,
+            clearTimeout: () => {},
+            toastr: undefined,
+            document: { getElementById: () => null, querySelector: () => null },
+            jQuery: jquery,
+            extension_settings: settings,
+            eventSource: { on: () => {} },
+            event_types: { CHAT_CHANGED: 'chat_changed' },
+            extension_prompt_types: { IN_CHAT: 1 },
+            setExtensionPrompt: () => {},
+            saveSettings: async () => {},
+            saveSettingsDebounced: () => {},
+            getContext: () => context,
+            GraphStorage: class {
+                async loadGraph() { return null; }
+                async saveGraph() {}
+                async saveGraphWithUid() {}
+                async loadGraphByMeta() { return null; }
+                async deleteGraph() {}
+            },
+            EmbeddingService,
+            LongTermEpistemicGraph: class extends LongTermEpistemicGraph {
+                constructor() { return graphInstance; }
+            },
+        };
+        vm.createContext(sandbox);
+        vm.runInContext(vmSource, sandbox);
+        await readyPromise;
+
+        const oldId = 'eg-backfill:["book","Original","old",0]:0';
+        const oldRefs = [[0, backfill.floorStamp(chat20[0])], [1, backfill.floorStamp(chat20[1])]];
+        await graphInstance.ingestEvent({
+            event: {
+                id: oldId,
+                messageId: 1,
+                participants: ['林岚'],
+                backfill: { book: 'Original', refs: oldRefs, stamp: 'old-book-stamp', usable: true },
+            },
+            facts: [{ id: 'remembered-old-fact', content: '旧总结记录：林岚在走廊找到了铜钥匙。', entities: ['林岚'] }],
+            epistemicGrants: [{ npcId: '林岚', factId: 'remembered-old-fact', sourceType: 'ACTOR' }],
+        });
+
+        // 1. 未点解绑前，直接跑智能补缺应按保护规则报错并保留旧记忆
+        await assert.rejects(sandbox.startBackfill('gap'), /原总结世界书/);
+        assert.equal(calls.length, 0, `${testCase.name}: 解绑前不应调用模型`);
+        assert.ok(graphInstance.facts.has('remembered-old-fact'), `${testCase.name}: 报错后旧记忆必须保留`);
+        assert.equal(
+            wandActionsRef.getState().inspector.hasOrphanedSummaryBook,
+            true,
+            `${testCase.name}: 应检测到孤儿总结世界书`
+        );
+
+        // 2. 点击一键解绑后，旧记忆与 coveredFloors 完整保留，失效绑定被清理，hasOrphanedSummaryBook 归零
+        const detachRes = await wandActionsRef.detachOrphanedSummaryBook();
+        assert.equal(detachRes.ok, true);
+        assert.equal(detachRes.detachedEvents, 1);
+        assert.equal(detachRes.preservedFloors, 2);
+        assert.equal(detachRes.clearedBrokenBinding, testCase.expectClearedBinding);
+        if (testCase.expectClearedBinding) {
+            assert.equal(context.chatMetadata.world_info, '', '失效的 world_info 绑定应被清空');
+            assert.ok(saveMetadataCalls >= 1, '应调用 saveMetadata 持久化清空后的绑定');
+        }
+        assert.ok(graphInstance.facts.has('remembered-old-fact'), `${testCase.name}: 解绑后旧记忆 100% 保留`);
+        assert.ok(graphInstance.coveredFloors.has(0) && graphInstance.coveredFloors.has(1), `${testCase.name}: coveredFloors 应保留 F0..F1`);
+        const detachedEv = graphInstance.events.get(oldId);
+        assert.equal(detachedEv.backfill, undefined, '解绑后应移除 event.backfill');
+        assert.equal(detachedEv.detachedFromBook, 'Original', '解绑后应记录 detachedFromBook');
+        assert.deepEqual([...detachedEv.coveredPairFloors], [0, 1], '解绑后应写入升序 coveredPairFloors');
+        assert.equal(wandActionsRef.getState().inspector.hasOrphanedSummaryBook, false, '解绑后 hasOrphanedSummaryBook 应为 false');
+
+        // 3. 紧接着跑智能补缺顺利成功，且仅提取未覆盖的 F2..F3，不重复提取 F0..F1
+        await sandbox.startBackfill('gap');
+        assert.equal(calls.length, 1, `${testCase.name}: 应仅发起 1 批补缺请求`);
+        const promptText = calls[0].prompt;
+        assert.ok(!promptText.includes('编号D0') && !promptText.includes('编号D1'), `${testCase.name}: 不应重复提取已覆盖的 F0..F1`);
+        assert.ok(promptText.includes('编号D2') && promptText.includes('编号D3'), `${testCase.name}: 应提取未覆盖的 F2..F3`);
+        assert.ok(graphInstance.facts.has('remembered-old-fact'), `${testCase.name}: 补缺完成后旧记忆仍保留`);
+        assert.ok(graphInstance.facts.size >= 3, `${testCase.name}: 应包含旧记忆与新补缺的 F2/F3 记忆`);
+    }
 }
 
 console.log('[PASS] verify_memory_panel_backfill: 4 persisted fields, preview raw/text/reason, skip diagnostics, empty smart-backfill reason, and panel contracts');
