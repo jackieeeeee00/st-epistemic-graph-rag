@@ -725,9 +725,13 @@ function panelHtml(state = {}) {
     const coveredFloorCount = Number(inspector.coveredFloorCount) || 0;
     const pluginHiddenCount = Number(inspector.pluginHiddenCount) || 0;
     const emptyShellCount = Number(inspector.emptyShellFloorCount) || 0;
+    const hasOrphanedBook = Boolean(inspector.hasOrphanedSummaryBook);
+    const orphanedBooks = Array.isArray(inspector.orphanedSummaryBooks) ? inspector.orphanedSummaryBooks : [];
+    const orphanedBookCount = Number(inspector.orphanedSummaryEventCount) || 0;
+    const orphanedBooksLabel = orphanedBooks.length ? `《${orphanedBooks.join('、')}》` : '';
     const timelineLabel = inspector.timeAnchor?.currentLabel ? ` · 时间轴：${escapeHtml(inspector.timeAnchor.currentLabel)}` : '';
     const chatLabel = inspector.chatId || state.chatName || (state.hasChat ? '当前聊天' : '未打开聊天');
-    const version = "v0.9.0-dev.12";
+    const version = "v0.9.0-dev.13";
     const snapRelCount = typeof actions?.getStatusSnapshot === 'function'
         ? (actions.getStatusSnapshot()?.relations?.length || 0)
         : 0;
@@ -939,6 +943,10 @@ function backfillTabHtml(state = {}) {
     const coveredFloorCount = Number(inspector.coveredFloorCount) || 0;
     const pluginHiddenCount = Number(inspector.pluginHiddenCount) || 0;
     const emptyShellCount = Number(inspector.emptyShellFloorCount) || 0;
+    const hasOrphanedBook = Boolean(inspector.hasOrphanedSummaryBook);
+    const orphanedBooks = Array.isArray(inspector.orphanedSummaryBooks) ? inspector.orphanedSummaryBooks : [];
+    const orphanedBookCount = Number(inspector.orphanedSummaryEventCount) || 0;
+    const orphanedBooksLabel = orphanedBooks.length ? `《${orphanedBooks.join('、')}》` : '';
     const skipSummary = state.skipSummary || inspector.skipSummary || '';
     const inlineConsolidateOn = s.inlineConsolidateEnabled !== false;
     const autoHideOn = s.autoHideCoveredFloors !== false;
@@ -986,6 +994,10 @@ function backfillTabHtml(state = {}) {
             </div>
             <div class="egm-skip-summary" data-state="skipSummary" data-role="skipSummary" style="margin-bottom:8px;font-size:12px;color:var(--egm-warn, #d98218);${skipSummary ? '' : 'display:none;'}" ${skipSummary ? '' : 'hidden'}>${escapeHtml(skipSummary ? `跳过提示：${skipSummary}` : '')}</div>
             <div class="eg-hint-text" data-wb="emptyShellBanner" ${emptyShellCount > 0 ? '' : 'hidden'} style="color:var(--hr-amber,#eab308);margin-top:6px;">⚠️ 检测到 ${emptyShellCount} 个楼层仅有时间/角色但缺少具体记忆（空壳记录），点击下方「智能补缺」即可自动补全。</div>
+            <div class="eg-hint-text" data-wb="orphanedBookBanner" ${hasOrphanedBook ? '' : 'hidden'} style="color:var(--hr-amber,#eab308);margin-top:6px;margin-bottom:8px;">
+              <div data-wb="orphanedBookText" style="margin-bottom:6px;">⚠️ 检测到原大总结世界书${escapeHtml(orphanedBooksLabel)}已删除或解绑（图谱仍保留 ${orphanedBookCount} 条总结记录）。若你已主动删除旧大总结书，点下方按钮即可保留全部已有记忆并恢复按楼层补缺：</div>
+              <button type="button" class="eg-btn eg-btn-accent eg-btn-sm" data-action="detachOrphanedSummaryBook">🔓 解绑已删除的总结书（保留旧记忆并恢复补缺）</button>
+            </div>
             <div class="eg-hint-text" data-wb="rpmPolicyBadge" style="margin-bottom:8px;font-size:12px;opacity:.9;">${escapeHtml(formatRpmPolicyBadgeText(state.summaryApi))}</div>
             <div style="display:flex; gap: 12px; margin-bottom: 8px; flex-wrap: wrap;" role="radiogroup" aria-label="提取方式">
               <label><input type="radio" name="egm-mode" value="gap" ${mode === 'gap' ? 'checked' : ''}> 智能补缺（保留最近 <span data-state="recentWindow">${recentWindow}</span> 楼原文）</label>
@@ -3755,6 +3767,15 @@ async function handleClick(event) {
             setNotice('请先保存自定义接口设置再运行', 'error', 0);
             return;
         }
+        if (action === 'detachOrphanedSummaryBook') {
+            if (typeof actions?.detachOrphanedSummaryBook !== 'function') {
+                throw new Error('当前版本暂不支持解绑已删除的总结书');
+            }
+            const res = await actions.detachOrphanedSummaryBook();
+            setNotice(`✓ 已解绑旧总结世界书（保留 ${res?.detachedEvents || 0} 条总结记录与 ${res?.preservedFloors || 0} 层覆盖记录），现在可以正常点「智能补缺」补漏楼层了！`, 'ok');
+            refreshMemoryPanel({ force: true });
+            return;
+        }
         if (action === 'start') {
             await actions.start(root().querySelector('[name="egm-mode"]:checked')?.value || 'gap');
         } else if (action === 'stop') {
@@ -4659,6 +4680,10 @@ export function refreshMemoryPanel(options = {}) {
     const coveredFloorCount = Number(inspector.coveredFloorCount) || 0;
     const pluginHiddenCount = Number(inspector.pluginHiddenCount) || 0;
     const emptyShellCount = Number(inspector.emptyShellFloorCount) || 0;
+    const hasOrphanedBook = Boolean(inspector.hasOrphanedSummaryBook);
+    const orphanedBooks = Array.isArray(inspector.orphanedSummaryBooks) ? inspector.orphanedSummaryBooks : [];
+    const orphanedBookCount = Number(inspector.orphanedSummaryEventCount) || 0;
+    const orphanedBooksLabel = orphanedBooks.length ? `《${orphanedBooks.join('、')}》` : '';
     const chatLabel = inspector.chatId || state.chatName || (state.hasChat ? '当前聊天' : '未打开聊天');
 
     const chatNode = panel.querySelector('[data-state="chat"]');
@@ -4675,6 +4700,18 @@ export function refreshMemoryPanel(options = {}) {
     if (emptyShellBanner) {
         emptyShellBanner.hidden = emptyShellCount <= 0;
         emptyShellBanner.textContent = `⚠️ 检测到 ${emptyShellCount} 个楼层仅有时间/角色但缺少具体记忆（空壳记录），点击下方「智能补缺」即可自动补全。`;
+    }
+    const orphanedBanner = panel.querySelector('[data-wb="orphanedBookBanner"]');
+    if (orphanedBanner) {
+        const hasOrphaned = Boolean(inspector.hasOrphanedSummaryBook);
+        const orphanedBooks = Array.isArray(inspector.orphanedSummaryBooks) ? inspector.orphanedSummaryBooks : [];
+        const evCount = Number(inspector.orphanedSummaryEventCount) || 0;
+        const booksLabel = orphanedBooks.length ? `《${orphanedBooks.join('、')}》` : '';
+        orphanedBanner.hidden = !hasOrphaned;
+        const textNode = orphanedBanner.querySelector('[data-wb="orphanedBookText"]');
+        if (textNode) {
+            textNode.textContent = `⚠️ 检测到原大总结世界书${booksLabel}已删除或解绑（图谱仍保留 ${evCount} 条总结记录）。若你已主动删除旧大总结书，点下方按钮即可保留全部已有记忆并恢复按楼层补缺：`;
+        }
     }
     const backendSyncNode = panel.querySelector('[data-state="backendSync"]');
     if (backendSyncNode) backendSyncNode.textContent = `酒馆后端同步状态：${formatBackendSyncText(inspector)}`;
