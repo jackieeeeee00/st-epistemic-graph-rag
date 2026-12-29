@@ -312,6 +312,7 @@ function remapEventRecord(ev, remapFn) {
             : (ev.protagonistPresent === null ? { protagonistPresent: null } : {})),
         narratorBackground: Boolean(ev.narratorBackground || ev.__narratorBackground),
         ...(ev.shujukuBaseline ? { shujukuBaseline: true } : {}),
+        ...(typeof ev.acuAiKey === 'string' && ev.acuAiKey ? { acuAiKey: ev.acuAiKey } : {}),
         ...(Array.isArray(ev.participants) ? { participants: remapRefArray(ev.participants, remapFn) } : {}),
         ...(Array.isArray(ev.earlierParticipants) ? { earlierParticipants: remapRefArray(ev.earlierParticipants, remapFn) } : {}),
         ...(Array.isArray(ev.userMsgPresent) ? { userMsgPresent: remapRefArray(ev.userMsgPresent, remapFn) } : {}),
@@ -645,7 +646,7 @@ export function formatChronologicalLabel(fact, edge, currentStoryTime = '', curr
     const learnedAt = Number.isInteger(edge?.learnedAtMsg) ? edge.learnedAtMsg : null;
     const isEp = Boolean(fact?.isEpisode && Array.isArray(fact.floorRange) && fact.floorRange.length >= 2);
     const floorLabel = isEp
-        ? `第${fact.floorRange[0]}~${fact.floorRange[1]}楼`
+        ? ((fact.floorRange[0] < 0 && fact.floorRange[1] < 0) ? '前情纪要' : `第${fact.floorRange[0]}~${fact.floorRange[1]}楼`)
         : (msgId === -1 ? '开局设定' : msgId !== null ? `第${msgId}楼` : '');
     const rawTs = (isEp && typeof fact?.timeRangeLabel === 'string' && fact.timeRangeLabel.trim())
         ? fact.timeRangeLabel.trim()
@@ -2104,9 +2105,12 @@ export class LongTermEpistemicGraph {
         }
 
         const isShujukuBaseline = Boolean(restEvent.shujukuBaseline);
+        const acuAiKey = (typeof restEvent.acuAiKey === 'string' && restEvent.acuAiKey.trim()) ? restEvent.acuAiKey.trim() : '';
+        const isAcuAi = Boolean(acuAiKey);
         const eventRecord = {
             ...restEvent,
             ...(isShujukuBaseline ? { shujukuBaseline: true } : {}),
+            ...(isAcuAi ? { acuAiKey } : {}),
             participants: expandedParticipants,
             earlierParticipants: expandedEarlier,
             floorStamp: restEvent.floorStamp ?? null,
@@ -2120,10 +2124,13 @@ export class LongTermEpistemicGraph {
         if (!isShujukuBaseline) {
             delete eventRecord.shujukuBaseline;
         }
+        if (!isAcuAi) {
+            delete eventRecord.acuAiKey;
+        }
 
         // 入库清洗与防模型全量复读剪枝
         if (rawStatusInput || rawRelationInput) {
-            const isBaselineOrBaibaiSeed = Boolean(isShujukuBaseline || eventRecord.baibaiImport?.seed === true);
+            const isBaselineOrBaibaiSeed = Boolean(isShujukuBaseline || isAcuAi || eventRecord.baibaiImport?.seed === true);
             const msgId = Number.isFinite(Number(eventRecord.messageId)) ? Number(eventRecord.messageId) : 0;
             const priorSnap = isBaselineOrBaibaiSeed ? null : this.getEffectiveStatusSnapshot({ upToFloor: msgId - 1 });
             const priorStatusByNpc = new Map();
@@ -2237,7 +2244,7 @@ export class LongTermEpistemicGraph {
 
         this.events.set(eventRecord.id, eventRecord);
         if (typeof eventRecord.messageId === 'number' && Array.isArray(eventRecord.participants)) {
-            if (!eventRecord.backfill && !eventRecord.shujukuBaseline && eventRecord.baibaiImport?.seed !== true && eventRecord.messageId >= 0) {
+            if (!eventRecord.backfill && !eventRecord.shujukuBaseline && !eventRecord.acuAiKey && eventRecord.baibaiImport?.seed !== true && eventRecord.messageId >= 0) {
                 this.messagePresence.set(eventRecord.messageId, new Set(eventRecord.participants));
             }
             for (const p of eventRecord.participants) {
@@ -2293,9 +2300,11 @@ export class LongTermEpistemicGraph {
                 narratorBackground: false,
                 protagonistKnown: typeof f.protagonistKnown === 'boolean'
                     ? f.protagonistKnown
-                    : ((eventRecord.protagonistPresent === false || eventRecord.narratorBackground === true || Boolean(eventRecord.worldbookSeed))
-                        ? false
-                        : (eventRecord.protagonistPresent === true ? true : null)),
+                    : ((Boolean(eventRecord.acuAiKey) && typeof eventRecord.protagonistPresent === 'boolean')
+                        ? eventRecord.protagonistPresent
+                        : ((eventRecord.protagonistPresent === false || eventRecord.narratorBackground === true || Boolean(eventRecord.worldbookSeed))
+                            ? false
+                            : (eventRecord.protagonistPresent === true ? true : null))),
                 ...(typeof f.protagonistKnownSource === 'string' && f.protagonistKnownSource
                     ? { protagonistKnownSource: f.protagonistKnownSource }
                     : {}),
@@ -2803,15 +2812,18 @@ export class LongTermEpistemicGraph {
         const sortedEvents = [];
         for (const ev of this.events.values()) {
             if (!ev || typeof ev !== 'object') continue;
-            if (ev.worldbookSeed) continue;
+            const isShujukuBaseline = Boolean(ev.shujukuBaseline);
+            const isAcuAi = Boolean(ev.acuAiKey);
             const isBaibaiSeed = ev.baibaiImport?.seed === true;
-            if (!isBaibaiSeed && (!Number.isFinite(ev.messageId) || ev.messageId < 0 || ev.messageId > upToFloor)) continue;
+            if (ev.worldbookSeed && !isShujukuBaseline && !isAcuAi && !isBaibaiSeed) continue;
+            if (!isShujukuBaseline && !isAcuAi && !isBaibaiSeed && (!Number.isFinite(ev.messageId) || ev.messageId < 0 || ev.messageId > upToFloor)) continue;
             sortedEvents.push(ev);
         }
         const getEventTier = (ev) => {
-            if (ev.shujukuBaseline) return 0;
-            if (ev.baibaiImport?.seed === true) return 1;
-            return 2;
+            if (ev.shujukuBaseline === true) return 0;
+            if (Boolean(ev.acuAiKey)) return 1;
+            if (ev.baibaiImport?.seed === true) return 2;
+            return 3;
         };
         sortedEvents.sort((a, b) => {
             const tierDiff = getEventTier(a) - getEventTier(b);
@@ -2836,7 +2848,7 @@ export class LongTermEpistemicGraph {
                     protagonistSceneLocation = ev.location.trim();
                 }
             }
-            if (!ev.worldbookSeed && !ev.narratorBackground && !ev.shujukuBaseline && ev.baibaiImport?.seed !== true) {
+            if (!ev.worldbookSeed && !ev.narratorBackground && !ev.shujukuBaseline && !ev.acuAiKey && ev.baibaiImport?.seed !== true) {
                 protagonistIsPresent = ev.protagonistPresent !== false;
             }
             const normTs = normalizeStoryTime(ev.timestamp);
@@ -2930,8 +2942,11 @@ export class LongTermEpistemicGraph {
 
         for (const ev of sortedEvents) {
             const floor = ev.messageId;
-            const evFloor = ev.shujukuBaseline ? -0.5 : (ev.baibaiImport?.seed === true ? -0.25 : floor);
-            if (Array.isArray(ev.participants)) {
+            const evFloor = ev.shujukuBaseline
+                ? -0.5
+                : (ev.acuAiKey ? -0.35 : (ev.baibaiImport?.seed === true ? -0.25 : floor));
+            const shouldTrackLastSeen = !ev.shujukuBaseline && !ev.acuAiKey && ev.baibaiImport?.seed !== true;
+            if (shouldTrackLastSeen && Array.isArray(ev.participants)) {
                 for (const p of ev.participants) {
                     if (typeof p !== 'string' || !p.trim()) continue;
                     const pid = this.resolveNpcId(p.trim());
@@ -2940,7 +2955,7 @@ export class LongTermEpistemicGraph {
                     }
                 }
             }
-            if (Array.isArray(ev.earlierParticipants)) {
+            if (shouldTrackLastSeen && Array.isArray(ev.earlierParticipants)) {
                 for (const p of ev.earlierParticipants) {
                     if (typeof p !== 'string' || !p.trim()) continue;
                     const pid = this.resolveNpcId(p.trim());
@@ -2955,7 +2970,7 @@ export class LongTermEpistemicGraph {
                     if (typeof rawNpc !== 'string' || !rawNpc.trim()) continue;
                     const npcId = this.resolveNpcId(rawNpc.trim());
                     if (!npcId) continue;
-                    if (!ev.shujukuBaseline && ev.baibaiImport?.seed !== true) {
+                    if (shouldTrackLastSeen) {
                         lastSeenByNpc.set(npcId, Math.max(lastSeenByNpc.get(npcId) ?? -1, floor));
                     }
                     ensureNpcState(npcId);
@@ -4831,7 +4846,7 @@ export class LongTermEpistemicGraph {
         };
     }
 
-    applyEpisodeConsolidation({ childIds = [], summary = '', timestamp = '', timeRange = '', location = '', keywords = [], entities = [], createdAtMsgId = null } = {}) {
+    applyEpisodeConsolidation({ childIds = [], summary = '', timestamp = '', timeRange = '', location = '', keywords = [], entities = [], createdAtMsgId = null, allowNoNpcKnowers = false } = {}) {
         const cleanSummary = typeof summary === 'string' ? summary.trim() : '';
         if (cleanSummary.length < 10) return null;
 
@@ -4842,24 +4857,30 @@ export class LongTermEpistemicGraph {
             if (!f || seenIds.has(f.id)) continue;
             seenIds.add(f.id);
             if (f.isEpisode || f.consolidatedInto || f.isCore || f.supersededBy) continue;
-            const sig = this.computeFactKnowersSignature(f.id);
-            if (!sig) continue;
-            candidates.push({ fact: f, sig });
+            const rawSig = this.computeFactKnowersSignature(f.id);
+            const baseSig = rawSig || (allowNoNpcKnowers ? '__SOLO_PROTAGONIST__' : '');
+            if (!baseSig) continue;
+            const pkTag = f.protagonistKnown === true ? 'pk:1' : (f.protagonistKnown === false ? 'pk:0' : 'pk:null');
+            const groupSig = allowNoNpcKnowers ? `${baseSig}::${pkTag}` : baseSig;
+            candidates.push({ fact: f, baseSig, groupSig });
         }
         if (candidates.length < 2) return null;
 
         const bySig = new Map();
         for (const item of candidates) {
-            if (!bySig.has(item.sig)) bySig.set(item.sig, []);
-            bySig.get(item.sig).push(item.fact);
+            if (!bySig.has(item.groupSig)) bySig.set(item.groupSig, { baseSig: item.baseSig, list: [] });
+            bySig.get(item.groupSig).list.push(item.fact);
         }
         let bestSig = null;
+        let bestBaseSig = null;
         let validChildren = [];
         let bestMaxFloor = -Infinity;
-        for (const [sig, list] of bySig) {
+        for (const [sig, entry] of bySig) {
+            const list = entry.list;
             const maxF = Math.max(...list.map(f => f.messageId ?? 0));
             if (list.length > validChildren.length || (list.length === validChildren.length && maxF > bestMaxFloor)) {
                 bestSig = sig;
+                bestBaseSig = entry.baseSig;
                 validChildren = list;
                 bestMaxFloor = maxF;
             }
@@ -4880,8 +4901,8 @@ export class LongTermEpistemicGraph {
         const derivedTimeRange = firstNormTime && lastNormTime
             ? (firstNormTime === lastNormTime ? firstNormTime : `${firstNormTime} ~ ${lastNormTime}`)
             : '';
-        const timeRangeLabel = rawTimeRange || rawTs || derivedTimeRange || `第${minFloor}~${maxFloor}楼`;
-        const epTimestamp = timeRangeLabel || lastChild.timestamp || `第${maxFloor}楼`;
+        const timeRangeLabel = rawTimeRange || rawTs || derivedTimeRange || ((minFloor < 0 && maxFloor < 0) ? '前情纪要' : `第${minFloor}~${maxFloor}楼`);
+        const epTimestamp = timeRangeLabel || lastChild.timestamp || (maxFloor < 0 ? '前情纪要' : `第${maxFloor}楼`);
 
         const mergedEntities = [...new Set([
             ...(Array.isArray(entities) ? entities : []),
@@ -4905,6 +4926,10 @@ export class LongTermEpistemicGraph {
             epId += '_x';
         }
 
+        const allProtagonistKnownTrue = validChildren.every(c => c.protagonistKnown === true);
+        const allProtagonistKnownFalse = validChildren.every(c => c.protagonistKnown === false);
+        const episodeProtagonistKnown = allProtagonistKnownTrue ? true : (allProtagonistKnownFalse ? false : undefined);
+
         const episodeFact = {
             id: epId,
             shortId,
@@ -4917,6 +4942,7 @@ export class LongTermEpistemicGraph {
             isEpisode: true,
             isCore: false,
             narratorBackground: false,
+            ...(typeof episodeProtagonistKnown === 'boolean' ? { protagonistKnown: episodeProtagonistKnown } : {}),
             childFactIds: validChildren.map(c => c.id),
             createdAtMsgId: Number.isInteger(createdAtMsgId) ? createdAtMsgId : null,
             content: cleanSummary,
@@ -4939,7 +4965,9 @@ export class LongTermEpistemicGraph {
             this.entities.get(ent).add(epId);
         }
 
-        const knowers = bestSig.split('|').map(p => p.split(':')[0]).filter(Boolean);
+        const knowers = bestBaseSig === '__SOLO_PROTAGONIST__'
+            ? []
+            : bestBaseSig.split('|').map(p => p.split(':')[0]).filter(Boolean);
         for (const npcId of knowers) {
             const npcEdges = this.knowledgeEdges.get(npcId);
             if (!npcEdges) continue;

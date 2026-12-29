@@ -60,6 +60,7 @@ let shujukuDraft = {
     mode: 'direct',
     knowerMode: 'mentioned',
     presenceMode: 'auto_latest',
+    createEpisodes: true,
     running: false,
     progressText: '',
     resultText: '',
@@ -213,6 +214,10 @@ function renderShujukuPreview(panel) {
     if (modeSelect) modeSelect.value = shujukuDraft.mode;
     const knowerWrap = box.querySelector?.('[data-wb="shujukuKnowerWrap"]');
     if (knowerWrap) knowerWrap.hidden = shujukuDraft.mode !== 'direct';
+    const aiOptsWrap = box.querySelector?.('[data-wb="shujukuAiOptsWrap"]');
+    if (aiOptsWrap) aiOptsWrap.hidden = shujukuDraft.mode !== 'ai';
+    const createEpCheck = box.querySelector?.('[data-wb="shujukuCreateEpisodes"]');
+    if (createEpCheck) createEpCheck.checked = Boolean(shujukuDraft.createEpisodes);
     const knowerSelect = box.querySelector?.('[data-wb="shujukuKnowerMode"]');
     if (knowerSelect) knowerSelect.value = shujukuDraft.knowerMode;
     const presenceSelect = box.querySelector?.('[data-wb="shujukuPresenceMode"]');
@@ -248,6 +253,7 @@ function loadShujukuPreviewIntoPanel({ source, rawJson = '', isolationKey = '' }
     shujukuDraft.preview = res;
     shujukuDraft.selectedKeys = new Set((res.sheets || []).map(s => String(s.key)));
     shujukuDraft.presenceMode = 'auto_latest';
+    shujukuDraft.createEpisodes = true;
     shujukuDraft.progressText = '';
     shujukuDraft.resultText = '';
     shujukuDraft.resultError = false;
@@ -682,7 +688,7 @@ function panelHtml(state = {}) {
     const pluginHiddenCount = Number(inspector.pluginHiddenCount) || 0;
     const timelineLabel = inspector.timeAnchor?.currentLabel ? ` · 时间轴：${escapeHtml(inspector.timeAnchor.currentLabel)}` : '';
     const chatLabel = inspector.chatId || state.chatName || (state.hasChat ? '当前聊天' : '未打开聊天');
-    const version = "v0.9.0-dev.9";
+    const version = "v0.9.0-dev.10";
     const snapRelCount = typeof actions?.getStatusSnapshot === 'function'
         ? (actions.getStatusSnapshot()?.relations?.length || 0)
         : 0;
@@ -1081,8 +1087,8 @@ function backfillTabHtml(state = {}) {
             <div class="eg-field">
               <span>导入模式</span>
               <select class="eg-text-pole" data-wb="shujukuModeSelect">
-                <option value="direct">⚡ 极速直导（0 Token，秒级落盘）</option>
-                <option value="ai">🧠 AI 智能补知情边界（走现有整理 API，自动拆秘密/在场/关系）</option>
+                <option value="direct">⚡ 0 Token 极速直导（原样搬运底表，不耗费 AI 额度）</option>
+                <option value="ai">🤖 AI 阅读纪要转写为哈罗摘要与知情记忆（自动判断主角与 NPC 知情）</option>
               </select>
             </div>
             <div class="eg-field" data-wb="shujukuKnowerWrap">
@@ -1093,6 +1099,10 @@ function backfillTabHtml(state = {}) {
                 <option value="narrator">仅主角与旁白背景</option>
               </select>
             </div>
+            <label class="eg-baibai-checkbox" data-wb="shujukuAiOptsWrap" hidden>
+              <input type="checkbox" data-wb="shujukuCreateEpisodes" checked>
+              <span>📦 自动将含多条细节的纪要折叠为哈罗「大事件摘要」卡片（点开可看细节，严守知情隔离）</span>
+            </label>
             <div class="eg-field">
               <span>在场角色识别</span>
               <select class="eg-text-pole" data-wb="shujukuPresenceMode">
@@ -3964,15 +3974,17 @@ async function handleClick(event) {
                     selectedSheetKeys: [...shujukuDraft.selectedKeys],
                     mode: shujukuDraft.mode,
                     knowerMode: shujukuDraft.knowerMode,
-                    presenceMode: shujukuDraft.presenceMode || 'auto_latest'
+                    presenceMode: shujukuDraft.presenceMode || 'auto_latest',
+                    createEpisodes: Boolean(shujukuDraft.createEpisodes)
                 }, progress => {
                     shujukuDraft.progressText = progress?.message || '正在导入…';
                     renderShujukuPreview(root());
                 });
-                const modeLabel = shujukuDraft.mode === 'direct' ? '极速直导' : 'AI 智能补知情边界';
+                const modeLabel = shujukuDraft.mode === 'direct' ? '极速直导' : 'AI 转写摘要与知情记忆';
+                const epPart = res?.aiEpisodesCreated > 0 ? `，生成大事件摘要 ${res.aiEpisodesCreated} 个` : '';
                 const aiPart = res?.aiBatchesTotal
-                    ? `，AI 批次 ${res.aiBatchesSucceeded || 0}/${res.aiBatchesTotal}${res.aiBatchesFailed ? `（失败 ${res.aiBatchesFailed}）` : ''}`
-                    : '';
+                    ? `，AI 批次 ${res.aiBatchesSucceeded || 0}/${res.aiBatchesTotal}${res.aiBatchesFailed ? `（失败 ${res.aiBatchesFailed}）` : ''}${epPart}`
+                    : epPart;
                 const inferredIds = Array.isArray(res?.inferredPresentNpcIds) ? res.inferredPresentNpcIds : [];
                 let presencePart = '';
                 if (inferredIds.length > 0) {
@@ -4278,6 +4290,12 @@ function bindPanel() {
             shujukuDraft.mode = target.value === 'ai' ? 'ai' : 'direct';
             const knowerWrap = panel.querySelector?.('[data-wb="shujukuKnowerWrap"]');
             if (knowerWrap) knowerWrap.hidden = shujukuDraft.mode !== 'direct';
+            const aiOptsWrap = panel.querySelector?.('[data-wb="shujukuAiOptsWrap"]');
+            if (aiOptsWrap) aiOptsWrap.hidden = shujukuDraft.mode !== 'ai';
+            return;
+        }
+        if (target.matches('[data-wb="shujukuCreateEpisodes"]')) {
+            shujukuDraft.createEpisodes = Boolean(target.checked);
             return;
         }
         if (target.matches('[data-wb="shujukuKnowerMode"]')) {
