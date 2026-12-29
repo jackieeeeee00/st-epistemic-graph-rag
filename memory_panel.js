@@ -731,7 +731,7 @@ function panelHtml(state = {}) {
     const orphanedBooksLabel = orphanedBooks.length ? `《${orphanedBooks.join('、')}》` : '';
     const timelineLabel = inspector.timeAnchor?.currentLabel ? ` · 时间轴：${escapeHtml(inspector.timeAnchor.currentLabel)}` : '';
     const chatLabel = inspector.chatId || state.chatName || (state.hasChat ? '当前聊天' : '未打开聊天');
-    const version = "v0.9.0-dev.13";
+    const version = "v0.9.0-dev.14";
     const snapRelCount = typeof actions?.getStatusSnapshot === 'function'
         ? (actions.getStatusSnapshot()?.relations?.length || 0)
         : 0;
@@ -1426,7 +1426,7 @@ function collectWorkbenchNpcs(npcs, inspector) {
     const map = new Map();
     for (const n of activeRaw) {
         if (!n?.id) continue;
-        const isArchived = Boolean(n.archived) || archivedIds.has(n.id);
+        const isArchived = Boolean(n.isArchived || n.archived) || archivedIds.has(n.id);
         if (isArchived) archivedIds.add(n.id);
         map.set(n.id, { ...n, isArchived });
     }
@@ -1912,6 +1912,7 @@ function renderRelationsTab(panel, state = {}) {
     for (const n of [...(Array.isArray(snap.npcs) ? snap.npcs : []), ...allNpcs]) {
         if (!n?.id || seenNpc.has(n.id)) continue;
         seenNpc.add(n.id);
+        if (n.isArchived === true || n.archived === true) continue;
         const isPres = typeof n.isPresent === 'boolean' ? n.isPresent : presentSet.has(n.id);
         if (isPres) presentSet.add(n.id);
         const displayName = n.name || n.id;
@@ -2069,13 +2070,16 @@ function renderRelationsTab(panel, state = {}) {
 
     let bodyHtml = '';
     if (filteredPairs.length === 0) {
-        if (relScope === 'present' && allPairs.length > 0) {
+        if (allPairs.length > 0) {
+            const hasExtraFilters = Boolean(focusNormalized || q);
             bodyHtml = `
             <div class="eg-empty-state">
-              <p>当前在场角色之间暂无已记录的直接关系（共记录 ${allPairs.length} 组其他关系）。</p>
+              <p>当前筛选条件下暂无可显示的关系（共记录 ${allPairs.length} 组关系被当前筛选隐藏）。</p>
               <div class="eg-btn-row" style="justify-content:center;margin-top:8px;">
-                <button type="button" class="eg-btn eg-btn-accent-soft" data-action="setRelScope" data-rel-scope="protagonist">查看主角相关</button>
-                <button type="button" class="eg-btn eg-btn-ghost" data-action="setRelScope" data-rel-scope="all">查看全部关系</button>
+                ${relScope !== 'protagonist' ? '<button type="button" class="eg-btn eg-btn-accent-soft" data-action="setRelScope" data-rel-scope="protagonist">查看主角相关</button>' : ''}
+                ${hasExtraFilters
+                    ? '<button type="button" class="eg-btn eg-btn-accent" data-action="resetRelFilters">重置筛选并查看全部关系</button>'
+                    : '<button type="button" class="eg-btn eg-btn-accent" data-action="setRelScope" data-rel-scope="all">查看全部关系</button>'}
               </div>
             </div>`;
         } else {
@@ -2108,11 +2112,11 @@ function renderRelationsTab(panel, state = {}) {
       <div class="eg-profile-card" data-wb="relAddForm">
         <div class="eg-rel-filter-controls">
           <select class="eg-text-pole" data-rel="addFrom" aria-label="关系发起方">
-            ${participants.map(p => `<option value="${escapeHtml(p.id)}" ${p.id === (focusNormalized || '__USER__') ? 'selected' : ''}>${escapeHtml(p.name)}</option>`).join('')}
+            ${participants.map(p => `<option value="${escapeHtml(p.id)}" ${p.id === (focusNormalized || '__USER__') ? 'selected' : ''}>${escapeHtml(p.name)}${p.isPresent ? '' : '（离场）'}</option>`).join('')}
           </select>
           <span class="eg-sbar-rel-arrow">→</span>
           <select class="eg-text-pole" data-rel="addTo" aria-label="关系指向方">
-            ${participants.map((p, idx) => `<option value="${escapeHtml(p.id)}" ${idx === 1 ? 'selected' : ''}>${escapeHtml(p.name)}</option>`).join('')}
+            ${participants.map((p, idx) => `<option value="${escapeHtml(p.id)}" ${idx === 1 ? 'selected' : ''}>${escapeHtml(p.name)}${p.isPresent ? '' : '（离场）'}</option>`).join('')}
           </select>
           <input type="text" class="eg-text-pole" data-rel="addLabel" placeholder="关系说明，例如：表面盟友，暗中防备" maxlength="80" style="flex:1;min-width:160px;" />
           <button type="button" class="eg-btn eg-btn-accent" data-action="submitRelAdd">保存关系</button>
@@ -3289,10 +3293,67 @@ async function handleClick(event) {
             if (!label) throw new Error('请输入关系说明');
             if (typeof actions?.upsertRelation !== 'function') throw new Error('当前版本暂不支持编辑人物关系');
             const res = await actions.upsertRelation(from, to, label);
-            if (res?.ok === false) throw new Error('添加关系失败');
+            if (!res?.ok) {
+                const reason = res?.reason;
+                if (reason === 'archived_npc') throw new Error('不能为已归档角色添加关系');
+                if (reason === 'backfill_running') throw new Error('正在补缺中，请稍后再试');
+                if (reason === 'self_relation') throw new Error('不能添加角色与自身的关系');
+                if (reason === 'empty_label') throw new Error('请输入关系说明');
+                if (reason === 'invalid_endpoint') throw new Error('请选择有效的关系双方角色');
+                throw new Error('添加关系失败');
+            }
+            const latestState = actions?.getState?.() || {};
+            const latestSnap = getPanelStatusSnapshot(latestState);
+            const latestInspector = latestState.inspector || {};
+            const latestProtag = latestSnap?.protagonist?.name ? latestSnap.protagonist : latestInspector.protagonist;
+            const isProtagIdLatest = (id) => id === '__USER__' || (latestProtag?.id && id === latestProtag.id);
+            const normFrom = isProtagIdLatest(res.from || from) ? '__USER__' : (res.from || from);
+            const normTo = isProtagIdLatest(res.to || to) ? '__USER__' : (res.to || to);
+            const latestPresent = new Set(Array.isArray(latestSnap?.presentNpcIds) ? latestSnap.presentNpcIds : []);
+            latestPresent.add('__USER__');
+            const latestNameMap = new Map();
+            latestNameMap.set('__USER__', latestProtag?.name?.trim() || '主角');
+            for (const n of [...(Array.isArray(latestSnap?.npcs) ? latestSnap.npcs : []), ...collectWorkbenchNpcs(latestInspector.npcs, latestInspector)]) {
+                if (!n?.id) continue;
+                if (!latestNameMap.has(n.id)) latestNameMap.set(n.id, n.name || n.id);
+                if (n.isPresent === true) latestPresent.add(n.id);
+            }
+            let filterRelaxed = false;
+            if (relScope === 'present' && (!latestPresent.has(normFrom) || !latestPresent.has(normTo))) {
+                relScope = 'all';
+                filterRelaxed = true;
+            }
+            if (relScope === 'protagonist' && normFrom !== '__USER__' && normTo !== '__USER__') {
+                relScope = 'all';
+                filterRelaxed = true;
+            }
+            if (relFocusNpcId) {
+                const focusNorm = isProtagIdLatest(relFocusNpcId) ? '__USER__' : relFocusNpcId;
+                if (focusNorm !== normFrom && focusNorm !== normTo) {
+                    relFocusNpcId = '';
+                    filterRelaxed = true;
+                }
+            }
+            if (relSearchQuery.trim()) {
+                const q = relSearchQuery.trim().toLowerCase();
+                const fromName = (latestNameMap.get(normFrom) || normFrom).toLowerCase();
+                const toName = (latestNameMap.get(normTo) || normTo).toLowerCase();
+                if (!fromName.includes(q) && !toName.includes(q) && !label.toLowerCase().includes(q)) {
+                    relSearchQuery = '';
+                    filterRelaxed = true;
+                }
+            }
             relAddOpen = false;
-            setNotice('✓ 已保存人物关系', 'ok');
+            setNotice(filterRelaxed ? '✓ 已保存人物关系（已自动切换为显示全部关系）' : '✓ 已保存人物关系', 'ok');
             refreshMemoryPanel({ force: true });
+            return;
+        }
+        if (action === 'resetRelFilters') {
+            relScope = 'all';
+            relFocusNpcId = '';
+            relSearchQuery = '';
+            relRenderLimit = REL_PAGE_SIZE;
+            renderRelationsTab(panel, actions?.getState?.());
             return;
         }
         if (action === 'setRelScope') {
@@ -3339,7 +3400,7 @@ async function handleClick(event) {
             if (!label) throw new Error('关系说明不能为空');
             if (typeof actions?.upsertRelation !== 'function') throw new Error('当前版本暂不支持编辑人物关系');
             const res = await actions.upsertRelation(from, to, label);
-            if (res?.ok === false) throw new Error('保存关系失败');
+            if (!res?.ok) throw new Error('保存关系失败');
             relEditingKey = '';
             setNotice('✓ 已更新人物关系', 'ok');
             refreshMemoryPanel({ force: true });
@@ -3373,7 +3434,7 @@ async function handleClick(event) {
             if (!label) throw new Error('请输入反向关系说明');
             if (typeof actions?.upsertRelation !== 'function') throw new Error('当前版本暂不支持编辑人物关系');
             const res = await actions.upsertRelation(from, to, label);
-            if (res?.ok === false) throw new Error('保存反向关系失败');
+            if (!res?.ok) throw new Error('保存反向关系失败');
             relReverseAddingKey = '';
             setNotice('✓ 已补写反向关系', 'ok');
             refreshMemoryPanel({ force: true });
@@ -3384,7 +3445,7 @@ async function handleClick(event) {
             const to = button.dataset.relTo || '';
             if (!from || !to || typeof actions?.deleteRelation !== 'function') return;
             const res = await actions.deleteRelation(from, to);
-            if (res?.ok === false) throw new Error('删除关系失败');
+            if (!res?.ok) throw new Error('删除关系失败');
             relEditingKey = '';
             setNotice('✓ 已删除该条关系', 'ok');
             refreshMemoryPanel();

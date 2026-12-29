@@ -3892,7 +3892,11 @@ const wandActions = {
             if (!chatId || chatId !== activeGraphChatId || backfillJob) {
                 return { ok: false, reason: backfillJob ? 'backfill_running' : 'invalid_chat' };
             }
-            const res = graph.upsertManualRelation(from, to, label);
+            const ctx = getContext();
+            const { userNames } = resolveProtagonistIdentity(ctx, ctx?.chat);
+            const normFrom = (from === '__USER__' || isProtagonistOrUserIdentity(from, userNames, graph)) ? '__USER__' : from;
+            const normTo = (to === '__USER__' || isProtagonistOrUserIdentity(to, userNames, graph)) ? '__USER__' : to;
+            const res = graph.upsertManualRelation(normFrom, normTo, label);
             if (!res?.ok) return res;
             if (mounted && currentChatId() === chatId) {
                 renderStatusBar();
@@ -3914,7 +3918,11 @@ const wandActions = {
             if (!chatId || chatId !== activeGraphChatId || backfillJob) {
                 return { ok: false, reason: backfillJob ? 'backfill_running' : 'invalid_chat' };
             }
-            const res = graph.deleteManualRelation(from, to);
+            const ctx = getContext();
+            const { userNames } = resolveProtagonistIdentity(ctx, ctx?.chat);
+            const normFrom = (from === '__USER__' || isProtagonistOrUserIdentity(from, userNames, graph)) ? '__USER__' : from;
+            const normTo = (to === '__USER__' || isProtagonistOrUserIdentity(to, userNames, graph)) ? '__USER__' : to;
+            const res = graph.deleteManualRelation(normFrom, normTo);
             if (!res?.ok) return res;
             if (mounted && currentChatId() === chatId) {
                 renderStatusBar();
@@ -3936,7 +3944,11 @@ const wandActions = {
             if (!chatId || chatId !== activeGraphChatId || backfillJob) {
                 return { ok: false, reason: backfillJob ? 'backfill_running' : 'invalid_chat' };
             }
-            const cleared = graph.clearManualRelationOverride(from, to);
+            const ctx = getContext();
+            const { userNames } = resolveProtagonistIdentity(ctx, ctx?.chat);
+            const normFrom = (from === '__USER__' || isProtagonistOrUserIdentity(from, userNames, graph)) ? '__USER__' : from;
+            const normTo = (to === '__USER__' || isProtagonistOrUserIdentity(to, userNames, graph)) ? '__USER__' : to;
+            const cleared = graph.clearManualRelationOverride(normFrom, normTo);
             if (cleared) {
                 if (mounted && currentChatId() === chatId) {
                     renderStatusBar();
@@ -3947,7 +3959,11 @@ const wandActions = {
             if (mounted && currentChatId() === chatId) {
                 updateStatus();
             }
-            return { ok: Boolean(cleared), from: graph.resolveNpcId(from), to: graph.resolveNpcId(to) };
+            return {
+                ok: Boolean(cleared),
+                from: normFrom === '__USER__' ? '__USER__' : graph.resolveNpcId(normFrom),
+                to: normTo === '__USER__' ? '__USER__' : graph.resolveNpcId(normTo)
+            };
         });
     },
     async setNpcPresence(npcId, present) {
