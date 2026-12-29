@@ -889,7 +889,7 @@ function parseHtmlFragment(html) {
 // 5. v0.9.0-dev.6 修复回归：防刷新冲毁输入框 + 主角 __USER__ 统一 + 失败明确提示
 // ===========================================================================
 {
-    assert.match(memoryPanelJs, /const version = "v0\.9\.0-dev\.11";/, 'memory_panel.js 顶栏版本号应更新为 v0.9.0-dev.11');
+    assert.match(memoryPanelJs, /const version = "v0\.9\.0-dev\.12";/, 'memory_panel.js 顶栏版本号应更新为 v0.9.0-dev.12');
 
     // 5a. status_bar.js 主角卡片使用 __USER__，编辑态下外部 update() 不破坏输入框，保存失败显示明确错误提示
     const sheld = new MiniElement('div', { id: 'sheld' });
@@ -1572,6 +1572,128 @@ function parseHtmlFragment(html) {
     assert.equal(bannerAfter.hidden, true, 'emptyShellFloorCount = 0 时 [data-wb="emptyShellBanner"] 应隐藏');
 
     console.log('[PASS] 9. v0.9.0-dev.11 空壳楼层提醒横幅展示与动态刷新回归');
+}
+
+// ===========================================================================
+// 10. v0.9.0-dev.12 防封限速（RPM / 最小间隔）表单、快捷档与状态提示回归
+// ===========================================================================
+{
+    const vmSrc = memoryPanelJs
+        .replace(/^import[\s\S]*?;\r?\n/gm, '')
+        .replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)/g, '');
+    const menu = new MiniElement('div', { id: 'extensionsMenu' });
+    const fakeDoc = {
+        activeElement: null,
+        documentElement: new MiniElement('html'),
+        body: new MiniElement('body'),
+        getElementById: id => (id === 'extensionsMenu' ? menu : menu.querySelector(`#${id}`)),
+        querySelector: sel => (sel === '#extensionsMenu' ? menu : null),
+        createElement: tag => new MiniElement(tag)
+    };
+    const storageMap = new Map();
+    let lastPopup = null;
+    class MockPopup {
+        constructor(html, _type, _input, opts = {}) {
+            this.dlg = new MiniElement('div');
+            this.dlg.innerHTML = html;
+            this.opts = opts;
+            lastPopup = this;
+        }
+        show() { this.opts.onOpen?.(); }
+        complete() { this.opts.onClose?.(); }
+        completeCancelled() { this.opts.onClose?.(); }
+    }
+    const sandbox = {
+        Popup: MockPopup,
+        POPUP_TYPE: { DISPLAY: 1 },
+        HARO_CLOSED_DATA_URL,
+        HARO_OPEN_DATA_URL,
+        document: fakeDoc,
+        localStorage: {
+            getItem: k => (storageMap.has(k) ? storageMap.get(k) : null),
+            setItem: (k, v) => { storageMap.set(k, String(v)); }
+        },
+        console, URL, Map, Set, JSON, Math, Number, Array, String, Boolean, Promise, RegExp, Object, Error, Blob,
+        setTimeout: () => 0,
+        clearTimeout: () => {}
+    };
+    vm.createContext(sandbox);
+    vm.runInContext(vmSrc, sandbox, { filename: 'memory_panel.js' });
+
+    const savedPayloads = [];
+    const state = {
+        hasChat: true,
+        running: false,
+        mode: 'gap',
+        progress: '就绪',
+        profiles: [],
+        summaryApi: { mode: 'tavern' },
+        vectorApi: { mode: 'disabled' },
+        settings: { recentWindowSize: 16, topK: 8, maxPromptChars: 3200, showHaroFab: true, statusBarEnabled: true },
+        inspector: {
+            chatId: 'dev12-rpm-ui',
+            factCount: 1,
+            coveredFloorCount: 0,
+            pluginHiddenCount: 0,
+            emptyShellFloorCount: 0,
+            npcs: [],
+            archivedNpcs: []
+        }
+    };
+    const actions = {
+        getState: () => state,
+        inspectAllFacts: () => ({ items: [] }),
+        inspectProtagonist: () => ({ items: [] }),
+        inspectNpc: () => ({ items: [], npc: null }),
+        listNarratorCandidates: () => [],
+        getStatusSnapshot: () => ({ storyTime: '', location: '', protagonist: null, npcs: [], presentNpcIds: [], relations: [] }),
+        saveApis: async (payload) => {
+            savedPayloads.push(payload);
+            state.summaryApi = { ...payload.summary };
+            state.vectorApi = { ...payload.vector };
+        }
+    };
+
+    sandbox.mountMemoryWand(actions);
+    sandbox.openMemoryCenter();
+    const panel = lastPopup.dlg.querySelector('#eg-memory-panel');
+    assert.ok(panel, '应挂载记忆中心面板');
+
+    const rpmInput = panel.querySelector('[data-api-kind="summary"][data-api-field="maxRpm"]');
+    const intervalInput = panel.querySelector('[data-api-kind="summary"][data-api-field="minIntervalSec"]');
+    assert.ok(rpmInput && intervalInput, '设置页签应渲染 maxRpm 与 minIntervalSec 输入框');
+    assert.equal(rpmInput.value, '2', 'maxRpm 默认值应为 2');
+    assert.equal(intervalInput.value, '20', 'minIntervalSec 默认值应为 20');
+
+    const badge = panel.querySelector('[data-wb="rpmPolicyBadge"]');
+    assert.ok(badge, '提取与整理页签应渲染 [data-wb="rpmPolicyBadge"]');
+    assert.ok(badge.textContent.includes('每分钟最多 2 次') && badge.textContent.includes('最小间隔 20 秒'), '默认应显示 2 次/分 · 最小间隔 20 秒');
+
+    const strictPreset = panel.querySelector('[data-action="applySummaryRpmPreset"][data-rpm="1"][data-interval="60"]');
+    assert.ok(strictPreset, '应渲染极严快捷档按钮');
+    await strictPreset.click();
+    assert.equal(rpmInput.value, '1', '点击极严快捷档应回填 maxRpm = 1');
+    assert.equal(intervalInput.value, '60', '点击极严快捷档应回填 minIntervalSec = 60');
+    assert.equal(panel.querySelector('[data-action="start"]').disabled, true, '点击快捷档后应标记 apiDirty.summary = true 并禁用开始按钮直到保存');
+
+    const saveBtn = panel.querySelector('[data-role="summaryRpmBox"] [data-action="save"][data-kind="summary"]');
+    assert.ok(saveBtn && !saveBtn.disabled, '保存按钮应处于可用状态');
+    await saveBtn.click();
+    assert.equal(savedPayloads.length, 1, '点击保存应调用 saveApis');
+    assert.equal(savedPayloads[0].summary.maxRpm, 1);
+    assert.equal(savedPayloads[0].summary.minIntervalSec, 60);
+    assert.ok(badge.textContent.includes('每分钟最多 1 次') && badge.textContent.includes('最小间隔 60 秒'), '保存后 rpmPolicyBadge 应更新为 1 次/分 · 60 秒');
+
+    const unlimitedPreset = panel.querySelector('[data-action="applySummaryRpmPreset"][data-rpm="0"][data-interval="0"]');
+    await unlimitedPreset.click();
+    assert.equal(rpmInput.value, '0', '点击不限快捷档应严格保留 0');
+    assert.equal(intervalInput.value, '0', '点击不限快捷档应严格保留 0');
+    await saveBtn.click();
+    assert.equal(savedPayloads[1].summary.maxRpm, 0);
+    assert.equal(savedPayloads[1].summary.minIntervalSec, 0);
+    assert.ok(badge.textContent.includes('已关闭'), '0/0 时 rpmPolicyBadge 应显示已关闭');
+
+    console.log('[PASS] 10. v0.9.0-dev.12 防封限速（RPM / 最小间隔）表单、快捷档与状态提示回归');
 }
 
 console.log('=== Stage B 前端与验收全部测试通过 🚀 ===');

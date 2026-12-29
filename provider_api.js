@@ -63,6 +63,20 @@ export function buildApiRootUrl(baseUrl, format = 'openai') {
     return pathname === '/' ? clean + '/v1' : clean;
 }
 
+function clampRpmValue(raw) {
+    if (raw === undefined || raw === null || raw === '') return 0;
+    const n = Number(raw);
+    if (!Number.isFinite(n)) return 0;
+    return Math.max(0, Math.min(120, Math.round(n)));
+}
+
+function clampMinIntervalSec(raw) {
+    if (raw === undefined || raw === null || raw === '') return 0;
+    const n = Number(raw);
+    if (!Number.isFinite(n)) return 0;
+    return Math.max(0, Math.min(300, n));
+}
+
 export function normalizeProviderConfig(kind, config = {}, options = {}) {
     const modes = kind === 'summary' ? ['tavern', 'profile', 'openai-compatible'] : ['disabled', 'openai-compatible'];
     const mode = config.mode ?? modes[0];
@@ -100,7 +114,182 @@ export function normalizeProviderConfig(kind, config = {}, options = {}) {
     if (kind === 'summary' && typeof config.customSystemPrefix === 'string' && config.customSystemPrefix.trim()) {
         out.customSystemPrefix = config.customSystemPrefix.trim();
     }
+    if (kind === 'summary' || config?.maxRpm !== undefined || config?.minIntervalSec !== undefined) {
+        out.maxRpm = clampRpmValue(config?.maxRpm);
+        out.minIntervalSec = clampMinIntervalSec(config?.minIntervalSec);
+    }
     return out;
+}
+
+const RPM_WINDOW_MS = 60000;
+const RPM_MAX_HISTORY = 256;
+const rpmHistoryByBucket = new Map();
+const rpmQueueByBucket = new Map();
+
+function resolveRpmBucketKey(config = {}) {
+    const mode = config?.mode || 'tavern';
+    if (mode === 'tavern') return 'tavern';
+    if (mode === 'profile') return 'profile:' + (config?.profileId || 'default');
+    return 'endpoint:' + String(config?.baseUrl || mode || 'default').trim().toLowerCase();
+}
+
+function pruneRpmHistory(history, nowMs) {
+    const cutoff = nowMs - RPM_WINDOW_MS;
+    let firstValid = 0;
+    while (firstValid < history.length && history[firstValid] <= cutoff) {
+        firstValid++;
+    }
+    if (firstValid > 0) {
+        history.splice(0, firstValid);
+    }
+    if (history.length > RPM_MAX_HISTORY) {
+        history.splice(0, history.length - RPM_MAX_HISTORY);
+    }
+}
+
+function pushRpmHistory(bucketKey, nowMs) {
+    let history = rpmHistoryByBucket.get(bucketKey);
+    if (!history) {
+        history = [];
+        rpmHistoryByBucket.set(bucketKey, history);
+    }
+    pruneRpmHistory(history, nowMs);
+    history.push(nowMs);
+    if (history.length > 1 && history[history.length - 1] < history[history.length - 2]) {
+        history.sort((a, b) => a - b);
+    }
+    if (history.length > RPM_MAX_HISTORY) {
+        history.splice(0, history.length - RPM_MAX_HISTORY);
+    }
+    return history;
+}
+
+function sleepRpmWithSignal(ms, signal) {
+    if (signal?.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'));
+    return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+            signal?.removeEventListener?.('abort', onAbort);
+            resolve();
+        }, ms);
+        const onAbort = () => {
+            clearTimeout(timer);
+            reject(new DOMException('Aborted', 'AbortError'));
+        };
+        signal?.addEventListener?.('abort', onAbort, { once: true });
+    });
+}
+
+export function recordSummaryRpmHit(bucketKey = 'tavern', nowMs = Date.now()) {
+    const key = String(bucketKey || 'tavern');
+    const ts = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+    return pushRpmHistory(key, ts).length;
+}
+
+export function resetSummaryRpmState(bucketKey = null) {
+    if (typeof bucketKey === 'string' && bucketKey) {
+        rpmHistoryByBucket.delete(bucketKey);
+        rpmQueueByBucket.delete(bucketKey);
+        return;
+    }
+    rpmHistoryByBucket.clear();
+    rpmQueueByBucket.clear();
+}
+
+export function getSummaryRpmSnapshot(configOrBucket, nowMs = Date.now()) {
+    const ts = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+    const isBucketStr = typeof configOrBucket === 'string';
+    const bucketKey = isBucketStr ? (configOrBucket || 'tavern') : resolveRpmBucketKey(configOrBucket);
+    const maxRpm = isBucketStr ? 0 : clampRpmValue(configOrBucket?.maxRpm);
+    const minIntervalMs = isBucketStr ? 0 : Math.round(clampMinIntervalSec(configOrBucket?.minIntervalSec) * 1000);
+    const history = rpmHistoryByBucket.get(bucketKey) || [];
+    pruneRpmHistory(history, ts);
+    const usedInWindow = history.length;
+    const remainingInWindow = maxRpm > 0 ? Math.max(0, maxRpm - usedInWindow) : Infinity;
+    const waitForRpm = (maxRpm > 0 && history.length >= maxRpm)
+        ? Math.max(0, (history[history.length - maxRpm] + RPM_WINDOW_MS) - ts)
+        : 0;
+    const waitForInterval = (minIntervalMs > 0 && history.length > 0)
+        ? Math.max(0, (history[history.length - 1] + minIntervalMs) - ts)
+        : 0;
+    const nextWaitMs = Math.max(waitForRpm, waitForInterval);
+    return {
+        bucketKey,
+        maxRpm,
+        minIntervalMs,
+        usedInWindow,
+        remainingInWindow,
+        nextWaitMs,
+    };
+}
+
+export async function acquireSummaryRpmSlot(
+    config,
+    { signal = null, onWait = null, nowFn = Date.now, sleepFn = null } = {}
+) {
+    const maxRpm = clampRpmValue(config?.maxRpm);
+    const minIntervalMs = Math.round(clampMinIntervalSec(config?.minIntervalSec) * 1000);
+    if (maxRpm <= 0 && minIntervalMs <= 0) {
+        return { waitedMs: 0, usedInWindow: 0, maxRpm: 0, minIntervalMs: 0 };
+    }
+
+    const bucketKey = resolveRpmBucketKey(config);
+    const prevTail = rpmQueueByBucket.get(bucketKey) || Promise.resolve();
+    let releaseCurrent;
+    const currentTail = new Promise(resolve => { releaseCurrent = resolve; });
+    const chainedTail = prevTail.catch(() => {}).then(() => currentTail);
+    rpmQueueByBucket.set(bucketKey, chainedTail);
+
+    try {
+        await prevTail.catch(() => {});
+        let totalWaited = 0;
+
+        while (true) {
+            if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+            const now = Number(nowFn());
+            let history = rpmHistoryByBucket.get(bucketKey);
+            if (!history) {
+                history = [];
+                rpmHistoryByBucket.set(bucketKey, history);
+            }
+            pruneRpmHistory(history, now);
+
+            const waitForRpm = (maxRpm > 0 && history.length >= maxRpm)
+                ? Math.max(0, (history[history.length - maxRpm] + RPM_WINDOW_MS) - now)
+                : 0;
+            const waitForInterval = (minIntervalMs > 0 && history.length > 0)
+                ? Math.max(0, (history[history.length - 1] + minIntervalMs) - now)
+                : 0;
+            const waitMs = Math.max(waitForRpm, waitForInterval);
+
+            if (waitMs <= 0) {
+                pushRpmHistory(bucketKey, now);
+                return {
+                    waitedMs: totalWaited,
+                    usedInWindow: history.length,
+                    maxRpm,
+                    minIntervalMs,
+                };
+            }
+
+            const reason = waitForRpm >= waitForInterval ? 'rpm' : 'interval';
+            if (typeof sleepFn === 'function') {
+                onWait?.({ waitMs, usedInWindow: history.length, maxRpm, minIntervalMs, reason });
+                await sleepFn(waitMs);
+                totalWaited += waitMs;
+                if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+            } else {
+                const step = Math.min(1000, waitMs);
+                onWait?.({ waitMs, usedInWindow: history.length, maxRpm, minIntervalMs, reason });
+                await sleepRpmWithSignal(step, signal);
+                totalWaited += step;
+            }
+        }
+    } finally {
+        releaseCurrent();
+        if (rpmQueueByBucket.get(bucketKey) === chainedTail) {
+            rpmQueueByBucket.delete(bucketKey);
+        }
+    }
 }
 
 function collectPluginHostScopes(env = globalThis) {
@@ -941,12 +1130,24 @@ export async function generateSummary(
         bypassTransAmFetch = undefined,
         isConnectivityTest = undefined,
         op = 'memory',
-        onMeta = undefined
+        onMeta = undefined,
+        bypassRpmLimit = false,
+        onRpmWait = undefined,
+        rpmNowFn = undefined,
+        rpmSleepFn = undefined,
     } = {},
     ctx = {},
     keyOverride
 ) {
     const normalized = normalizeProviderConfig('summary', config);
+    if (bypassRpmLimit !== true) {
+        await acquireSummaryRpmSlot(normalized, {
+            signal,
+            onWait: onRpmWait,
+            ...(typeof rpmNowFn === 'function' ? { nowFn: rpmNowFn } : {}),
+            ...(typeof rpmSleepFn === 'function' ? { sleepFn: rpmSleepFn } : {}),
+        });
+    }
     const hasExplicitLength = hasExplicitResponseLength(responseLength);
     const effectiveTimeoutMs = timeoutMs === 0 ? 0 : (Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0 ? Number(timeoutMs) : 600000);
     const timeoutSec = effectiveTimeoutMs > 0 ? Math.max(1, Math.round(effectiveTimeoutMs / 1000)) : 0;
