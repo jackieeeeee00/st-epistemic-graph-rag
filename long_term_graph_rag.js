@@ -2610,14 +2610,20 @@ export class LongTermEpistemicGraph {
         if (from === to) {
             return { ok: false, reason: 'self_relation' };
         }
+        if ((from !== '__USER__' && this.isNpcArchived(from)) || (to !== '__USER__' && this.isNpcArchived(to))) {
+            return { ok: false, reason: 'archived_npc' };
+        }
         const cleanLabel = typeof label === 'string' ? label.trim().slice(0, 120) : '';
         if (!cleanLabel) {
             return { ok: false, reason: 'empty_label' };
         }
+        const key = `${from}\u0000${to}`;
+        const existingOvFloor = Number.isFinite(Number(this.relationOverrides.get(key)?.floor))
+            ? Math.max(0, Math.floor(Number(this.relationOverrides.get(key).floor)))
+            : 0;
         const effectiveFloor = (floor !== null && floor !== undefined && Number.isFinite(Number(floor)))
             ? Math.max(0, Math.floor(Number(floor)))
-            : this._getMaxNonNegativeEventFloor();
-        const key = `${from}\u0000${to}`;
+            : Math.max(this._getMaxNonNegativeEventFloor(), existingOvFloor);
         this.relationOverrides.set(key, {
             from,
             to,
@@ -2643,10 +2649,13 @@ export class LongTermEpistemicGraph {
         if (from === to) {
             return { ok: false, reason: 'self_relation' };
         }
+        const key = `${from}\u0000${to}`;
+        const existingOvFloor = Number.isFinite(Number(this.relationOverrides.get(key)?.floor))
+            ? Math.max(0, Math.floor(Number(this.relationOverrides.get(key).floor)))
+            : 0;
         const effectiveFloor = (floor !== null && floor !== undefined && Number.isFinite(Number(floor)))
             ? Math.max(0, Math.floor(Number(floor)))
-            : this._getMaxNonNegativeEventFloor();
-        const key = `${from}\u0000${to}`;
+            : Math.max(this._getMaxNonNegativeEventFloor(), existingOvFloor);
         this.relationOverrides.set(key, {
             from,
             to,
@@ -2990,8 +2999,10 @@ export class LongTermEpistemicGraph {
                     const rawFrom = typeof rel.from === 'string' ? rel.from.trim() : '';
                     const rawTo = typeof rel.to === 'string' ? rel.to.trim() : '';
                     if (!rawFrom || !rawTo) continue;
-                    const from = this.resolveNpcId(rawFrom);
-                    const to = this.resolveNpcId(rawTo);
+                    const resolvedFrom = this.resolveNpcId(rawFrom);
+                    const resolvedTo = this.resolveNpcId(rawTo);
+                    const from = ((resolvedFrom && userIdSet.has(resolvedFrom)) || userIdSet.has(rawFrom)) ? '__USER__' : resolvedFrom;
+                    const to = ((resolvedTo && userIdSet.has(resolvedTo)) || userIdSet.has(rawTo)) ? '__USER__' : resolvedTo;
                     if (!from || !to || from === to) continue;
                     const key = `${from}\u0000${to}`;
                     const label = typeof rel.label === 'string' ? rel.label.trim() : '';
@@ -3040,8 +3051,12 @@ export class LongTermEpistemicGraph {
 
         for (const ov of this.relationOverrides.values()) {
             if (!ov || typeof ov !== 'object') continue;
-            const from = this._normalizeRelationEndpoint(ov.from);
-            const to = this._normalizeRelationEndpoint(ov.to);
+            const normFrom = this._normalizeRelationEndpoint(ov.from);
+            const normTo = this._normalizeRelationEndpoint(ov.to);
+            const rawFromTrim = typeof ov.from === 'string' ? ov.from.trim() : '';
+            const rawToTrim = typeof ov.to === 'string' ? ov.to.trim() : '';
+            const from = ((normFrom && userIdSet.has(normFrom)) || (rawFromTrim && userIdSet.has(rawFromTrim))) ? '__USER__' : normFrom;
+            const to = ((normTo && userIdSet.has(normTo)) || (rawToTrim && userIdSet.has(rawToTrim))) ? '__USER__' : normTo;
             if (!from || !to || from === to) continue;
             const ovFloor = Number.isFinite(Number(ov.floor)) ? Math.max(0, Math.floor(Number(ov.floor))) : 0;
             if (ovFloor > upToFloor) continue;
@@ -3153,7 +3168,7 @@ export class LongTermEpistemicGraph {
 
         const relations = [];
         for (const rel of relationsMap.values()) {
-            if (this.isNpcArchived(rel.from) || this.isNpcArchived(rel.to)) continue;
+            if ((rel.from !== '__USER__' && this.isNpcArchived(rel.from)) || (rel.to !== '__USER__' && this.isNpcArchived(rel.to))) continue;
             relations.push(rel);
         }
 

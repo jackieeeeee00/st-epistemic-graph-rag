@@ -444,16 +444,32 @@ export function renderStatusBarHtml(viewModel = {}, uiState = {}) {
     for (const n of vm.npcs) {
         if (n && n.id) npcNameMap.set(n.id, n.name || n.id);
     }
+    const protagId = vm.protagonist?.id || '';
+    const protagName = vm.protagonist?.name || '';
+    const normRelEndpoint = (id) => {
+        const s = String(id || '').trim();
+        if (!s) return '';
+        if (s === '__USER__' || (protagId && s === protagId) || (protagName && s === protagName)) return '__USER__';
+        return s;
+    };
     const pairMap = new Map();
     for (const rel of vm.relations) {
         if (!rel || !rel.from || !rel.to || rel.from === rel.to) continue;
-        const a = String(rel.from);
-        const b = String(rel.to);
+        const a = normRelEndpoint(rel.from);
+        const b = normRelEndpoint(rel.to);
+        if (!a || !b || a === b) continue;
         const pairKey = [a, b].sort().join('\u0000');
         if (!pairMap.has(pairKey)) {
             pairMap.set(pairKey, { a, b, items: [] });
         }
-        pairMap.get(pairKey).items.push(rel);
+        const entry = pairMap.get(pairKey);
+        const normRel = (a === rel.from && b === rel.to) ? rel : { ...rel, from: a, to: b };
+        const dupIdx = entry.items.findIndex(item => item.from === normRel.from && item.to === normRel.to);
+        if (dupIdx >= 0) {
+            entry.items[dupIdx] = normRel;
+        } else {
+            entry.items.push(normRel);
+        }
     }
     const pairListHtml = pairMap.size > 0
         ? `<div class="eg-sbar-rel-pair-list">${[...pairMap.values()].map(pair => {

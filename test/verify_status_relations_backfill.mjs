@@ -193,7 +193,7 @@ import {
     assert.equal(qi.items, '星月魔杖');
     assert.equal(qi.personality, '坚定、重情义');
     assert.equal(qi.goal, '击退魔物');
-    assert.ok(snap.relations.some(r => r.from === '林东' && r.to === '齐悦涵' && r.label === '战友/并肩作战的伙伴'));
+    assert.ok(snap.relations.some(r => r.from === '__USER__' && r.to === '齐悦涵' && r.label === '战友/并肩作战的伙伴'));
 }
 
 console.log('ALL STATUS RELATIONS BACKFILL VERIFICATIONS PASSED');
