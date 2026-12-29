@@ -176,6 +176,42 @@ function pickNonBlankMessageText(...candidates) {
     return '';
 }
 
+function pickSwipeMessageText(msg, swipeId = msg?.swipe_id ?? 0) {
+    if (!msg || typeof msg !== 'object') return '';
+    const resolvedSwipeId = swipeId ?? 0;
+    const swipeBackup = msg?.swipe_info?.[resolvedSwipeId]?.transam_history_window
+        || msg?.swipe_info?.[resolvedSwipeId]?.extra?.transam_history_window;
+    if (
+        typeof swipeBackup?.original === 'string'
+        && swipeBackup.original.trim()
+        && (!swipeBackup.compact || msg?.mes === swipeBackup.compact || !/<ta_graph_delta\b/i.test(String(msg?.mes || '')))
+    ) {
+        return swipeBackup.original;
+    }
+
+    const liveMes = typeof msg?.mes === 'string' ? msg.mes : '';
+    const trimmedMes = liveMes.trim();
+    if (/<ta_graph_delta\b/i.test(trimmedMes)) {
+        return liveMes;
+    }
+    if (!trimmedMes || trimmedMes === '...') {
+        return '';
+    }
+
+    const extraBackup = msg?.extra?.transam_history_window;
+    if (typeof extraBackup?.original === 'string' && extraBackup.original.trim()) {
+        const matchesCompact = Boolean(extraBackup.compact && liveMes === extraBackup.compact);
+        const matchesUncompactedSwipe = !extraBackup.compact && (
+            extraBackup.swipe_id === resolvedSwipeId
+            || (extraBackup.swipe_id === undefined && (resolvedSwipeId === 0 || !Array.isArray(msg?.swipes) || msg.swipes.length <= 1))
+        );
+        if (matchesCompact || matchesUncompactedSwipe) {
+            return extraBackup.original;
+        }
+    }
+    return liveMes;
+}
+
 function getRealtimeDeltaMissState(chatId = currentChatId()) {
     if (!chatId) return { consecutiveMisses: 0, lastReason: '', lastFloor: -1 };
     const entry = realtimeDeltaMissState.get(chatId);
@@ -202,7 +238,9 @@ function recordRealtimeDeltaMiss(chatId, messageIndex, reason) {
     if (REALTIME_DELTA_MISS_WARN_THRESHOLDS.has(next.consecutiveMisses)) {
         const reasonHint = next.lastReason === 'sync_failed'
             ? '（当前会话图谱尚未同步就绪）'
-            : '（回复中未解析到有效的 <ta_graph_delta>）';
+            : (next.lastReason === 'empty_facts_shell'
+                ? '（本楼仅记录了时间与角色，未提取到具体记忆条目，请在「提取与整理」一键补缺）'
+                : '（回复中未解析到有效的 <ta_graph_delta>）');
         toast(
             `已连续 ${next.consecutiveMisses} 楼未完成实时记忆建图${reasonHint}，可点击面板「智能补缺」补建遗漏记忆。`,
             'warning'
@@ -704,10 +742,31 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
             if (!eventStoryTime) {
                 eventStoryTime = anchor?.currentLabel || anchor?.baseLabel || '';
             }
-            const rawFacts = Array.isArray(payload.facts) ? payload.facts : [];
+            const rawFacts = (Array.isArray(payload.facts) && payload.facts.length > 0)
+                ? payload.facts
+                : ((Array.isArray(payload.memories) && payload.memories.length > 0)
+                    ? payload.memories
+                    : ((Array.isArray(payload.items) && payload.items.length > 0) ? payload.items : []));
             let seq = 0;
-            const normalizedFacts = rawFacts.map(f => {
-                if (!f || typeof f !== 'object') return f;
+            const normalizedFacts = rawFacts
+                .map(raw => {
+                    if (typeof raw === 'string') {
+                        const trimmed = raw.trim();
+                        return trimmed ? { content: trimmed } : null;
+                    }
+                    if (!raw || typeof raw !== 'object') return null;
+                    if (typeof raw.content === 'string' && raw.content.trim()) {
+                        return raw;
+                    }
+                    for (const key of ['text', 'fact', 'summary', 'description', 'detail']) {
+                        if (typeof raw[key] === 'string' && raw[key].trim()) {
+                            return { ...raw, content: raw[key].trim() };
+                        }
+                    }
+                    return null;
+                })
+                .filter(Boolean)
+                .map(f => {
                 const rawId = typeof f.id === 'string'
                     ? f.id.trim()
                     : (typeof f.id === 'number' && Number.isFinite(f.id) ? String(f.id) : '');
@@ -1481,7 +1540,8 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
     const totalMessages = chat.length;
     const lastRealIdx = rawChat.findLastIndex(m => !m?.is_system);
     const tailIsAssistant = lastRealIdx >= 0 && !rawChat[lastRealIdx]?.is_user;
-    const targetFloor = ((type === 'swipe' || type === 'regenerate') && tailIsAssistant)
+    const isRewriteTurn = (type === 'swipe' || type === 'regenerate') && tailIsAssistant;
+    const targetFloor = isRewriteTurn
         ? lastRealIdx
         : (rawChat.length || totalMessages);
     const retrievalMsgId = type === 'continue' ? targetFloor : Math.max(0, targetFloor - 1);
@@ -1580,7 +1640,26 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
             const useSceneTurnTag = isSceneMode || !graph.npcs.has(resolvedNpc) || looksLikeCardTitleLabel(activeNpc);
         const turnTag = useSceneTurnTag ? 'scene' : Array.from(resolvedNpc || activeNpc, char => /[A-Za-z0-9_-]/.test(char) ? char : `u${char.codePointAt(0).toString(16)}`).join('_');
         const anchor = graph.ensureBaselineTimeAnchor(rawChat);
-        const timelineConstraint = `[当前剧情时间基准] 起始锚点：${anchor.baseLabel} | 最新已知时间：${anchor.currentLabel}（第${anchor.currentFloor}楼）。请延续该时间线在 storyTime 中写出本回合事件发生的具体时间。`;
+        let effectiveCurrentLabel = anchor.currentLabel;
+        let effectiveCurrentFloor = anchor.currentFloor;
+        if (isRewriteTurn) {
+            let latestEv = null;
+            for (const ev of graph.events.values()) {
+                if (ev.messageId <= retrievalMsgId && typeof ev.timestamp === 'string' && ev.timestamp.trim()) {
+                    if (!latestEv || ev.messageId >= latestEv.messageId) {
+                        latestEv = ev;
+                    }
+                }
+            }
+            if (latestEv) {
+                effectiveCurrentLabel = latestEv.timestamp.trim();
+                effectiveCurrentFloor = latestEv.messageId;
+            } else {
+                effectiveCurrentLabel = anchor.baseLabel;
+                effectiveCurrentFloor = 0;
+            }
+        }
+        const timelineConstraint = `[当前剧情时间基准] 起始锚点：${anchor.baseLabel} | 最新已知时间：${effectiveCurrentLabel}（第${effectiveCurrentFloor}楼）。请延续该时间线在 storyTime 中写出本回合事件发生的具体时间。`;
         const extraConstraints = [
             `- Prefix every fact ID with this assistant turn's stable identifier: turn_${targetFloor}_${turnTag}; add a per-turn sequence number. Use actual in-story character names as npcId/present (never a card pack/title label). Reuse the same stable NPC name already present in this graph; do not create alternate names for the same person.`
         ];
@@ -1616,7 +1695,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
         }
         const protagonistProfile = resolveProtagonistProfile(context, rawChat);
         const statusHintBlock = s?.statusBarEnabled !== false
-            ? buildStatusAndRelationsHintBlock(graph, context, rawChat, followState?.presentNpcs || getSceneParticipation(rawChat)?.present, 600)
+            ? buildStatusAndRelationsHintBlock(graph, context, rawChat, followState?.presentNpcs || getSceneParticipation(rawChat)?.present, 600, isRewriteTurn ? retrievalMsgId : Infinity)
             : '';
         const statusHintSuffix = statusHintBlock ? `\n\n${statusHintBlock}` : '';
         setExtensionPrompt(BUILD_PROMPT_TAG, `${buildGraphRulesText(s, protagonistProfile)}\n\n${timelineConstraint}\n\nAdditional constraints:\n${extraConstraints.join('\n')}${statusHintSuffix}${consolidateTagBlock}`, extension_prompt_types.IN_CHAT, 1);
@@ -2597,13 +2676,14 @@ const GRAPH_STATUS_BAR_ADDON = `Optional status-bar delta fields inside <ta_grap
   * Cover BOTH Protagonist↔NPC and NPC↔NPC relationships.
   * Do NOT wait for the prose to literally spell out label words like "战友/师徒/恋人": whenever two characters show a clear relationship through shared identity (e.g. fellow magical girls / 同为魔法少女), fighting side by side, cooperation, protection, mentoring, hierarchy, kinship, romance, or hostility—and it is not yet recorded in the graph (or has progressed/shifted)—proactively synthesize and output a concise Chinese label (e.g. "战友，并肩作战的魔法少女同伴").`;
 
-function buildStatusAndRelationsHintBlock(targetGraph, context, rawChat, presentIds = [], maxChars = 600) {
+function buildStatusAndRelationsHintBlock(targetGraph, context, rawChat, presentIds = [], maxChars = 600, upToFloor = Infinity) {
     if (!targetGraph || typeof targetGraph.getEffectiveStatusSnapshot !== 'function') return '';
     const { userNames, protagonistName } = resolveProtagonistIdentity(context, rawChat);
     const snap = targetGraph.getEffectiveStatusSnapshot({
         sceneParticipation: Array.isArray(presentIds) ? presentIds : [],
         protagonistName,
-        userNames
+        userNames,
+        upToFloor
     });
     if (!snap) return '';
 
@@ -5374,7 +5454,8 @@ jQuery(async () => {
                     }
                     return;
                 }
-                const messageText = pickNonBlankMessageText(msg?.extra?.transam_history_window?.original, msg?.mes);
+                const nextSwipeId = msg?.swipe_id ?? 0;
+                const messageText = pickSwipeMessageText(msg, nextSwipeId);
                 const isOocTurn = isTransAmOocReviewActive(ctx) || activeOocGenerationChats.has(chatId);
                 activeOocGenerationChats.delete(chatId);
                 if (isOocTurn) {
@@ -5413,7 +5494,6 @@ jQuery(async () => {
                     return;
                 }
                 const prevSwipeId = floorSwipeMap.get(messageIndex);
-                const nextSwipeId = msg?.swipe_id ?? 0;
                 initFloorSwipeMap(ctx.chat);
                 await enqueueGraphWrite(chatId, async () => {
                     const hasExistingFloorData = Array.from(graph.events.values()).some(ev => !ev.backfill && ev.messageId === messageIndex)
@@ -5431,20 +5511,22 @@ jQuery(async () => {
                         const restoredFromBranch = graph.switchSwipeBranch(messageIndex, prevSwipeId, nextSwipeId);
                         didRollbackOrSwitch = true;
                         if (restoredFromBranch) {
-                            const restoredMatchesStamp = Array.from(graph.events.values()).some(
-                                ev => !ev.backfill && ev.messageId === messageIndex && ev.floorStamp && floorStampMatches(msg, ev.floorStamp)
-                            );
-                            if (restoredMatchesStamp) {
+                            const restoredEvents = Array.from(graph.events.values()).filter(ev => !ev.backfill && ev.messageId === messageIndex);
+                            const restoredMatchesStamp = restoredEvents.some(ev => ev.floorStamp && floorStampMatches(msg, ev.floorStamp));
+                            const restoredHasRealFacts = Array.from(graph.facts.values()).some(f => !f.isEpisode && f.messageId === messageIndex);
+                            const existingIsShellOnly = restoredEvents.length > 0 && restoredEvents.every(ev => ev.emptyFactsShell === true) && !restoredHasRealFacts;
+                            if (restoredMatchesStamp && !existingIsShellOnly) {
                                 shouldParse = false;
                             } else {
                                 graph.rollbackFloor(messageIndex);
                             }
                         }
                     } else if (hasExistingFloorData) {
-                        const existingMatchesStamp = Array.from(graph.events.values()).some(
-                            ev => !ev.backfill && ev.messageId === messageIndex && ev.floorStamp && floorStampMatches(msg, ev.floorStamp)
-                        );
-                        if (existingMatchesStamp) {
+                        const existingEvents = Array.from(graph.events.values()).filter(ev => !ev.backfill && ev.messageId === messageIndex);
+                        const existingMatchesStamp = existingEvents.some(ev => ev.floorStamp && floorStampMatches(msg, ev.floorStamp));
+                        const existingHasRealFacts = Array.from(graph.facts.values()).some(f => !f.isEpisode && f.messageId === messageIndex);
+                        const existingIsShellOnly = existingEvents.length > 0 && existingEvents.every(ev => ev.emptyFactsShell === true) && !existingHasRealFacts;
+                        if (existingMatchesStamp && !existingIsShellOnly) {
                             shouldParse = false;
                         } else {
                             graph.rollbackFloor(messageIndex);
@@ -5459,7 +5541,14 @@ jQuery(async () => {
                         await restoreUncoveredGhostFloors(ctx, [...affectedFloors]);
                     }
                     if (changed) {
-                        resetRealtimeDeltaMiss(chatId);
+                        const parsedEvents = Array.from(graph.events.values()).filter(ev => !ev.backfill && ev.messageId === messageIndex);
+                        const parsedHasRealFacts = Array.from(graph.facts.values()).some(f => !f.isEpisode && f.messageId === messageIndex);
+                        const parsedIsShellOnly = parsedEvents.length > 0 && parsedEvents.every(ev => ev.emptyFactsShell === true) && !parsedHasRealFacts;
+                        if (parsedIsShellOnly) {
+                            recordRealtimeDeltaMiss(chatId, messageIndex, 'empty_facts_shell');
+                        } else {
+                            resetRealtimeDeltaMiss(chatId);
+                        }
                         await persistCurrentGraph(chatId);
                         await syncGhostHiddenFloors(getContext());
                     } else {
@@ -5481,14 +5570,20 @@ jQuery(async () => {
                 const initCtx = getContext();
                 const chatId = initCtx?.chatId;
                 if (!chatId) return;
+                const hadTrackedSwipe = floorSwipeMap.has(messageIndex);
+                const prevTrackedSwipeId = floorSwipeMap.get(messageIndex);
+                let didSync = false;
                 if (activeGraphChatId !== chatId) {
+                    didSync = true;
                     const synced = await ensureChatGraphSynced(chatId);
                     if (!synced) return;
                 }
                 const ctx = getContext();
                 const msg = ctx?.chat?.[messageIndex];
                 if (!msg || ctx?.chatId !== chatId || activeGraphChatId !== chatId) return;
-                const prevSwipeId = floorSwipeMap.get(messageIndex) ?? 0;
+                const prevSwipeId = didSync
+                    ? (hadTrackedSwipe ? prevTrackedSwipeId : undefined)
+                    : (hadTrackedSwipe ? prevTrackedSwipeId : floorSwipeMap.get(messageIndex));
                 const nextSwipeId = msg?.swipe_id ?? 0;
                 initFloorSwipeMap(ctx.chat);
                 await enqueueGraphWrite(chatId, async () => {
@@ -5498,16 +5593,36 @@ jQuery(async () => {
                             for (const pIdx of ev.coveredPairFloors) affectedFloors.add(pIdx);
                         }
                     }
-                    const restored = graph.switchSwipeBranch(messageIndex, prevSwipeId, nextSwipeId);
-                    if (!restored) {
-                        const rawText = pickNonBlankMessageText(
-                            msg.swipe_info?.[nextSwipeId]?.transam_history_window?.original,
-                            msg.extra?.transam_history_window?.original,
-                            msg.mes
-                        );
+                    const restored = (prevSwipeId !== undefined && prevSwipeId !== nextSwipeId)
+                        ? graph.switchSwipeBranch(messageIndex, prevSwipeId, nextSwipeId)
+                        : false;
+                    const restoredEvents = Array.from(graph.events.values()).filter(ev => !ev.backfill && ev.messageId === messageIndex);
+                    const restoredMatchesStamp = restoredEvents.some(ev => ev.floorStamp && floorStampMatches(msg, ev.floorStamp));
+                    const restoredHasRealFacts = Array.from(graph.facts.values()).some(f => !f.isEpisode && f.messageId === messageIndex);
+                    const restoredIsShellOnly = restoredEvents.length > 0 && restoredEvents.every(ev => ev.emptyFactsShell === true) && !restoredHasRealFacts;
+                    const alreadyValidForTarget = (restored || prevSwipeId === nextSwipeId)
+                        && restoredMatchesStamp
+                        && !restoredIsShellOnly;
+                    if (!alreadyValidForTarget) {
+                        if (restoredEvents.length > 0 || restoredHasRealFacts) {
+                            graph.rollbackFloor(messageIndex);
+                        }
+                        const rawText = pickSwipeMessageText(msg, nextSwipeId);
                         if (rawText) {
                             const changed = await parseAndApplyGraphMarkup(rawText, messageIndex, graph, { stamp: floorStamp(msg), rawChat: ctx.chat, cardTitle: activeCardTitleForFilter(ctx) });
-                            if (changed) resetRealtimeDeltaMiss(chatId);
+                            const isEligibleAssistant = Boolean(msg && !msg.is_user && !msg.is_system);
+                            if (changed) {
+                                const parsedEvents = Array.from(graph.events.values()).filter(ev => !ev.backfill && ev.messageId === messageIndex);
+                                const parsedHasRealFacts = Array.from(graph.facts.values()).some(f => !f.isEpisode && f.messageId === messageIndex);
+                                const parsedIsShellOnly = parsedEvents.length > 0 && parsedEvents.every(ev => ev.emptyFactsShell === true) && !parsedHasRealFacts;
+                                if (parsedIsShellOnly) {
+                                    recordRealtimeDeltaMiss(chatId, messageIndex, 'empty_facts_shell');
+                                } else {
+                                    resetRealtimeDeltaMiss(chatId);
+                                }
+                            } else if (isEligibleAssistant) {
+                                recordRealtimeDeltaMiss(chatId, messageIndex, /<ta_graph_delta\b/i.test(rawText) ? 'invalid_or_truncated_delta' : 'missing_delta');
+                            }
                         }
                     }
                     await restoreUncoveredGhostFloors(ctx, [...affectedFloors]);
@@ -5538,7 +5653,7 @@ jQuery(async () => {
                         }
                     }
                     graph.rollbackFloor(messageIndex);
-                    const rawText = pickNonBlankMessageText(msg.extra?.transam_history_window?.original, msg.mes);
+                    const rawText = pickSwipeMessageText(msg, msg?.swipe_id ?? 0);
                     if (rawText) {
                         const changed = await parseAndApplyGraphMarkup(rawText, messageIndex, graph, { stamp: floorStamp(msg), rawChat: ctx.chat, cardTitle: activeCardTitleForFilter(ctx) });
                         if (changed) resetRealtimeDeltaMiss(chatId);
