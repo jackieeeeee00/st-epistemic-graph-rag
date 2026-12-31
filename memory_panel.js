@@ -23,6 +23,7 @@ let popup = null;
 let apiDirty = { summary: false, vector: false };
 let pendingMetaSave = null;
 let activeTab = 'memories';
+let lastPanelChatId = '';
 let selectedNpcId = '';
 let seedPreview = null;
 let mergeDraft = null;
@@ -271,6 +272,24 @@ function loadShujukuPreviewIntoPanel({ source, rawJson = '', isolationKey = unde
     shujukuDraft.resultError = false;
     renderShujukuPreview(panel);
     return true;
+}
+
+function resetShujukuDraft() {
+    shujukuDraft = {
+        source: '',
+        rawJson: '',
+        isolationKey: undefined,
+        preview: null,
+        selectedKeys: new Set(),
+        mode: 'direct',
+        knowerMode: 'mentioned',
+        presenceMode: 'auto_latest',
+        createEpisodes: true,
+        running: false,
+        progressText: '',
+        resultText: '',
+        resultError: false
+    };
 }
 
 function resetBaiBaiDraft() {
@@ -743,7 +762,7 @@ function panelHtml(state = {}) {
     const orphanedBooksLabel = orphanedBooks.length ? `《${orphanedBooks.join('、')}》` : '';
     const timelineLabel = inspector.timeAnchor?.currentLabel ? ` · 时间轴：${escapeHtml(inspector.timeAnchor.currentLabel)}` : '';
     const chatLabel = inspector.chatId || state.chatName || (state.hasChat ? '当前聊天' : '未打开聊天');
-    const version = "v0.9.0-dev.17";
+    const version = "v0.9.0-dev.18";
     const snapRelCount = typeof actions?.getStatusSnapshot === 'function'
         ? (actions.getStatusSnapshot()?.relations?.length || 0)
         : 0;
@@ -829,7 +848,7 @@ function memoriesTabHtml(state = {}) {
         </aside>
 
         <!-- Right Workbench -->
-        <main class="eg-memory-workbench${mobileHeaderCollapsed ? ' is-mobile-header-collapsed' : ''}">
+        <main class="eg-memory-workbench${mobileHeaderCollapsed ? ' is-mobile-header-collapsed' : ''}" data-wb="workbench">
           <!-- Mobile strip -->
           <div class="eg-mobile-npc-bar">
             <div class="eg-mobile-npc-bar-top">
@@ -932,10 +951,43 @@ function memoriesTabHtml(state = {}) {
       </div>
     </div>`;
 }
+function relationsHeaderHtml() {
+    return `
+      <div class="eg-profile-card" data-wb="relationsHeader">
+        <div class="eg-profile-head">
+          <div class="eg-profile-title-wrap">
+            <span class="eg-profile-name">🔗 人物关系网</span>
+            <span class="eg-tag" data-wb="relCountTag">共 0 组 / 0 条</span>
+          </div>
+          <div class="eg-btn-row">
+            <button type="button" class="eg-btn eg-btn-accent" data-action="toggleRelAddForm">+ 新增关系</button>
+          </div>
+        </div>
+        <div class="eg-rel-filter-bar">
+          <div class="eg-filter-pills" role="group" aria-label="关系范围筛选">
+            <button type="button" class="eg-filter-pill active" data-action="setRelScope" data-rel-scope="present">📍 仅看在场</button>
+            <button type="button" class="eg-filter-pill" data-action="setRelScope" data-rel-scope="protagonist">🧑 主角相关</button>
+            <button type="button" class="eg-filter-pill" data-action="setRelScope" data-rel-scope="all">🌐 全部</button>
+          </div>
+          <div class="eg-rel-filter-controls">
+            <select class="eg-text-pole" data-rel="focusNpc" aria-label="聚焦角色">
+              <option value="">🔍 聚焦某位角色…</option>
+            </select>
+            <div class="eg-search-box" style="flex:1;min-width:150px;">
+              <span class="eg-search-icon">🔎</span>
+              <input type="search" class="text_pole" data-rel="search" value="" placeholder="搜索人名或关系说明…">
+            </div>
+          </div>
+        </div>
+      </div>`;
+}
 function relationsTabHtml() {
     return `
     <div class="eg-tab-body" data-tabpanel="relations" role="tabpanel">
-      <div class="eg-rel-board" data-wb="relationsBoard"></div>
+      <div class="eg-rel-board" data-wb="relationsBoard">
+        ${relationsHeaderHtml()}
+        <div data-wb="relationsBody"></div>
+      </div>
     </div>`;
 }
 function backfillTabHtml(state = {}) {
@@ -2136,38 +2188,36 @@ function renderRelationsTab(panel, state = {}) {
         </div>
       </div>` : '';
 
-    board.innerHTML = `
-      <div class="eg-profile-card">
-        <div class="eg-profile-head">
-          <div class="eg-profile-title-wrap">
-            <span class="eg-profile-name">🔗 人物关系网</span>
-            <span class="eg-tag">共 ${allPairs.length} 组 / ${rawRelations.length} 条</span>
-          </div>
-          <div class="eg-btn-row">
-            <button type="button" class="eg-btn eg-btn-accent" data-action="toggleRelAddForm">${relAddOpen ? '收起表单' : '+ 新增关系'}</button>
-          </div>
-        </div>
-        <div class="eg-rel-filter-bar">
-          <div class="eg-filter-pills" role="group" aria-label="关系范围筛选">
-            <button type="button" class="eg-filter-pill ${relScope === 'present' ? 'active' : ''}" data-action="setRelScope" data-rel-scope="present">📍 仅看在场</button>
-            <button type="button" class="eg-filter-pill ${relScope === 'protagonist' ? 'active' : ''}" data-action="setRelScope" data-rel-scope="protagonist">🧑 主角相关</button>
-            <button type="button" class="eg-filter-pill ${relScope === 'all' ? 'active' : ''}" data-action="setRelScope" data-rel-scope="all">🌐 全部</button>
-          </div>
-          <div class="eg-rel-filter-controls">
-            <select class="eg-text-pole" data-rel="focusNpc" aria-label="聚焦角色">
-              <option value="">🔍 聚焦某位角色…</option>
-              ${participants.map(p => `<option value="${escapeHtml(p.id)}" ${p.id === focusNormalized ? 'selected' : ''}>${escapeHtml(p.name)}</option>`).join('')}
-            </select>
-            <div class="eg-search-box" style="flex:1;min-width:150px;">
-              <span class="eg-search-icon">🔎</span>
-              <input type="search" class="text_pole" data-rel="search" value="${escapeHtml(relSearchQuery)}" placeholder="搜索人名或关系说明…">
-            </div>
-          </div>
-        </div>
-      </div>
-      ${addFormHtml}
-      ${bodyHtml}
-    `;
+    let relBody = board.querySelector('[data-wb="relationsBody"]');
+    if (!relBody) {
+        board.innerHTML = `${relationsHeaderHtml()}<div data-wb="relationsBody"></div>`;
+        relBody = board.querySelector('[data-wb="relationsBody"]');
+    }
+    const countTag = board.querySelector('[data-wb="relCountTag"]');
+    if (countTag) countTag.textContent = `共 ${allPairs.length} 组 / ${rawRelations.length} 条`;
+    const toggleAddBtn = board.querySelector('[data-action="toggleRelAddForm"]');
+    if (toggleAddBtn) toggleAddBtn.textContent = relAddOpen ? '收起表单' : '+ 新增关系';
+    board.querySelectorAll('[data-action="setRelScope"]').forEach(pill => {
+        const pillScope = pill.dataset?.relScope || pill.getAttribute?.('data-rel-scope') || '';
+        pill.classList?.toggle?.('active', pillScope === relScope);
+    });
+    const focusSelect = board.querySelector('[data-rel="focusNpc"]');
+    if (focusSelect) {
+        const optionsHtml = `<option value="">🔍 聚焦某位角色…</option>${participants.map(p => `<option value="${escapeHtml(p.id)}" ${p.id === focusNormalized ? 'selected' : ''}>${escapeHtml(p.name)}</option>`).join('')}`;
+        if (focusSelect.dataset?.participantsHtml !== optionsHtml) {
+            focusSelect.innerHTML = optionsHtml;
+            if (focusSelect.dataset) focusSelect.dataset.participantsHtml = optionsHtml;
+        }
+        const nextFocusVal = focusNormalized || '';
+        if (focusSelect.value !== nextFocusVal) focusSelect.value = nextFocusVal;
+    }
+    const searchInput = board.querySelector('input[data-rel="search"]');
+    if (searchInput && searchInput.value !== relSearchQuery) {
+        searchInput.value = relSearchQuery;
+    }
+    if (relBody) {
+        relBody.innerHTML = `${addFormHtml}${bodyHtml}`;
+    }
 }
 
 function renderWorkbench(state = {}, { listOnly = false } = {}) {
@@ -3217,24 +3267,24 @@ async function handleClick(event) {
                 || null;
             const inputs = form ? [...form.querySelectorAll('input[data-panel-batch-input]')] : [];
             const patch = {};
-            const fallbackPatch = {};
             for (const inp of inputs) {
                 const fKey = inp.dataset?.panelBatchInput || inp.getAttribute?.('data-panel-batch-input');
                 if (!fKey) continue;
                 const val = String(inp.value ?? '');
                 const initVal = inp.dataset?.initialValue ?? inp.getAttribute?.('data-initial-value') ?? '';
-                fallbackPatch[fKey] = val;
                 if (val !== initVal) patch[fKey] = val;
             }
-            const finalPatch = Object.keys(patch).length > 0 ? patch : fallbackPatch;
-            if (Object.keys(finalPatch).length > 0) {
-                if (typeof actions?.setStatusOverridesBatch === 'function') {
-                    const res = await actions.setStatusOverridesBatch(targetId, finalPatch);
-                    if (res?.ok === false) throw new Error('保存状态失败');
-                } else if (typeof actions?.setStatusOverride === 'function') {
-                    for (const [fKey, fVal] of Object.entries(finalPatch)) {
-                        await actions.setStatusOverride(targetId, fKey, fVal);
-                    }
+            if (Object.keys(patch).length === 0) {
+                panelBatchEditingNpcId = '';
+                refreshMemoryPanel({ force: true });
+                return;
+            }
+            if (typeof actions?.setStatusOverridesBatch === 'function') {
+                const res = await actions.setStatusOverridesBatch(targetId, patch);
+                if (res?.ok === false) throw new Error('保存状态失败');
+            } else if (typeof actions?.setStatusOverride === 'function') {
+                for (const [fKey, fVal] of Object.entries(patch)) {
+                    await actions.setStatusOverride(targetId, fKey, fVal);
                 }
             }
             panelBatchEditingNpcId = '';
@@ -3280,7 +3330,14 @@ async function handleClick(event) {
             const field = button.dataset.field || '';
             if (!targetId || !field) return;
             if (typeof actions?.clearStatusOverride === 'function') {
-                await actions.clearStatusOverride(targetId, field);
+                const res = await actions.clearStatusOverride(targetId, field);
+                if (!res || res.ok === false) {
+                    const msg = res?.reason === 'backfill_running'
+                        ? '记忆补缺进行中，请稍后再试'
+                        : (res?.message || '恢复自动追踪失败');
+                    setNotice(msg, 'error', 0);
+                    return;
+                }
             }
             panelInlineStatus = null;
             setNotice('✓ 已恢复自动追踪', 'ok');
@@ -3467,7 +3524,14 @@ async function handleClick(event) {
             const from = button.dataset.relFrom || '';
             const to = button.dataset.relTo || '';
             if (!from || !to || typeof actions?.clearRelationOverride !== 'function') return;
-            await actions.clearRelationOverride(from, to);
+            const res = await actions.clearRelationOverride(from, to);
+            if (!res || res.ok === false) {
+                const msg = res?.reason === 'backfill_running'
+                    ? '记忆补缺进行中，请稍后再试'
+                    : (res?.message || '恢复剧情自动关系失败');
+                setNotice(msg, 'error', 0);
+                return;
+            }
             setNotice('✓ 已恢复剧情自动关系', 'ok');
             refreshMemoryPanel();
             return;
@@ -3973,12 +4037,17 @@ async function handleClick(event) {
         } else if (action === 'unconsolidateEpisode') {
             const factId = button.dataset.factId;
             if (!factId || !actions?.unconsolidateEpisode) return;
-            const ok = await actions.unconsolidateEpisode(factId);
-            if (ok) {
-                expandedEpisodeIds.delete(factId);
-                refreshMemoryPanel();
-                setNotice('✓ 已解除大事件合并，恢复原始细节', 'ok');
+            const res = await actions.unconsolidateEpisode(factId);
+            if (!res || res.ok === false) {
+                const msg = res?.reason === 'backfill_running'
+                    ? '记忆补缺进行中，请稍后再试'
+                    : (res?.message || '解除大事件合并失败');
+                setNotice(msg, 'error', 0);
+                return;
             }
+            expandedEpisodeIds.delete(factId);
+            refreshMemoryPanel();
+            setNotice('✓ 已解除大事件合并，恢复原始细节', 'ok');
         } else if (action === 'runEpisodeConsolidation') {
             if (!actions?.runEpisodeConsolidation) throw new Error('当前版本暂不支持批量合并整理');
             button.disabled = true;
@@ -4019,10 +4088,15 @@ async function handleClick(event) {
             const cur = button.dataset.isCore === '1';
             if (!factId || !actions?.toggleFactCore) return;
             const res = await actions.toggleFactCore(factId, !cur);
-            if (res?.ok) {
-                refreshMemoryPanel();
-                setNotice(res.isCore ? '⭐ 已标为核心记忆（常驻提示词顶部）' : '☆ 已取消核心记忆标记', 'ok');
+            if (!res || res.ok === false) {
+                const msg = res?.reason === 'backfill_running'
+                    ? '记忆补缺进行中，请稍后再试'
+                    : (res?.message || '切换核心记忆失败');
+                setNotice(msg, 'error', 0);
+                return;
             }
+            refreshMemoryPanel();
+            setNotice(res.isCore ? '⭐ 已标为核心记忆（常驻提示词顶部）' : '☆ 已取消核心记忆标记', 'ok');
         } else if (action === 'toggleFactProtagonistKnown') {
             const factId = button.dataset.factId;
             const nextKnown = button.dataset.nextKnown === '1';
@@ -4039,16 +4113,32 @@ async function handleClick(event) {
             const npcId = selectedNpcId;
             if (!npcId || npcId === '__ALL__' || npcId === '__USER__') return;
             if (!factId || !actions?.revokeNpcFact) return;
-            await actions.revokeNpcFact(npcId, factId);
+            const res = await actions.revokeNpcFact(npcId, factId);
+            if (!res || res.ok === false) {
+                const msg = res?.reason === 'backfill_running'
+                    ? '记忆补缺进行中，请稍后再试'
+                    : (res?.message || '忘却记忆失败');
+                setNotice(msg, 'error', 0);
+                return;
+            }
             if (editingFactId === factId) {
                 editingFactId = '';
                 editingFactDraft = null;
             }
-            setNotice(`✓ 已让「${npcId}」忘却该条记忆`, 'ok');
+            const npcs = actions?.getState?.()?.inspector?.npcs || [];
+            const npcName = npcs.find(n => n?.id === npcId)?.name || npcId;
+            setNotice(`✓ 已让「${npcName}」忘却该条记忆`, 'ok');
         } else if (action === 'deleteFact') {
             const factId = button.dataset.factId;
             if (!factId || !actions?.deleteFact) return;
-            await actions.deleteFact(factId);
+            const res = await actions.deleteFact(factId);
+            if (!res || res.ok === false) {
+                const msg = res?.reason === 'backfill_running'
+                    ? '记忆补缺进行中，请稍后再试'
+                    : (res?.message || '删除记忆失败');
+                setNotice(msg, 'error', 0);
+                return;
+            }
             if (editingFactId === factId) {
                 editingFactId = '';
                 editingFactDraft = null;
@@ -4111,8 +4201,7 @@ async function handleClick(event) {
             renderShujukuPreview(root());
             return;
         } else if (action === 'shujukuClosePreview') {
-            shujukuDraft.preview = null;
-            shujukuDraft.progressText = '';
+            resetShujukuDraft();
             renderShujukuPreview(root());
             return;
         } else if (action === 'shujukuRunImport') {
@@ -4291,11 +4380,32 @@ function bindPanel() {
         renderNarratorCandidates(panel, actions.getState());
     });
 
+    const syncFactEditorDraft = (editorBox) => {
+        if (!editorBox) return;
+        const fId = editorBox.dataset.factId || editingFactId;
+        if (!fId) return;
+        const knowersWrap = editorBox.querySelector('[data-role="edit-knowers"]');
+        const knowers = knowersWrap
+            ? Array.from(editorBox.querySelectorAll('input[data-role="edit-knower-checkbox"]:checked')).map(cb => cb.value)
+            : editingFactDraft?.knowers;
+        editingFactDraft = {
+            factId: fId,
+            content: String(editorBox.querySelector('[data-role="edit-content"]')?.value ?? ''),
+            distortedContent: editorBox.querySelector('[data-role="edit-distorted"]')
+                ? String(editorBox.querySelector('[data-role="edit-distorted"]')?.value ?? '')
+                : undefined,
+            entities: String(editorBox.querySelector('[data-role="edit-entities"]')?.value ?? ''),
+            keywords: String(editorBox.querySelector('[data-role="edit-keywords"]')?.value ?? ''),
+            ...(knowers !== undefined ? { knowers } : {})
+        };
+    };
+
     panel.addEventListener('keydown', event => {
         const targetTag = String(event.target?.tagName || '').toUpperCase();
         if (targetTag === 'INPUT' || targetTag === 'TEXTAREA' || targetTag === 'SELECT') {
             event.stopPropagation?.();
         }
+        if (event.isComposing || event.keyCode === 229) return;
         const tabBtn = event.target.closest('[role="tab"]');
         if (tabBtn && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {
             event.preventDefault();
@@ -4360,6 +4470,11 @@ function bindPanel() {
     panel.addEventListener('change', async event => {
         const target = event.target;
     const panel = root();
+        const editorBox = target.closest?.('.eg-fact-editor');
+        if (editorBox) {
+            syncFactEditorDraft(editorBox);
+            return;
+        }
         if (target.matches('[data-rel="focusNpc"]')) {
             relFocusNpcId = target.value || '';
             relRenderLimit = REL_PAGE_SIZE;
@@ -4569,18 +4684,7 @@ function bindPanel() {
         }
         const editorBox = target.closest('.eg-fact-editor');
         if (editorBox) {
-            const fId = editorBox.dataset.factId || editingFactId;
-            if (fId) {
-                editingFactDraft = {
-                    factId: fId,
-                    content: String(editorBox.querySelector('[data-role="edit-content"]')?.value ?? ''),
-                    distortedContent: editorBox.querySelector('[data-role="edit-distorted"]')
-                        ? String(editorBox.querySelector('[data-role="edit-distorted"]')?.value ?? '')
-                        : undefined,
-                    entities: String(editorBox.querySelector('[data-role="edit-entities"]')?.value ?? ''),
-                    keywords: String(editorBox.querySelector('[data-role="edit-keywords"]')?.value ?? '')
-                };
-            }
+            syncFactEditorDraft(editorBox);
             return;
         }
         const api = target.closest('.egm-api');
@@ -4597,9 +4701,13 @@ function bindPanel() {
     if (typeof window !== 'undefined' && window.visualViewport) {
         const vv = window.visualViewport;
         const setVh = () => {
-            const vh = `${vv.height}px`;
+            const vh = `${Math.round(vv.height)}px`;
+            const vvTop = `${Math.max(0, Math.round(vv.offsetTop || 0))}px`;
+            const vvOffsetBottom = `${Math.max(0, Math.round((window.innerHeight || vv.height) - vv.height - (vv.offsetTop || 0)))}px`;
             panel.style?.setProperty?.('--eg-vh', vh);
             panel.closest?.('.popup')?.style?.setProperty?.('--eg-vh', vh);
+            document?.documentElement?.style?.setProperty?.('--eg-vv-top', vvTop);
+            document?.documentElement?.style?.setProperty?.('--eg-vv-offset-bottom', vvOffsetBottom);
         };
         vv.addEventListener?.('resize', setVh);
         vv.addEventListener?.('scroll', setVh);
@@ -4607,7 +4715,12 @@ function bindPanel() {
         viewportCleanup = () => {
             vv.removeEventListener?.('resize', setVh);
             vv.removeEventListener?.('scroll', setVh);
+            document?.documentElement?.style?.setProperty?.('--eg-vv-top', '0px');
+            document?.documentElement?.style?.setProperty?.('--eg-vv-offset-bottom', '0px');
         };
+    } else {
+        document?.documentElement?.style?.setProperty?.('--eg-vv-top', '0px');
+        document?.documentElement?.style?.setProperty?.('--eg-vv-offset-bottom', '0px');
     }
     
     // Theme detector
@@ -4732,6 +4845,7 @@ function isUserEditingInContainer(el) {
     if (!active) return false;
     const tag = String(active.tagName || '').toUpperCase();
     if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') return false;
+    if (active.matches?.('[data-wb="search"], [data-rel="search"]')) return false;
     if (typeof el.contains === 'function') {
         try { return Boolean(el.contains(active)); } catch {}
     }
@@ -4748,6 +4862,23 @@ export function refreshMemoryPanel(options = {}) {
     if (!panel || !actions?.getState) return;
     const state = actions.getState();
     const inspector = state.inspector || {};
+    const nextChatId = typeof inspector.chatId === 'string' ? inspector.chatId.trim() : '';
+    const chatChanged = Boolean(nextChatId && lastPanelChatId && nextChatId !== lastPanelChatId);
+    if (nextChatId) {
+        lastPanelChatId = nextChatId;
+    }
+    if (chatChanged) {
+        panelInlineStatus = null;
+        panelBatchEditingNpcId = '';
+        renamingNpcId = '';
+        editingFactId = '';
+        editingFactDraft = null;
+        relEditingKey = '';
+        relReverseAddingKey = '';
+        relAddOpen = false;
+        resetShujukuDraft();
+        resetBaiBaiDraft();
+    }
     const factCount = Number(inspector.factCount ?? state.factCount) || 0;
     const npcCount = Array.isArray(inspector.npcs) ? inspector.npcs.length : 0;
     const coveredFloorCount = Number(inspector.coveredFloorCount) || 0;
@@ -4983,9 +5114,15 @@ export function refreshMemoryPanel(options = {}) {
         }
     }
 
-    const force = Boolean(options?.force);
+    const force = Boolean(options?.force) || chatChanged;
     const workbenchEl = panel.querySelector('[data-wb="workbench"]');
-    const editingWorkbench = Boolean(panelInlineStatus || panelBatchEditingNpcId || renamingNpcId || isUserEditingInContainer(workbenchEl));
+    const editingWorkbench = Boolean(
+        panelInlineStatus
+        || panelBatchEditingNpcId
+        || renamingNpcId
+        || (editingFactId && workbenchEl?.querySelector?.('.eg-fact-editor'))
+        || isUserEditingInContainer(workbenchEl)
+    );
     if (force || !editingWorkbench) {
         renderWorkbench(state);
     }
@@ -5079,6 +5216,8 @@ export function openMemoryCenter(initialTab = 'memories', options = {}) {
     mergeDraft = null;
     mergePreview = null;
     mergePreviewSeq++;
+    lastPanelChatId = String(actions.getState()?.inspector?.chatId || '').trim();
+    resetShujukuDraft();
     resetBaiBaiDraft();
     resetClearConfirm();
     let createdPopup = null;
@@ -5111,6 +5250,9 @@ export function openMemoryCenter(initialTab = 'memories', options = {}) {
             coreRenderLimit = CORE_PAGE_SIZE;
             lastFeedFilterKey = '';
             mergePreviewSeq++;
+            lastPanelChatId = '';
+            resetShujukuDraft();
+            resetBaiBaiDraft();
             popup = null;
             activePopup = null;
             actions?.onPanelStateChange?.(false);

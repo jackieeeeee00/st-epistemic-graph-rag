@@ -304,10 +304,13 @@
   .popup:has(#eg-memory-panel).large_dialogue_popup {
     width: 100vw !important;
     max-width: 100vw !important;
-    height: fit-content !important;
+    height: calc(var(--eg-vh, 100dvh) - env(safe-area-inset-top, 0px)) !important;
     max-height: calc(var(--eg-vh, 100dvh) - env(safe-area-inset-top, 0px)) !important;
-    margin: auto 0 0 0 !important;
-    inset: auto 0 0 0 !important;
+    top: calc(var(--eg-vv-top, 0px) + env(safe-area-inset-top, 0px)) !important;
+    right: 0 !important;
+    bottom: auto !important;
+    left: 0 !important;
+    margin: 0 !important;
     border-radius: 20px 20px 0 0 !important;
   }
 }
@@ -330,6 +333,7 @@
 }
 
 .eg-panel-modal {
+  position: relative;
   width: 100%;
   max-width: 1040px;
   height: calc(var(--eg-vh-real) - 40px);
@@ -2675,6 +2679,18 @@ button.eg-knower-tag:hover,
   box-shadow: 0 10px 28px rgba(0, 0, 0, 0.42);
 }
 
+.eg-sbar-error {
+  margin: 0 0 8px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--eg-danger, #d35f5f) 45%, transparent);
+  background: color-mix(in srgb, var(--eg-danger, #d35f5f) 14%, transparent);
+  color: var(--eg-danger, #f28b82);
+  font-size: 12px;
+  line-height: 1.45;
+  word-break: break-word;
+}
+
 .eg-sbar-tabs-bar {
   display: flex;
   align-items: center;
@@ -3331,6 +3347,20 @@ button.eg-knower-tag:hover,
   .eg-sbar-drawer {
     backdrop-filter: none !important;
     -webkit-backdrop-filter: none !important;
+  }
+  .eg-panel-modal,
+  .eg-drawer-sheet,
+  .eg-sbar-drawer {
+    background-color: #14161e;
+    background-image: linear-gradient(var(--eg-bg), var(--eg-bg));
+  }
+  [data-eg-theme="light"] .eg-panel-modal,
+  .eg-panel-modal[data-eg-theme="light"],
+  [data-eg-theme="light"] .eg-drawer-sheet,
+  [data-eg-theme="light"] .eg-sbar-drawer,
+  .eg-sbar[data-eg-theme="light"] .eg-sbar-drawer {
+    background-color: #f7f8fb;
+    background-image: linear-gradient(var(--eg-bg), var(--eg-bg));
   }
   .eg-panel-modal {
     box-shadow: 0 4px 12px rgba(0,0,0,0.28);
