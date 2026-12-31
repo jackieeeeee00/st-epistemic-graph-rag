@@ -907,7 +907,9 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
                 status: rawStatus,
                 relations: rawRelations
             }, {
-                isFilteredCardTitle: (name) => isFilteredCardTitle(name) || looksLikeCardTitleLabel(name)
+                isFilteredCardTitle: (name) => isFilteredCardTitle(name) || looksLikeCardTitleLabel(name),
+                protagonistNames: [...effectiveUserNames],
+                protagonistName: protagonistProfile?.protagonistName || ''
             });
             if (isEmptyFactsShell) {
                 log('空壳建图拦截（仅有时间/角色但 0 条事实），暂不标记已覆盖，可在智能补缺补全', eventId, '正文长度=', storyProseLen);
@@ -3886,13 +3888,14 @@ const wandActions = {
             }
             const { userNames } = resolveProtagonistIdentity(getContext(), getContext()?.chat);
             let cleared = false;
-            if (npcId === '__USER__' || isUserIdentity(npcId, userNames)) {
+            if (npcId === '__USER__' || isProtagonistOrUserIdentity(npcId, userNames, graph)) {
                 for (const uid of userNames) {
-                    if (graph.clearManualStatusOverride(uid, field)) cleared = true;
+                    if (graph.clearManualStatusOverride(uid, field, userNames)) cleared = true;
                 }
-                if (graph.clearManualStatusOverride(npcId, field)) cleared = true;
+                if (graph.clearManualStatusOverride('__USER__', field, userNames)) cleared = true;
+                if (npcId !== '__USER__' && graph.clearManualStatusOverride(npcId, field, userNames)) cleared = true;
             } else {
-                cleared = graph.clearManualStatusOverride(npcId, field);
+                cleared = graph.clearManualStatusOverride(npcId, field, userNames);
             }
             if (cleared) {
                 if (mounted && currentChatId() === chatId) {

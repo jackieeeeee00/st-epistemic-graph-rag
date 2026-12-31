@@ -409,7 +409,7 @@ export function detectBaiBaiBookSource(ctx, { api } = {}) {
                 ? cloneJson(floorDto.memory.delta)
                 : (isPlainObject(rawLeaf?.delta) ? cloneJson(rawLeaf.delta) : {});
             if (Array.isArray(delta.varOps) && delta.varOps.length > 0) hasVarOps = true;
-            const isSeed = Boolean(rawLeaf?.seed);
+            const isSeed = Boolean(floorDto?.memory?.seed ?? rawLeaf?.seed ?? rawLeaf?.isSeed);
             const leaf = {
                 id: leafId,
                 text: typeof floorDto.memory.summary === 'string'
@@ -442,7 +442,7 @@ export function detectBaiBaiBookSource(ctx, { api } = {}) {
             }
             const delta = isPlainObject(rawLeaf.delta) ? cloneJson(rawLeaf.delta) : {};
             if (Array.isArray(delta.varOps) && delta.varOps.length > 0) hasVarOps = true;
-            const isSeed = Boolean(rawLeaf.seed);
+            const isSeed = Boolean(floorDto?.memory?.seed ?? rawLeaf?.seed ?? rawLeaf?.isSeed);
             const leaf = {
                 id: rawLeaf.id.trim(),
                 text: typeof rawLeaf.text === 'string' ? rawLeaf.text : '',
@@ -560,6 +560,28 @@ function compileLeafPayload(leaf, state, options) {
     const timestamp = normalizeTimestamp(leaf, delta);
     const location = normalizeLocation(delta);
 
+    const absentStateRe = /睡觉|熟睡|睡着|沉睡|入睡|昏迷|昏睡|晕倒|失去意识|不在场|已离开|切视角/;
+    let protagonistPresent = undefined;
+    if (!leaf.isSeed) {
+        const protoCondition = typeof delta.protagonist?.condition === 'string'
+            ? delta.protagonist.condition.trim()
+            : '';
+        const protoStateText = typeof delta.protagonist?.state === 'string'
+            ? delta.protagonist.state.trim()
+            : (typeof delta.protagonistState === 'string' ? delta.protagonistState.trim() : '');
+        const explicitAbsentByScene = isPlainObject(delta.sceneFocus) && delta.sceneFocus.protagonistPresent === false;
+        const explicitAbsentByDelta = delta.protagonistPresent === false;
+        const sceneFocusTextForAbsence = isPlainObject(delta.sceneFocus)
+            ? [delta.sceneFocus.situation, delta.sceneFocus.currentFocus].filter(v => typeof v === 'string').join(' ')
+            : '';
+        const isProtagonistAbsent = explicitAbsentByScene
+            || explicitAbsentByDelta
+            || absentStateRe.test(protoCondition)
+            || absentStateRe.test(protoStateText)
+            || /主角不在场|切视角|离开现场|主角已离开|主角昏迷|主角熟睡/.test(sceneFocusTextForAbsence);
+        protagonistPresent = !isProtagonistAbsent;
+    }
+
     const facts = [];
     const epistemicGrants = [];
     const statusDelta = {};
@@ -623,6 +645,7 @@ function compileLeafPayload(leaf, state, options) {
             id: factId,
             content: summaryText,
             entities: [...sceneParticipants],
+            ...(protagonistPresent === true ? { protagonistKnown: true } : {}),
             timestamp,
         }, grants, sceneParticipants.length === 0);
     }
@@ -641,6 +664,7 @@ function compileLeafPayload(leaf, state, options) {
             id: factId,
             content: focusText,
             entities: [...sceneParticipants],
+            ...(protagonistPresent === true ? { protagonistKnown: true } : {}),
             timestamp,
         }, grants, sceneParticipants.length === 0);
     }
@@ -715,7 +739,7 @@ function compileLeafPayload(leaf, state, options) {
                 content: `${npcId}档案：${profileText}`,
                 entities: [npcId],
                 isCore: Boolean(n.important),
-                ...(leaf.isSeed === true ? { protagonistKnown: false } : {}),
+                ...(leaf.isSeed === true ? { protagonistKnown: false } : (protagonistPresent === true ? { protagonistKnown: true } : {})),
                 timestamp,
             }, grants, false);
         }
@@ -787,7 +811,13 @@ function compileLeafPayload(leaf, state, options) {
                     const locText = entry.location ? `存放于${entry.location}` : '未随身携带';
                     const content = `物品「${entry.name}」×${entry.qty}（${locText}${entry.desc ? '；' + entry.desc : ''}）`;
                     const grants = sceneParticipants.map(p => ({ npcId: p, factId, sourceType: 'WITNESS', learnedAtMsg: messageId }));
-                    pushFactWithGrants({ id: factId, content, entities: [...sceneParticipants], timestamp }, grants, sceneParticipants.length === 0);
+                    pushFactWithGrants({
+                        id: factId,
+                        content,
+                        entities: [...sceneParticipants],
+                        ...(protagonistPresent === true ? { protagonistKnown: true } : {}),
+                        timestamp,
+                    }, grants, sceneParticipants.length === 0);
                 }
             }
         }
@@ -810,7 +840,13 @@ function compileLeafPayload(leaf, state, options) {
                     const factId = `fact_bbs_${leaf.id}_item_${itemFactIdx++}`;
                     const content = `物品「${next.name}」×${next.qty}存放于${next.location}${next.desc ? '（' + next.desc + '）' : ''}`;
                     const grants = sceneParticipants.map(p => ({ npcId: p, factId, sourceType: 'WITNESS', learnedAtMsg: messageId }));
-                    pushFactWithGrants({ id: factId, content, entities: [...sceneParticipants], timestamp }, grants, sceneParticipants.length === 0);
+                    pushFactWithGrants({
+                        id: factId,
+                        content,
+                        entities: [...sceneParticipants],
+                        ...(protagonistPresent === true ? { protagonistKnown: true } : {}),
+                        timestamp,
+                    }, grants, sceneParticipants.length === 0);
                 }
             }
         }
@@ -824,7 +860,13 @@ function compileLeafPayload(leaf, state, options) {
                 const factId = `fact_bbs_${leaf.id}_item_${itemFactIdx++}`;
                 const content = `物品「${name}」已移除/消耗。`;
                 const grants = sceneParticipants.map(p => ({ npcId: p, factId, sourceType: 'WITNESS', learnedAtMsg: messageId }));
-                pushFactWithGrants({ id: factId, content, entities: [...sceneParticipants], timestamp }, grants, sceneParticipants.length === 0);
+                pushFactWithGrants({
+                    id: factId,
+                    content,
+                    entities: [...sceneParticipants],
+                    ...(protagonistPresent === true ? { protagonistKnown: true } : {}),
+                    timestamp,
+                }, grants, sceneParticipants.length === 0);
             }
         }
         if (carriedChanged) {
@@ -842,7 +884,13 @@ function compileLeafPayload(leaf, state, options) {
                 : '';
             const factId = `fact_bbs_${leaf.id}_scene_${sceneIdx++}`;
             const content = pathLabel ? `地点「${pathLabel}」：${desc.trim()}` : `地点描述：${desc.trim()}`;
-            pushFactWithGrants({ id: factId, content, entities: [], timestamp }, [], true);
+            pushFactWithGrants({
+                id: factId,
+                content,
+                entities: [],
+                ...(protagonistPresent === true ? { protagonistKnown: true } : {}),
+                timestamp,
+            }, [], true);
         };
         if (Array.isArray(delta.scenes.add)) {
             for (const s of delta.scenes.add) {
@@ -879,6 +927,7 @@ function compileLeafPayload(leaf, state, options) {
                     id: factId,
                     content: `[${kindLabel}] ${p.content.trim()}${extra}`,
                     entities: [...sceneParticipants],
+                    ...(protagonistPresent === true ? { protagonistKnown: true } : {}),
                     timestamp: p.createdTime || timestamp,
                 }, grants, sceneParticipants.length === 0);
                 state.planFactMap.set(planId, factId);
@@ -901,6 +950,7 @@ function compileLeafPayload(leaf, state, options) {
                     content: `[计划更新] ${parts.join('；')}`,
                     entities: [...sceneParticipants],
                     supersedesFactId: prevFactId,
+                    ...(protagonistPresent === true ? { protagonistKnown: true } : {}),
                     timestamp,
                 }, grants, sceneParticipants.length === 0);
                 state.planFactMap.set(planId, factId);
@@ -923,6 +973,7 @@ function compileLeafPayload(leaf, state, options) {
                     content,
                     entities: [...sceneParticipants],
                     supersedesFactId: prevFactId,
+                    ...(protagonistPresent === true ? { protagonistKnown: true } : {}),
                     timestamp,
                 }, grants, sceneParticipants.length === 0);
                 state.planFactMap.set(planId, factId);
@@ -947,6 +998,7 @@ function compileLeafPayload(leaf, state, options) {
                     isCore,
                     isSecret: sceneParticipants.length === 0,
                     supersedesFactId: prevFactId,
+                    ...(protagonistPresent === true ? { protagonistKnown: true } : {}),
                     timestamp,
                 }, grants, sceneParticipants.length === 0);
             } else {
@@ -1064,6 +1116,7 @@ function compileLeafPayload(leaf, state, options) {
             participants: finalParticipants,
             summary: (summaryText || focusText || (leaf.isSeed ? '柏宝书前史种子' : `第${leaf.floor}楼柏宝书叶子`)).slice(0, 120),
             floorStamp: leaf.isSeed ? null : leaf.stamp,
+            ...(typeof protagonistPresent === 'boolean' ? { protagonistPresent } : {}),
             baibaiImport: leaf.isSeed
                 ? { leafId: leaf.id, floor: -1, seed: true }
                 : { leafId: leaf.id, floor: leaf.floor, stamp: leaf.stamp },
@@ -1128,13 +1181,13 @@ export function previewBaiBaiImport(ctx, graph, options = {}) {
                 applyVarOp(replayedVars, op);
             }
         }
+        const compiled = compileLeafPayload(leaf, state, { protagonistName, protagonistId, isFilteredCardTitle });
         const conflict = classifyLeafConflict(leaf, graph, conflictStrategy);
         if (conflict.skip) {
             skippedCoveredFloors++;
             continue;
         }
         importableLeaves++;
-        const compiled = compileLeafPayload(leaf, state, { protagonistName, protagonistId, isFilteredCardTitle });
         estimatedFacts += compiled.facts.length;
         estimatedGrants += compiled.epistemicGrants.length;
         estimatedStatusUpdates += Object.keys(compiled.statusDelta).length;
@@ -1285,12 +1338,13 @@ export async function importBaiBaiToGraph(ctx, graph, options = {}) {
                 applyVarOp(replayedVars, op);
             }
         }
+        const compiled = compileLeafPayload(leaf, state, { protagonistName, protagonistId, isFilteredCardTitle });
         const conflict = classifyLeafConflict(leaf, graph, conflictStrategy);
         if (conflict.skip) {
             if (!leaf.isSeed) skippedFloors.push(leaf.floor);
             continue;
         }
-        toIngest.push(compileLeafPayload(leaf, state, { protagonistName, protagonistId, isFilteredCardTitle }));
+        toIngest.push(compiled);
     }
 
     // 若勾选了变量快照且非空，则附加到最后一个导入事件上

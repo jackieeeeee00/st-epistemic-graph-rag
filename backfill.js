@@ -1328,7 +1328,6 @@ function eventHasRecordedFacts(ev, graph) {
     for (const f of graph.facts.values()) {
         if (
             f &&
-            !f.supersededBy &&
             (f.eventId === ev.id ||
                 (Number.isInteger(ev.messageId) && ev.messageId >= 0 && f.messageId === ev.messageId))
         ) {
