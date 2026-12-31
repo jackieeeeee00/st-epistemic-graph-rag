@@ -889,7 +889,7 @@ function parseHtmlFragment(html) {
 // 5. v0.9.0-dev.6 修复回归：防刷新冲毁输入框 + 主角 __USER__ 统一 + 失败明确提示
 // ===========================================================================
 {
-    assert.match(memoryPanelJs, /const version = "v0\.9\.0-dev\.17";/, 'memory_panel.js 顶栏版本号应更新为 v0.9.0-dev.17');
+    assert.match(memoryPanelJs, /const version = "v0\.9\.0-dev\.18";/, 'memory_panel.js 顶栏版本号应更新为 v0.9.0-dev.18');
 
     // 5a. status_bar.js 主角卡片使用 __USER__，编辑态下外部 update() 不破坏输入框，保存失败显示明确错误提示
     const sheld = new MiniElement('div', { id: 'sheld' });

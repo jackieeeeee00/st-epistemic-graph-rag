@@ -5,55 +5,77 @@ export const HARO_EDGE_MARGIN = 10;
 export const HARO_DRAG_THRESHOLD = 5;
 export const HARO_DEFAULT_BOTTOM = 162;
 
+function normalizeInsets(insets) {
+    return {
+        top: Math.max(0, Number(insets?.top) || 0),
+        right: Math.max(0, Number(insets?.right) || 0),
+        bottom: Math.max(0, Number(insets?.bottom) || 0),
+        left: Math.max(0, Number(insets?.left) || 0)
+    };
+}
+
 /**
  * 将悬浮球左上角坐标钳制在当前视口安全范围内。
  */
-export function clampFabCoords(x, y, vw, vh, size = HARO_FAB_SIZE, margin = HARO_EDGE_MARGIN) {
-    const safeVw = Math.max(size + margin * 2, Number(vw) || 1280);
-    const safeVh = Math.max(size + margin * 2, Number(vh) || 800);
-    const maxX = Math.max(margin, safeVw - size - margin);
-    const maxY = Math.max(margin, safeVh - size - margin);
+export function clampFabCoords(x, y, vw, vh, size = HARO_FAB_SIZE, margin = HARO_EDGE_MARGIN, insets = null) {
+    const safeInsets = normalizeInsets(insets);
+    const safeVw = Math.max(size + margin * 2 + safeInsets.left + safeInsets.right, Number(vw) || 1280);
+    const safeVh = Math.max(size + margin * 2 + safeInsets.top + safeInsets.bottom, Number(vh) || 800);
+    const minX = margin + safeInsets.left;
+    const minY = margin + safeInsets.top;
+    const maxX = Math.max(minX, safeVw - size - margin - safeInsets.right);
+    const maxY = Math.max(minY, safeVh - size - margin - safeInsets.bottom);
     const nx = Number.isFinite(Number(x)) ? Math.round(Number(x)) : maxX;
     const ny = Number.isFinite(Number(y)) ? Math.round(Number(y)) : maxY;
     return {
-        left: Math.min(maxX, Math.max(margin, nx)),
-        top: Math.min(maxY, Math.max(margin, ny))
+        left: Math.min(maxX, Math.max(minX, nx)),
+        top: Math.min(maxY, Math.max(minY, ny))
     };
 }
 
 /**
  * 根据球心位置判定吸附左/右边缘，并计算钳制后的坐标与相对高度比例 topRatio。
  */
-export function computeSnapState(x, y, vw, vh, size = HARO_FAB_SIZE, margin = HARO_EDGE_MARGIN) {
-    const safeVw = Math.max(size + margin * 2, Number(vw) || 1280);
-    const safeVh = Math.max(size + margin * 2, Number(vh) || 800);
-    const clamped = clampFabCoords(x, y, safeVw, safeVh, size, margin);
+export function computeSnapState(x, y, vw, vh, size = HARO_FAB_SIZE, margin = HARO_EDGE_MARGIN, insets = null) {
+    const safeInsets = normalizeInsets(insets);
+    const safeVw = Math.max(size + margin * 2 + safeInsets.left + safeInsets.right, Number(vw) || 1280);
+    const safeVh = Math.max(size + margin * 2 + safeInsets.top + safeInsets.bottom, Number(vh) || 800);
+    const clamped = clampFabCoords(x, y, safeVw, safeVh, size, margin, safeInsets);
+    const minX = margin + safeInsets.left;
+    const minY = margin + safeInsets.top;
+    const maxX = Math.max(minX, safeVw - size - margin - safeInsets.right);
+    const maxY = Math.max(minY, safeVh - size - margin - safeInsets.bottom);
     const side = (clamped.left + size / 2) < (safeVw / 2) ? 'left' : 'right';
-    const left = side === 'left' ? margin : Math.max(margin, safeVw - size - margin);
-    const usableH = Math.max(1, safeVh - size - margin * 2);
-    const topRatio = Math.min(1, Math.max(0, (clamped.top - margin) / usableH));
+    const left = side === 'left' ? minX : maxX;
+    const usableH = Math.max(1, maxY - minY);
+    const topRatio = Math.min(1, Math.max(0, (clamped.top - minY) / usableH));
     return { side, left, top: clamped.top, topRatio };
 }
 
 /**
  * 根据持久化的 { side, topRatio } 还原当前视口下的贴边坐标（默认右下角避让 bottom: 162）。
  */
-export function resolveCoordsFromDockState(dockState, vw, vh, size = HARO_FAB_SIZE, margin = HARO_EDGE_MARGIN) {
-    const safeVw = Math.max(size + margin * 2, Number(vw) || 1280);
-    const safeVh = Math.max(size + margin * 2, Number(vh) || 800);
+export function resolveCoordsFromDockState(dockState, vw, vh, size = HARO_FAB_SIZE, margin = HARO_EDGE_MARGIN, insets = null) {
+    const safeInsets = normalizeInsets(insets);
+    const safeVw = Math.max(size + margin * 2 + safeInsets.left + safeInsets.right, Number(vw) || 1280);
+    const safeVh = Math.max(size + margin * 2 + safeInsets.top + safeInsets.bottom, Number(vh) || 800);
+    const minX = margin + safeInsets.left;
+    const minY = margin + safeInsets.top;
+    const maxX = Math.max(minX, safeVw - size - margin - safeInsets.right);
+    const maxY = Math.max(minY, safeVh - size - margin - safeInsets.bottom);
     const side = dockState?.side === 'left' ? 'left' : 'right';
-    const left = side === 'left' ? margin : Math.max(margin, safeVw - size - margin);
+    const left = side === 'left' ? minX : maxX;
 
     let top;
     if (dockState && Number.isFinite(Number(dockState.topRatio))) {
         const ratio = Math.min(1, Math.max(0, Number(dockState.topRatio)));
-        const usableH = Math.max(1, safeVh - size - margin * 2);
-        top = Math.round(margin + ratio * usableH);
+        const usableH = Math.max(1, maxY - minY);
+        top = Math.round(minY + ratio * usableH);
     } else {
-        top = safeVh - size - HARO_DEFAULT_BOTTOM;
+        top = safeVh - size - HARO_DEFAULT_BOTTOM - safeInsets.bottom;
     }
 
-    const clamped = clampFabCoords(left, top, safeVw, safeVh, size, margin);
+    const clamped = clampFabCoords(left, top, safeVw, safeVh, size, margin, safeInsets);
     return { side, left: clamped.left, top: clamped.top };
 }
 
@@ -119,6 +141,24 @@ export function createHaroFab({
                 }));
             }
         } catch { /* ignore */ }
+    }
+
+    function readSafeAreaInsets() {
+        try {
+            if (typeof window === 'undefined' || typeof getComputedStyle !== 'function' || !document?.documentElement) {
+                return null;
+            }
+            const cs = getComputedStyle(document.documentElement);
+            const parseInset = (prop) => Math.max(0, parseFloat(cs.getPropertyValue(prop)) || 0);
+            return {
+                top: parseInset('--safe-top') || parseInset('--eg-safe-top'),
+                right: parseInset('--safe-right') || parseInset('--eg-safe-right'),
+                bottom: parseInset('--safe-bottom') || parseInset('--eg-safe-bottom'),
+                left: parseInset('--safe-left') || parseInset('--eg-safe-left')
+            };
+        } catch {
+            return null;
+        }
     }
 
     function viewportSize() {
@@ -196,7 +236,7 @@ export function createHaroFab({
     function onResize() {
         if (!button) return;
         const { vw, vh } = viewportSize();
-        const resolved = resolveCoordsFromDockState(dockState, vw, vh, HARO_FAB_SIZE, HARO_EDGE_MARGIN);
+        const resolved = resolveCoordsFromDockState(dockState, vw, vh, HARO_FAB_SIZE, HARO_EDGE_MARGIN, readSafeAreaInsets());
         applyPosition(resolved.left, resolved.top);
         applyVisualState();
     }
@@ -226,7 +266,7 @@ export function createHaroFab({
         dragging = true;
         if (ev.cancelable) ev.preventDefault();
         const { vw, vh } = viewportSize();
-        const clamped = clampFabCoords(dragInfo.ox + dx, dragInfo.oy + dy, vw, vh, HARO_FAB_SIZE, HARO_EDGE_MARGIN);
+        const clamped = clampFabCoords(dragInfo.ox + dx, dragInfo.oy + dy, vw, vh, HARO_FAB_SIZE, HARO_EDGE_MARGIN, readSafeAreaInsets());
         applyPosition(clamped.left, clamped.top);
         applyVisualState();
     }
@@ -241,7 +281,7 @@ export function createHaroFab({
         if (wasMoved) {
             lastDragEndAt = Date.now();
             const { vw, vh } = viewportSize();
-            const snapped = computeSnapState(currentLeft, currentTop, vw, vh, HARO_FAB_SIZE, HARO_EDGE_MARGIN);
+            const snapped = computeSnapState(currentLeft, currentTop, vw, vh, HARO_FAB_SIZE, HARO_EDGE_MARGIN, readSafeAreaInsets());
             applyPosition(snapped.left, snapped.top);
             saveDockState({ side: snapped.side, topRatio: snapped.topRatio });
             wakeAndSync();
@@ -259,7 +299,7 @@ export function createHaroFab({
         dragInfo = null;
         dragging = false;
         const { vw, vh } = viewportSize();
-        const restored = resolveCoordsFromDockState(dockState, vw, vh, HARO_FAB_SIZE, HARO_EDGE_MARGIN);
+        const restored = resolveCoordsFromDockState(dockState, vw, vh, HARO_FAB_SIZE, HARO_EDGE_MARGIN, readSafeAreaInsets());
         applyPosition(restored.left, restored.top);
         wakeAndSync();
     }
@@ -281,20 +321,24 @@ export function createHaroFab({
         }
     }
 
-    function onMouseEnter() {
+    function onPointerEnter(ev) {
+        if (ev?.pointerType !== 'mouse') return;
         hovered = true;
         wakeAndSync();
     }
 
-    function onMouseLeave() {
+    function onPointerLeave(ev) {
+        if (ev?.pointerType && ev.pointerType !== 'mouse') return;
         hovered = false;
         scheduleIdleDock();
         applyVisualState();
     }
 
     function onFocus() {
-        hovered = true;
-        wakeAndSync();
+        if (button?.matches?.(':focus-visible')) {
+            hovered = true;
+            wakeAndSync();
+        }
     }
 
     function onBlur() {
@@ -320,7 +364,7 @@ export function createHaroFab({
             `<span class="eg-haro-badge" aria-hidden="true"></span>`;
 
         const { vw, vh } = viewportSize();
-        const initial = resolveCoordsFromDockState(dockState, vw, vh, HARO_FAB_SIZE, HARO_EDGE_MARGIN);
+        const initial = resolveCoordsFromDockState(dockState, vw, vh, HARO_FAB_SIZE, HARO_EDGE_MARGIN, readSafeAreaInsets());
         applyPosition(initial.left, initial.top);
 
         button.addEventListener('pointerdown', onPointerDown);
@@ -329,8 +373,8 @@ export function createHaroFab({
         button.addEventListener('pointercancel', onPointerCancel);
         button.addEventListener('click', onClick);
         button.addEventListener('keydown', onKeyDown);
-        button.addEventListener('mouseenter', onMouseEnter);
-        button.addEventListener('mouseleave', onMouseLeave);
+        button.addEventListener('pointerenter', onPointerEnter);
+        button.addEventListener('pointerleave', onPointerLeave);
         button.addEventListener('focus', onFocus);
         button.addEventListener('blur', onBlur);
         window?.addEventListener?.('resize', onResize);
@@ -349,8 +393,8 @@ export function createHaroFab({
             button.removeEventListener('pointercancel', onPointerCancel);
             button.removeEventListener('click', onClick);
             button.removeEventListener('keydown', onKeyDown);
-            button.removeEventListener('mouseenter', onMouseEnter);
-            button.removeEventListener('mouseleave', onMouseLeave);
+            button.removeEventListener('pointerenter', onPointerEnter);
+            button.removeEventListener('pointerleave', onPointerLeave);
             button.removeEventListener('focus', onFocus);
             button.removeEventListener('blur', onBlur);
             button.remove();

@@ -715,8 +715,8 @@ export function createStatusBarController(options = {}) {
         return containsNode(rootEl, active);
     }
 
-    function collectBatchPatch(npcId) {
-        if (!rootEl || !npcId) return {};
+    function collectSbarInputs() {
+        if (!rootEl) return [];
         const checkList = [];
         if (typeof rootEl.querySelectorAll === 'function') {
             try {
@@ -733,20 +733,35 @@ export function createStatusBarController(options = {}) {
             };
             walk(rootEl);
         }
+        return checkList;
+    }
+
+    function collectBatchPatch(npcId) {
+        if (!rootEl || !npcId) return {};
         const patch = {};
-        const fallbackPatch = {};
-        for (const inp of checkList) {
+        for (const inp of collectSbarInputs()) {
             const iNpc = readAttr(inp, 'npcId', 'data-npc-id');
             const iField = readAttr(inp, 'sbarField', 'data-sbar-field') || readAttr(inp, 'sbarInput', 'data-sbar-input');
             if (iNpc !== npcId || !iField) continue;
             const val = typeof inp.value === 'string' ? inp.value : String(inp.value ?? '');
             const initVal = readAttr(inp, 'initialValue', 'data-initial-value');
-            fallbackPatch[iField] = val;
             if (val !== initVal) {
                 patch[iField] = val;
             }
         }
-        return Object.keys(patch).length > 0 ? patch : fallbackPatch;
+        return patch;
+    }
+
+    function restoreBatchDrafts(npcId, drafts) {
+        if (!rootEl || !npcId || !drafts || Object.keys(drafts).length === 0) return;
+        for (const inp of collectSbarInputs()) {
+            const iNpc = readAttr(inp, 'npcId', 'data-npc-id');
+            const iField = readAttr(inp, 'sbarField', 'data-sbar-field') || readAttr(inp, 'sbarInput', 'data-sbar-input');
+            if (iNpc !== npcId || !iField) continue;
+            if (Object.prototype.hasOwnProperty.call(drafts, iField)) {
+                inp.value = drafts[iField];
+            }
+        }
     }
 
     function findInlineInputValue(npcId, field) {
@@ -945,6 +960,20 @@ export function createStatusBarController(options = {}) {
             const npcId = readAttr(actionEl, 'npcId', 'data-npc-id');
             const field = readAttr(actionEl, 'sbarField', 'data-sbar-field');
             if (!npcId || !field) return;
+            const patch = uiState.editingNpcId ? collectBatchPatch(npcId) : null;
+            const patchKeys = patch ? Object.keys(patch) : [];
+            if (uiState.editingNpcId && patchKeys.length > 1 && typeof onSaveOverridesBatch === 'function') {
+                const res = await onSaveOverridesBatch(npcId, patch);
+                if (res?.ok !== false) {
+                    uiState.editingNpcId = null;
+                    uiState.errorMessage = '';
+                    syncVisibilityAndRender(true);
+                } else {
+                    uiState.errorMessage = formatSaveError(res);
+                    syncVisibilityAndRender(true);
+                }
+                return;
+            }
             const val = findFieldInputValue(rootEl, npcId, field);
             if (typeof onSaveOverride === 'function') {
                 const res = await onSaveOverride(npcId, field, val);
@@ -994,16 +1023,32 @@ export function createStatusBarController(options = {}) {
             const npcId = readAttr(actionEl, 'npcId', 'data-npc-id');
             const field = readAttr(actionEl, 'sbarField', 'data-sbar-field');
             if (!npcId || !field) return;
+            const otherDrafts = {};
+            if (uiState.editingNpcId === npcId) {
+                const preDrafts = collectBatchPatch(npcId);
+                for (const [k, v] of Object.entries(preDrafts)) {
+                    if (k !== field) otherDrafts[k] = v;
+                }
+            }
+            const hasOtherDrafts = Object.keys(otherDrafts).length > 0;
             if (typeof onClearOverride === 'function') {
                 const res = await onClearOverride(npcId, field);
                 if (res?.ok !== false) {
-                    uiState.editingNpcId = null;
+                    if (!hasOtherDrafts) {
+                        uiState.editingNpcId = null;
+                    }
                     uiState.inlineEdit = null;
                     uiState.errorMessage = '';
                     syncVisibilityAndRender(true);
+                    if (hasOtherDrafts) {
+                        restoreBatchDrafts(npcId, otherDrafts);
+                    }
                 } else {
                     uiState.errorMessage = formatSaveError(res, '恢复失败，请确认当前聊天已加载');
                     syncVisibilityAndRender(true);
+                    if (hasOtherDrafts) {
+                        restoreBatchDrafts(npcId, otherDrafts);
+                    }
                 }
             }
             return;
@@ -1039,7 +1084,11 @@ export function createStatusBarController(options = {}) {
             const to = readAttr(actionEl, 'relTo', 'data-rel-to');
             if (!from || !to) return;
             const label = findInlineRelInputValue(from, to).trim();
-            if (!label) return;
+            if (!label) {
+                uiState.errorMessage = '关系说明不能为空';
+                syncVisibilityAndRender(true);
+                return;
+            }
             if (typeof onUpsertRelation === 'function') {
                 const res = await onUpsertRelation(from, to, label);
                 if (res?.ok !== false) {
@@ -1108,11 +1157,13 @@ export function createStatusBarController(options = {}) {
         if (targetTag === 'INPUT' || targetTag === 'TEXTAREA' || targetTag === 'SELECT') {
             ev.stopPropagation?.();
         }
-        if (ev.key === 'Escape' && (uiState.inlineEdit || uiState.inlineRelEdit)) {
+        if (ev.isComposing || ev.keyCode === 229) return;
+        if (ev.key === 'Escape' && (uiState.inlineEdit || uiState.inlineRelEdit || uiState.editingNpcId)) {
             ev.preventDefault?.();
             ev.stopPropagation?.();
             uiState.inlineEdit = null;
             uiState.inlineRelEdit = null;
+            uiState.editingNpcId = null;
             uiState.errorMessage = '';
             syncVisibilityAndRender(true);
             return;
@@ -1123,6 +1174,12 @@ export function createStatusBarController(options = {}) {
                 const from = readAttr(ev.target, 'relFrom', 'data-rel-from');
                 const to = readAttr(ev.target, 'relTo', 'data-rel-to');
                 const label = (typeof ev.target.value === 'string' ? ev.target.value : '').trim();
+                if (from && to && !label) {
+                    ev.preventDefault?.();
+                    uiState.errorMessage = '关系说明不能为空';
+                    syncVisibilityAndRender(true);
+                    return;
+                }
                 if (from && to && label && typeof onUpsertRelation === 'function') {
                     ev.preventDefault?.();
                     void Promise.resolve(onUpsertRelation(from, to, label)).then(res => {
@@ -1141,20 +1198,39 @@ export function createStatusBarController(options = {}) {
             const isInlineInput = Boolean(readAttr(ev.target, 'sbarInlineInput', 'data-sbar-inline-input'));
             const inputField = readAttr(ev.target, 'sbarField', 'data-sbar-field') || readAttr(ev.target, 'sbarInput', 'data-sbar-input') || readAttr(ev.target, 'sbarInlineInput', 'data-sbar-inline-input');
             const npcId = readAttr(ev.target, 'npcId', 'data-npc-id');
-            if (inputField && npcId && typeof onSaveOverride === 'function') {
-                ev.preventDefault?.();
-                const val = typeof ev.target.value === 'string' ? ev.target.value : '';
-                void Promise.resolve(onSaveOverride(npcId, inputField, val)).then(res => {
-                    if (res?.ok !== false) {
-                        if (isInlineInput) uiState.inlineEdit = null;
-                        uiState.errorMessage = '';
-                        syncVisibilityAndRender(true);
-                    } else {
-                        uiState.errorMessage = formatSaveError(res);
-                        syncVisibilityAndRender(true);
-                    }
-                });
-                return;
+            if (inputField && npcId) {
+                const patch = (!isInlineInput && uiState.editingNpcId) ? collectBatchPatch(npcId) : null;
+                const patchKeys = patch ? Object.keys(patch) : [];
+                if (!isInlineInput && uiState.editingNpcId && patchKeys.length > 1 && typeof onSaveOverridesBatch === 'function') {
+                    ev.preventDefault?.();
+                    void Promise.resolve(onSaveOverridesBatch(npcId, patch)).then(res => {
+                        if (res?.ok !== false) {
+                            uiState.editingNpcId = null;
+                            uiState.errorMessage = '';
+                            syncVisibilityAndRender(true);
+                        } else {
+                            uiState.errorMessage = formatSaveError(res);
+                            syncVisibilityAndRender(true);
+                        }
+                    });
+                    return;
+                }
+                if (typeof onSaveOverride === 'function') {
+                    ev.preventDefault?.();
+                    const val = typeof ev.target.value === 'string' ? ev.target.value : '';
+                    void Promise.resolve(onSaveOverride(npcId, inputField, val)).then(res => {
+                        if (res?.ok !== false) {
+                            if (isInlineInput) uiState.inlineEdit = null;
+                            else uiState.editingNpcId = null;
+                            uiState.errorMessage = '';
+                            syncVisibilityAndRender(true);
+                        } else {
+                            uiState.errorMessage = formatSaveError(res);
+                            syncVisibilityAndRender(true);
+                        }
+                    });
+                    return;
+                }
             }
         }
         if ((ev.key === 'Enter' || ev.key === ' ') && ev.target && rootEl) {
@@ -1192,22 +1268,25 @@ export function createStatusBarController(options = {}) {
             uiState.editingNpcId = null;
             uiState.inlineEdit = null;
             uiState.inlineRelEdit = null;
-            syncVisibilityAndRender();
+            syncVisibilityAndRender(true);
         }
     }
 
     function handleDocumentKeydown(ev) {
         if (!uiState.expanded || !rootEl || rootEl.hidden) return;
+        if (ev?.isComposing || ev?.keyCode === 229) return;
         if (ev?.key === 'Escape') {
-            if (uiState.inlineEdit || uiState.inlineRelEdit) {
+            if (uiState.inlineEdit || uiState.inlineRelEdit || uiState.editingNpcId) {
                 uiState.inlineEdit = null;
                 uiState.inlineRelEdit = null;
-                syncVisibilityAndRender();
+                uiState.editingNpcId = null;
+                uiState.errorMessage = '';
+                syncVisibilityAndRender(true);
                 return;
             }
             uiState.expanded = false;
             uiState.editingNpcId = null;
-            syncVisibilityAndRender();
+            syncVisibilityAndRender(true);
         }
     }
 
