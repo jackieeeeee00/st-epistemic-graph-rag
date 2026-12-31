@@ -111,6 +111,20 @@ export async function importGraphJson(text, targetGraph) {
             }
         }
     }
+    if (Array.isArray(payload.relationOverrides)) {
+        for (const entry of payload.relationOverrides) {
+            const ov = Array.isArray(entry) ? entry[1] : entry;
+            if (!ov || typeof ov !== 'object' || !ov.from || !ov.to) continue;
+            const floor = Number.isFinite(Number(ov.floor)) ? Math.max(0, Math.floor(Number(ov.floor))) : 0;
+            if (ov.deleted) {
+                if (typeof targetGraph.deleteManualRelation === 'function') {
+                    targetGraph.deleteManualRelation(ov.from, ov.to, floor);
+                }
+            } else if (typeof targetGraph.upsertManualRelation === 'function') {
+                targetGraph.upsertManualRelation(ov.from, ov.to, ov.label ?? '', floor);
+            }
+        }
+    }
     targetGraph.rebuildDerivedIndexes?.();
     if (Array.isArray(payload.archivedNpcs)) {
         for (const id of payload.archivedNpcs) {
@@ -213,7 +227,22 @@ export function exportGraphJson(targetGraph, { includeEmbeddings = false } = {})
             )
         })),
         ...(data.coveredFloors?.length && { coveredFloors: data.coveredFloors }),
-        ...(data.statusOverrides?.length && { statusOverrides: data.statusOverrides })
+        ...(data.statusOverrides?.length && { statusOverrides: data.statusOverrides }),
+        ...(data.relationOverrides?.length && {
+            relationOverrides: data.relationOverrides
+                .map(entry => {
+                    const ov = Array.isArray(entry) ? entry[1] : entry;
+                    if (!ov || typeof ov !== 'object') return null;
+                    return {
+                        from: ov.from,
+                        to: ov.to,
+                        label: ov.label ?? '',
+                        deleted: Boolean(ov.deleted),
+                        floor: Number.isFinite(Number(ov.floor)) ? Math.max(0, Math.floor(Number(ov.floor))) : 0
+                    };
+                })
+                .filter(Boolean)
+        })
     }, null, 2);
 }
 

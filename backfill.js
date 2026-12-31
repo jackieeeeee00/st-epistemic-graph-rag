@@ -1708,15 +1708,17 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime } = {}
         const decodedStatus = decodeBackfillStatus(item.status ?? item.statusDelta);
         const decodedRelations = decodeBackfillRelations(item.relations ?? item.relationDelta);
         const skippedCount = skippedFacts + skippedGrants;
+        const hasValidRefs = Array.isArray(s.refs) && s.refs.length > 0;
         return {
             event: {
                 id: s.key,
-                messageId: Math.max(...s.refs.map(([n]) => n)),
+                messageId: hasValidRefs ? Math.max(...s.refs.map(([n]) => n)) : -1,
                 ...(itemTime ? { timestamp: itemTime } : {}),
                 ...(typeof item.location === 'string' && item.location.trim() ? { location: item.location.trim() } : {}),
                 ...(typeof item.protagonistPresent === 'boolean' ? { protagonistPresent: item.protagonistPresent } : {}),
+                ...(s.acuAiKey ? { acuAiKey: s.acuAiKey } : {}),
                 participants,
-                backfill: { stamp: s.stamp, refs: s.refs, book: s.book }
+                ...(!s.acuAiKey && hasValidRefs ? { backfill: { stamp: s.stamp, refs: s.refs, book: s.book } } : {})
             },
             facts,
             epistemicGrants: grants,

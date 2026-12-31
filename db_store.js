@@ -64,11 +64,20 @@ export class GraphStorage {
 
     async saveGraphWithUid(chatId, uid, graphData) {
         if (!chatId || !uid) return false;
+        const prevRec = await this.loadGraph('uid:' + uid);
+        let staleAliasKey = null;
+        if (prevRec?.ownerChatId && prevRec.ownerChatId !== chatId) {
+            const oldAlias = await this.loadGraph('alias:' + prevRec.ownerChatId);
+            if (oldAlias?.targetUid === uid) {
+                staleAliasKey = 'alias:' + prevRec.ownerChatId;
+            }
+        }
         const now = Date.now();
         const uidRec = { chatId: 'uid:' + uid, ownerChatId: chatId, updatedAt: now, graph: graphData };
         const aliasRec = { chatId: 'alias:' + chatId, targetUid: uid, updatedAt: now };
         const db = await this.init();
         if (!db) {
+            if (staleAliasKey) this.memoryFallback.delete(staleAliasKey);
             this.memoryFallback.set(uidRec.chatId, uidRec);
             this.memoryFallback.set(aliasRec.chatId, aliasRec);
             return true;
@@ -76,6 +85,7 @@ export class GraphStorage {
         return new Promise((resolve, reject) => {
             const tx = db.transaction(STORE_NAME, 'readwrite');
             const store = tx.objectStore(STORE_NAME);
+            if (staleAliasKey) store.delete(staleAliasKey);
             store.put(uidRec);
             store.put(aliasRec);
             tx.oncomplete = () => resolve(true);
@@ -108,14 +118,21 @@ export class GraphStorage {
         if (mainChatId) {
             let parentGraph = null;
             const parentAlias = await this.loadGraph('alias:' + mainChatId);
-            if (parentAlias?.targetUid) {
-                const parentUidRec = await this.loadGraph('uid:' + parentAlias.targetUid);
-                parentGraph = parentUidRec?.graph || null;
-            }
-            if (!parentGraph) {
-                const parentLegacy = await this.loadGraph(mainChatId);
-                if (parentLegacy) {
-                    parentGraph = parentLegacy.graph ?? parentLegacy;
+            if (uid) {
+                if (parentAlias?.targetUid === uid) {
+                    const parentUidRec = await this.loadGraph('uid:' + parentAlias.targetUid);
+                    parentGraph = parentUidRec?.graph || null;
+                }
+            } else {
+                if (parentAlias?.targetUid) {
+                    const parentUidRec = await this.loadGraph('uid:' + parentAlias.targetUid);
+                    parentGraph = parentUidRec?.graph || null;
+                }
+                if (!parentGraph) {
+                    const parentLegacy = await this.loadGraph(mainChatId);
+                    if (parentLegacy) {
+                        parentGraph = parentLegacy.graph ?? parentLegacy;
+                    }
                 }
             }
             if (parentGraph) {
@@ -130,23 +147,32 @@ export class GraphStorage {
 
         const aliasRec = await this.loadGraph('alias:' + chatId);
         if (aliasRec?.targetUid) {
-            const uidRec = await this.loadGraph('uid:' + aliasRec.targetUid);
-            if (uidRec?.graph) {
-                return {
-                    graph: uidRec.graph,
-                    uid: aliasRec.targetUid,
-                    renamedFrom: uidRec.ownerChatId && uidRec.ownerChatId !== chatId ? uidRec.ownerChatId : null
-                };
+            const uidMismatch = Boolean(uid && aliasRec.targetUid !== uid);
+            if (!uidMismatch) {
+                const uidRec = await this.loadGraph('uid:' + aliasRec.targetUid);
+                const staleRenamedAlias = Boolean(!uid && uidRec?.ownerChatId && uidRec.ownerChatId !== chatId);
+                if (uidRec?.graph && !staleRenamedAlias) {
+                    return {
+                        graph: uidRec.graph,
+                        uid: aliasRec.targetUid,
+                        renamedFrom: uidRec.ownerChatId && uidRec.ownerChatId !== chatId ? uidRec.ownerChatId : null
+                    };
+                }
             }
         }
 
         const legacyRec = await this.loadGraph(chatId);
         if (legacyRec) {
-            return {
-                graph: legacyRec.graph ?? legacyRec,
-                uid: null,
-                legacyKey: true
-            };
+            const legacyGraph = legacyRec.graph ?? legacyRec;
+            const legacyUid = legacyRec.uid || legacyGraph?._syncMeta?.uid || null;
+            const uidMismatch = Boolean(uid && legacyUid && legacyUid !== uid);
+            if (!uidMismatch) {
+                return {
+                    graph: legacyGraph,
+                    uid: null,
+                    legacyKey: true
+                };
+            }
         }
 
         return null;

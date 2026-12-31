@@ -70,6 +70,24 @@ function cloneStatusOverridesForBackup(rawOverrides) {
     return null;
 }
 
+function cloneRelationOverridesForBackup(rawOverrides) {
+    if (Array.isArray(rawOverrides)) {
+        return rawOverrides.map(([key, ov]) => [
+            key,
+            ov && typeof ov === 'object' ? { ...ov } : ov
+        ]);
+    }
+    if (rawOverrides && typeof rawOverrides === 'object') {
+        return Object.fromEntries(
+            Object.entries(rawOverrides).map(([key, ov]) => [
+                key,
+                ov && typeof ov === 'object' ? { ...ov } : ov
+            ])
+        );
+    }
+    return null;
+}
+
 /**
  * 深拷贝序列化图谱并剥离全部向量字段，生成轻量纯 JSON 安全对象。
  * @param {object} serialized
@@ -81,6 +99,10 @@ export function stripEmbeddingsFromSerialized(serialized) {
     const hasOverrides = Array.isArray(clonedOverrides)
         ? clonedOverrides.length > 0
         : Boolean(clonedOverrides && Object.keys(clonedOverrides).length > 0);
+    const clonedRelOverrides = cloneRelationOverridesForBackup(serialized.relationOverrides);
+    const hasRelOverrides = Array.isArray(clonedRelOverrides)
+        ? clonedRelOverrides.length > 0
+        : Boolean(clonedRelOverrides && Object.keys(clonedRelOverrides).length > 0);
     const out = {
         factSeq: Number.isFinite(serialized.factSeq) ? serialized.factSeq : 0,
         ...(Array.isArray(serialized.archivedNpcs) ? { archivedNpcs: [...serialized.archivedNpcs] } : {}),
@@ -100,6 +122,7 @@ export function stripEmbeddingsFromSerialized(serialized) {
         coveredFloors: Array.isArray(serialized.coveredFloors) ? serialized.coveredFloors.map(([k, v]) => [k, v]) : [],
         ...(serialized.timeAnchor && typeof serialized.timeAnchor === 'object' ? { timeAnchor: { ...serialized.timeAnchor } } : {}),
         ...(hasOverrides ? { statusOverrides: clonedOverrides } : {}),
+        ...(hasRelOverrides ? { relationOverrides: clonedRelOverrides } : {}),
         swipeBranches: Array.isArray(serialized.swipeBranches)
             ? serialized.swipeBranches.map(([floor, branches]) => [
                 floor,
@@ -308,10 +331,29 @@ export function resolveBestGraphSnapshot(localRecord, backendEnvelope) {
         };
     }
 
+    const backendUid = String(backendEnvelope.uid || backendEnvelope.graph?._syncMeta?.uid || '');
+    const localUid = String(local.uid || '');
     const backendRev = Number(backendEnvelope.revision) || 0;
     const backendUpdated = Number(backendEnvelope.updatedAt) || 0;
     const localRev = local.revision || 0;
     const localUpdated = local.updatedAt || 0;
+
+    const uidMismatch = Boolean(backendUid && localUid && backendUid !== localUid);
+    const localIsBranchClone = Boolean(
+        localRecord?.needsBranchClone === true &&
+        backendUid &&
+        backendEnvelope.ownerChatId
+    );
+    if (uidMismatch || localIsBranchClone) {
+        return {
+            source: 'backend',
+            data: backendEnvelope.graph,
+            revision: backendRev || 1,
+            updatedAt: backendUpdated,
+            needLocalSave: true,
+            needBackendSave: false
+        };
+    }
 
     if (backendRev > localRev || (backendRev === localRev && backendUpdated > localUpdated)) {
         return {

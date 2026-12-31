@@ -4721,7 +4721,11 @@ export class LongTermEpistemicGraph {
             if (!outsideVisible) continue;
             const sig = this.computeFactKnowersSignature(f.id);
             if (!sig) continue;
-            eligible.push({ fact: f, sig });
+            const pkBool = typeof f.protagonistKnown === 'boolean'
+                ? f.protagonistKnown
+                : this.isFactKnownByProtagonist(f);
+            const pkTag = pkBool ? 'pk1' : 'pk0';
+            eligible.push({ fact: f, sig: `${sig}::${pkTag}`, baseSig: sig });
         }
         if (!eligible.length) return [];
 
@@ -4746,7 +4750,7 @@ export class LongTermEpistemicGraph {
         };
 
         const openBuckets = [];
-        for (const { fact, sig } of eligible) {
+        for (const { fact, sig, baseSig } of eligible) {
             const loc = getLocation(fact);
             let targetBucket = null;
             for (let i = openBuckets.length - 1; i >= 0; i--) {
@@ -4763,7 +4767,7 @@ export class LongTermEpistemicGraph {
                 targetBucket.lastFact = fact;
                 if (loc) targetBucket.lastLoc = loc;
             } else {
-                openBuckets.push({ sig, facts: [fact], lastFact: fact, lastLoc: loc });
+                openBuckets.push({ sig, baseSig, facts: [fact], lastFact: fact, lastLoc: loc });
             }
         }
 
@@ -4779,7 +4783,7 @@ export class LongTermEpistemicGraph {
                 const cooledDown = Boolean(this.consolidationCooldownKeys?.has(key));
                 const cooldownAttempts = Number(this.consolidationAttempts?.get(key) || 0);
                 if ((!includeCooldown && cooledDown) || failedKeys?.has(key)) continue;
-                const knowers = bucket.sig.split('|').map(p => p.split(':')[0]).filter(Boolean);
+                const knowers = (bucket.baseSig || bucket.sig).split('|').map(p => p.split(':')[0]).filter(Boolean);
                 const firstTime = normalizeStoryTime(chunk[0].timestamp);
                 const lastTime = normalizeStoryTime(chunk[chunk.length - 1].timestamp);
                 const timeRangeLabel = firstTime && lastTime
@@ -4875,19 +4879,23 @@ export class LongTermEpistemicGraph {
             const rawSig = this.computeFactKnowersSignature(f.id);
             const baseSig = rawSig || (allowNoNpcKnowers ? '__SOLO_PROTAGONIST__' : '');
             if (!baseSig) continue;
-            const pkTag = f.protagonistKnown === true ? 'pk:1' : (f.protagonistKnown === false ? 'pk:0' : 'pk:null');
-            const groupSig = allowNoNpcKnowers ? `${baseSig}::${pkTag}` : baseSig;
-            candidates.push({ fact: f, baseSig, groupSig });
+            const pkBool = typeof f.protagonistKnown === 'boolean'
+                ? f.protagonistKnown
+                : this.isFactKnownByProtagonist(f);
+            const pkTag = pkBool ? 'pk1' : 'pk0';
+            const groupSig = `${baseSig}::${pkTag}`;
+            candidates.push({ fact: f, baseSig, groupSig, pkBool });
         }
         if (candidates.length < 2) return null;
 
         const bySig = new Map();
         for (const item of candidates) {
-            if (!bySig.has(item.groupSig)) bySig.set(item.groupSig, { baseSig: item.baseSig, list: [] });
+            if (!bySig.has(item.groupSig)) bySig.set(item.groupSig, { baseSig: item.baseSig, pkBool: item.pkBool, list: [] });
             bySig.get(item.groupSig).list.push(item.fact);
         }
         let bestSig = null;
         let bestBaseSig = null;
+        let bestPkBool = true;
         let validChildren = [];
         let bestMaxFloor = -Infinity;
         for (const [sig, entry] of bySig) {
@@ -4896,6 +4904,7 @@ export class LongTermEpistemicGraph {
             if (list.length > validChildren.length || (list.length === validChildren.length && maxF > bestMaxFloor)) {
                 bestSig = sig;
                 bestBaseSig = entry.baseSig;
+                bestPkBool = entry.pkBool;
                 validChildren = list;
                 bestMaxFloor = maxF;
             }
@@ -4941,9 +4950,7 @@ export class LongTermEpistemicGraph {
             epId += '_x';
         }
 
-        const allProtagonistKnownTrue = validChildren.every(c => c.protagonistKnown === true);
-        const allProtagonistKnownFalse = validChildren.every(c => c.protagonistKnown === false);
-        const episodeProtagonistKnown = allProtagonistKnownTrue ? true : (allProtagonistKnownFalse ? false : undefined);
+        const episodeProtagonistKnown = bestPkBool;
 
         const episodeFact = {
             id: epId,
@@ -5051,6 +5058,10 @@ export class LongTermEpistemicGraph {
         return true;
     }
 
+    _isProtectedBaselineEvent(ev) {
+        return Boolean(ev && (ev.worldbookSeed || ev.shujukuBaseline || ev.shujukuImport || ev.acuAiKey || ev.baibaiImport?.seed === true));
+    }
+
     rollbackFloor(floorIndex) {
         const epIdsToUnconsolidate = [];
         for (const f of this.facts.values()) {
@@ -5065,6 +5076,7 @@ export class LongTermEpistemicGraph {
         const removedEventIds = new Set();
         const pairedFloorsToClear = new Set();
         for (const [evId, ev] of this.events) {
+            if (this._isProtectedBaselineEvent(ev)) continue;
             if (!ev.backfill && ev.messageId === floorIndex) {
                 removedEventIds.add(evId);
                 if (Array.isArray(ev.coveredPairFloors)) {
@@ -5080,6 +5092,7 @@ export class LongTermEpistemicGraph {
         const removedFactIds = new Set();
         for (const [fId, fact] of this.facts) {
             const ev = this.events.get(fact.eventId);
+            if (this._isProtectedBaselineEvent(ev)) continue;
             if (removedEventIds.has(fact.eventId) || (!ev?.backfill && fact.messageId === floorIndex)) {
                 removedFactIds.add(fId);
                 this.facts.delete(fId);
@@ -5087,6 +5100,9 @@ export class LongTermEpistemicGraph {
         }
         for (const npcEdges of this.knowledgeEdges.values()) {
             for (const [fId, edge] of npcEdges) {
+                const fact = this.facts.get(fId);
+                const ev = fact ? this.events.get(fact.eventId) : null;
+                if (this._isProtectedBaselineEvent(ev)) continue;
                 if (removedFactIds.has(fId) || edge.learnedAtMsg === floorIndex) {
                     npcEdges.delete(fId);
                 }
@@ -5110,6 +5126,7 @@ export class LongTermEpistemicGraph {
         const snapCoveredPairs = [];
         const seenPairFloors = new Set();
         for (const [evId, ev] of this.events) {
+            if (this._isProtectedBaselineEvent(ev)) continue;
             if (!ev.backfill && ev.messageId === floorIndex) {
                 snapEventIds.add(evId);
                 snapEvents.push([
@@ -5129,7 +5146,9 @@ export class LongTermEpistemicGraph {
         const snapFacts = [];
         const snapFactIds = new Set();
         for (const [fId, fact] of this.facts) {
-            if (snapEventIds.has(fact.eventId) || (!this.events.get(fact.eventId)?.backfill && fact.messageId === floorIndex) || (fact.isEpisode && fact.createdAtMsgId === floorIndex)) {
+            const ev = this.events.get(fact.eventId);
+            if (this._isProtectedBaselineEvent(ev)) continue;
+            if (snapEventIds.has(fact.eventId) || (!ev?.backfill && fact.messageId === floorIndex) || (fact.isEpisode && fact.createdAtMsgId === floorIndex)) {
                 snapFactIds.add(fId);
                 snapFacts.push([fId, { ...fact }]);
             }
@@ -5137,6 +5156,9 @@ export class LongTermEpistemicGraph {
         const snapEdges = [];
         for (const [npcId, npcEdges] of this.knowledgeEdges) {
             for (const [fId, edge] of npcEdges) {
+                const fact = this.facts.get(fId);
+                const ev = fact ? this.events.get(fact.eventId) : null;
+                if (this._isProtectedBaselineEvent(ev)) continue;
                 if (snapFactIds.has(fId) || edge.learnedAtMsg === floorIndex) {
                     snapEdges.push([npcId, fId, { ...edge }]);
                 }
@@ -5276,6 +5298,18 @@ export class LongTermEpistemicGraph {
                 this.statusOverrides.delete(npcId);
             }
         }
+        for (const [key, ov] of [...this.relationOverrides.entries()]) {
+            if (!ov || typeof ov !== 'object') {
+                this.relationOverrides.delete(key);
+                continue;
+            }
+            const fl = Number(ov.floor);
+            if (fl === deletedIndex) {
+                this.relationOverrides.delete(key);
+            } else if (Number.isFinite(fl) && fl > deletedIndex) {
+                ov.floor = fl - 1;
+            }
+        }
         this.rebuildDerivedIndexes();
         if (this.timeAnchor && Number.isInteger(this.timeAnchor.baseFloor) && this.timeAnchor.baseFloor > deletedIndex) {
             this.timeAnchor.baseFloor -= 1;
@@ -5299,6 +5333,7 @@ export class LongTermEpistemicGraph {
         const removedEventIds = new Set();
         const pairedFloorsToClear = new Set();
         for (const [evId, ev] of this.events) {
+            if (this._isProtectedBaselineEvent(ev)) continue;
             if (ev.backfill && Array.isArray(ev.backfill.refs)) {
                 ev.backfill.refs = ev.backfill.refs.filter(([idx]) => idx < minFloor);
                 if (!ev.backfill.refs.length || ev.messageId >= minFloor) {
@@ -5319,6 +5354,8 @@ export class LongTermEpistemicGraph {
         }
         const removedFactIds = new Set();
         for (const [fId, fact] of this.facts) {
+            const ev = this.events.get(fact.eventId);
+            if (this._isProtectedBaselineEvent(ev)) continue;
             if (removedEventIds.has(fact.eventId) || fact.messageId >= minFloor) {
                 removedFactIds.add(fId);
                 this.facts.delete(fId);
@@ -5326,6 +5363,9 @@ export class LongTermEpistemicGraph {
         }
         for (const npcEdges of this.knowledgeEdges.values()) {
             for (const [fId, edge] of npcEdges) {
+                const fact = this.facts.get(fId);
+                const ev = fact ? this.events.get(fact.eventId) : null;
+                if (this._isProtectedBaselineEvent(ev)) continue;
                 if (removedFactIds.has(fId) || edge.learnedAtMsg >= minFloor) {
                     npcEdges.delete(fId);
                 }
@@ -5355,6 +5395,16 @@ export class LongTermEpistemicGraph {
             }
             if (Object.keys(fieldMap).length === 0) {
                 this.statusOverrides.delete(npcId);
+            }
+        }
+        for (const [key, ov] of [...this.relationOverrides.entries()]) {
+            if (!ov || typeof ov !== 'object') {
+                this.relationOverrides.delete(key);
+                continue;
+            }
+            const fl = Number(ov.floor);
+            if (Number.isFinite(fl) && fl >= minFloor) {
+                this.relationOverrides.delete(key);
             }
         }
         this.rebuildDerivedIndexes();
