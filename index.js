@@ -150,6 +150,7 @@ export const graph = new LongTermEpistemicGraph(embedder);
 let activeGraphChatId = '';
 let activeGraphRevision = 0;
 let activeGraphUpdatedAt = 0;
+const chatPersistMetaCache = new Map(); // chatId -> { uid, revision, updatedAt }
 let backendSyncStatus = 'idle';
 let backendSyncBytes = 0;
 let backendSyncError = '';
@@ -1152,7 +1153,7 @@ function followAction(text, userNames) {
         }
     }
     const names = [...forms.keys()].sort((a, b) => b.length - a.length);
-    const pattern = names.map(n => n.replace(/[.*+?^$()|[\]\\]/g, '\\$&')).join('|');
+    const pattern = names.map(n => n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
     const namePattern = new RegExp(pattern, 'gu');
     const addressed = new Set();
     let solo = false;
@@ -2384,22 +2385,36 @@ async function persistSerializedData(chatId, serialized, { syncBackend = true, p
     if (!chatId) return false;
     const ctx = getContext();
     const hasMetaContext = Boolean(ctx?.chatMetadata && ctx.chatId === chatId);
+    const isSameActiveChat = activeGraphChatId === chatId;
+    const cachedMeta = chatPersistMetaCache.get(chatId);
 
-    if (syncBackend && !preserveMeta) {
-        activeGraphRevision = Math.max(activeGraphRevision, 0) + 1;
-        activeGraphUpdatedAt = Date.now();
-    }
-    const revision = activeGraphRevision || 0;
-    const updatedAt = activeGraphUpdatedAt || 0;
-
+    let revision = 0;
+    let updatedAt = 0;
     let uid = '';
     let uidCreated = false;
+
     if (hasMetaContext) {
-        uid = ctx.chatMetadata.epistemic_graph_uid || '';
+        if (syncBackend && !preserveMeta) {
+            activeGraphRevision = Math.max(activeGraphRevision, 0) + 1;
+            activeGraphUpdatedAt = Date.now();
+        }
+        revision = activeGraphRevision || 0;
+        updatedAt = activeGraphUpdatedAt || 0;
+        uid = ctx.chatMetadata.epistemic_graph_uid || cachedMeta?.uid || '';
         if (!uid) {
             uid = generateGraphUid();
             ctx.chatMetadata.epistemic_graph_uid = uid;
             uidCreated = true;
+        }
+    } else {
+        uid = cachedMeta?.uid || '';
+        const baseRevision = Math.max(cachedMeta?.revision || 0, isSameActiveChat ? (activeGraphRevision || 0) : 0);
+        if (syncBackend && !preserveMeta) {
+            revision = baseRevision + 1;
+            updatedAt = Date.now();
+        } else {
+            revision = baseRevision;
+            updatedAt = cachedMeta?.updatedAt || (isSameActiveChat ? (activeGraphUpdatedAt || 0) : 0);
         }
     }
 
@@ -2408,7 +2423,13 @@ async function persistSerializedData(chatId, serialized, { syncBackend = true, p
         _syncMeta: { uid, revision, updatedAt }
     };
 
-    if (hasMetaContext && typeof storage.saveGraphWithUid === 'function') {
+    if (uid) {
+        chatPersistMetaCache.set(chatId, { uid, revision, updatedAt });
+    }
+
+    if (uid && typeof storage.saveGraphWithUid === 'function') {
+        await storage.saveGraphWithUid(chatId, uid, localPayload);
+    } else if (hasMetaContext && typeof storage.saveGraphWithUid === 'function') {
         await storage.saveGraphWithUid(chatId, uid, localPayload);
     } else {
         await storage.saveGraph(chatId, localPayload);
@@ -2536,6 +2557,7 @@ async function syncCurrentChatGraphImpl(chatId) {
         liveContext.chatMetadata.epistemic_graph_uid = newUid;
         activeGraphRevision = Math.max(resolvedBranch.revision || 0, 0) + 1;
         activeGraphUpdatedAt = Date.now();
+        chatPersistMetaCache.set(chatId, { uid: newUid, revision: activeGraphRevision, updatedAt: activeGraphUpdatedAt });
         await persistCurrentGraph(chatId, { syncBackend: true, preserveMeta: true });
         activeGraphChatId = chatId;
         initFloorSwipeMap(liveContext.chat);
@@ -2551,6 +2573,14 @@ async function syncCurrentChatGraphImpl(chatId) {
         activeGraphUpdatedAt = resolved.updatedAt || 0;
         if (liveContext.chatMetadata && !liveContext.chatMetadata.epistemic_graph_uid && metaRes?.uid) {
             liveContext.chatMetadata.epistemic_graph_uid = metaRes.uid;
+        }
+        const loadedUid = liveContext.chatMetadata?.epistemic_graph_uid || metaRes?.uid || '';
+        if (loadedUid) {
+            chatPersistMetaCache.set(chatId, {
+                uid: loadedUid,
+                revision: activeGraphRevision,
+                updatedAt: activeGraphUpdatedAt
+            });
         }
         if (Array.isArray(liveContext.chat) && liveContext.chat.length > 0) {
             graph.ensureBaselineTimeAnchor(liveContext.chat);
@@ -2924,16 +2954,60 @@ function getSceneParticipation(rawChat) {
         message && !message.is_user && (!message.is_system || message.extra?.[GHOST_HIDE_META_KEY] === true)
         && message.extra?.type !== 'narrator'
     ) : -1;
-    if (floor < 0) return { floor, present: [], heardPlayer: [] };
+    let maxPresFloor = -Infinity;
+    let maxPresSet = null;
+    if (graph?.messagePresence instanceof Map) {
+        for (const [msgId, set] of graph.messagePresence.entries()) {
+            if (Number.isFinite(msgId) && msgId >= 0 && set instanceof Set && msgId > maxPresFloor) {
+                maxPresFloor = msgId;
+                maxPresSet = set;
+            }
+        }
+    }
+    if (floor < 0) {
+        if (maxPresSet) {
+            const present = [];
+            const seen = new Set();
+            for (const name of maxPresSet) {
+                if (typeof name !== 'string' || !name.trim()) continue;
+                const id = graph.resolveNpcId(name.trim());
+                if (!id || isNpcArchivedSafe(id) || seen.has(id)) continue;
+                seen.add(id);
+                present.push(id);
+            }
+            return { floor: maxPresFloor, present, heardPlayer: [] };
+        }
+        return { floor, present: [], heardPlayer: [] };
+    }
     const matches = event => event?.messageId === floor && !event.backfill
         && (!event.floorStamp || floorStampMatches(rawChat[floor], event.floorStamp));
     const conventionalId = graph.events.get('evt_msg_' + floor);
     const event = matches(conventionalId) ? conventionalId : [...graph.events.values()].find(matches);
+    const latestEvFloor = event ? event.messageId : floor;
+    const heardPlayer = event
+        ? (event.userMsgPresent || []).map(name => graph.resolveNpcId(name))
+        : [];
+    if (maxPresSet && maxPresFloor >= latestEvFloor) {
+        const present = [];
+        const seen = new Set();
+        for (const name of maxPresSet) {
+            if (typeof name !== 'string' || !name.trim()) continue;
+            const id = graph.resolveNpcId(name.trim());
+            if (!id || isNpcArchivedSafe(id) || seen.has(id)) continue;
+            seen.add(id);
+            present.push(id);
+        }
+        return {
+            floor: Math.max(floor, maxPresFloor),
+            present,
+            heardPlayer,
+        };
+    }
     if (!event) return { floor, present: [], heardPlayer: [] };
     return {
         floor,
         present: (event.participants || []).map(name => graph.resolveNpcId(name)),
-        heardPlayer: (event.userMsgPresent || []).map(name => graph.resolveNpcId(name)),
+        heardPlayer,
     };
 }
 
@@ -4548,6 +4622,7 @@ const wandActions = {
                         if (!item?.event) continue;
                         item.event.messageId = -1;
                         item.event.acuAiKey = item.event.id;
+                        delete item.event.backfill;
                         for (const f of (item.facts || [])) {
                             if (f && typeof f === 'object') f.messageId = -1;
                         }
@@ -4704,12 +4779,19 @@ const wandActions = {
         if (!chatId || chatId !== activeGraphChatId) throw Error('请先打开聊天');
         const res = await enqueueGraphWrite(chatId, async () => {
             const ctx = getContext();
+            const boundBook = summaryBook(ctx);
+            const hasLoadWorldInfo = typeof ctx?.loadWorldInfo === 'function';
+            const loadedBoundBook = (boundBook && hasLoadWorldInfo)
+                ? await ctx.loadWorldInfo(boundBook).catch(() => null)
+                : null;
+            const boundBookLoaded = Boolean(boundBook && (hasLoadWorldInfo ? loadedBoundBook : true));
             let detachedEvents = 0;
             const preservedFloorSet = new Set();
             let clearedBrokenBinding = false;
             for (const ev of graph.events.values()) {
                 if (!ev?.backfill?.book) continue;
                 const oldBook = String(ev.backfill.book || '').trim();
+                if (!oldBook || (oldBook === boundBook && boundBookLoaded)) continue;
                 const floorSet = new Set(
                     Array.isArray(ev.coveredPairFloors)
                         ? ev.coveredPairFloors.filter(f => Number.isInteger(f) && f >= 0)
@@ -4734,11 +4816,18 @@ const wandActions = {
                 delete ev.backfill;
                 detachedEvents++;
             }
-            const boundBook = summaryBook(ctx);
-            if (boundBook && typeof ctx?.loadWorldInfo === 'function') {
-                const loaded = await ctx.loadWorldInfo(boundBook).catch(() => null);
-                if (!loaded && ctx?.chatMetadata && typeof ctx.chatMetadata === 'object') {
+            if (boundBook && !boundBookLoaded && ctx?.chatMetadata && typeof ctx.chatMetadata === 'object') {
+                let metaChanged = false;
+                if (String(ctx.chatMetadata.world_info || '').trim() === boundBook) {
                     ctx.chatMetadata.world_info = '';
+                    metaChanged = true;
+                }
+                if (ctx.chatMetadata.ta_big_summary_v1 && typeof ctx.chatMetadata.ta_big_summary_v1 === 'object'
+                    && String(ctx.chatMetadata.ta_big_summary_v1.book || '').trim() === boundBook) {
+                    delete ctx.chatMetadata.ta_big_summary_v1.book;
+                    metaChanged = true;
+                }
+                if (metaChanged) {
                     await ctx.saveMetadata?.();
                     clearedBrokenBinding = true;
                 }
@@ -5394,8 +5483,6 @@ jQuery(async () => {
                     backfillJob = null;
                 }
                 activeGraphChatId = '';
-                activeGraphRevision = 0;
-                activeGraphUpdatedAt = 0;
                 backendSyncStatus = 'idle';
                 backendSyncBytes = 0;
                 backendSyncError = '';
@@ -5406,6 +5493,8 @@ jQuery(async () => {
                 setMemoryProgress('可开始或继续当前聊天的回填');
                 clearGenerationPrompts();
                 await writeQueue;
+                activeGraphRevision = 0;
+                activeGraphUpdatedAt = 0;
                 await syncCurrentChatGraph();
             });
         }
@@ -5422,6 +5511,10 @@ jQuery(async () => {
 
         if (event_types.MESSAGE_SENT) {
             eventSource.on(event_types.MESSAGE_SENT, async () => {
+                const ctx = getContext();
+                if (ctx?.chatId && activeGraphChatId === ctx.chatId && Array.isArray(ctx.chat)) {
+                    initFloorSwipeMap(ctx.chat);
+                }
                 if (!event_types.GENERATION_STARTED && getSettings().summaryApi?.mode === 'tavern' && typeof recordSummaryRpmHit === 'function') {
                     recordSummaryRpmHit('tavern');
                 }
@@ -5459,6 +5552,7 @@ jQuery(async () => {
                 const isOocTurn = isTransAmOocReviewActive(ctx) || activeOocGenerationChats.has(chatId);
                 activeOocGenerationChats.delete(chatId);
                 if (isOocTurn) {
+                    initFloorSwipeMap(ctx.chat);
                     if (msg && msg.extra?.[OOC_FLOOR_META_KEY] !== true) {
                         msg.extra = { ...(msg.extra || {}), [OOC_FLOOR_META_KEY]: true };
                     }
@@ -5488,6 +5582,7 @@ jQuery(async () => {
                     return;
                 }
                 if (!messageText) {
+                    initFloorSwipeMap(ctx.chat);
                     if (isEligibleAssistantFloor(msg)) {
                         recordRealtimeDeltaMiss(chatId, messageIndex, 'empty_message');
                     }
@@ -5687,17 +5782,35 @@ jQuery(async () => {
                 initFloorSwipeMap(ctx.chat);
                 await enqueueGraphWrite(chatId, async () => {
                     const diff = prevLen - newLen;
-                    if (diff === 1 && prevLen > 0) {
-                        graph.shiftFloorsAfterDelete(firstDiffIdx);
-                    } else if (diff > 1 && firstDiffIdx < newLen &&
-                        prevStamps.slice(firstDiffIdx + diff).every((s, idx) => s === newStamps[firstDiffIdx + idx])) {
-                        for (let k = 0; k < diff; k++) {
+                    let shiftedCount = 0;
+                    if (prevLen > 0 && firstDiffIdx < prevLen && firstDiffIdx < newLen) {
+                        const maxK = prevLen - firstDiffIdx - 1;
+                        for (let k = 1; k <= maxK; k++) {
+                            const tailLen = prevLen - (firstDiffIdx + k);
+                            if (tailLen <= 0 || firstDiffIdx + tailLen > newLen) continue;
+                            let allMatch = true;
+                            for (let idx = 0; idx < tailLen; idx++) {
+                                if (prevStamps[firstDiffIdx + k + idx] !== newStamps[firstDiffIdx + idx]) {
+                                    allMatch = false;
+                                    break;
+                                }
+                            }
+                            if (allMatch) {
+                                shiftedCount = k;
+                                break;
+                            }
+                        }
+                    }
+                    if (shiftedCount > 0) {
+                        for (let k = 0; k < shiftedCount; k++) {
                             graph.shiftFloorsAfterDelete(firstDiffIdx);
                         }
-                    } else if (prevLen > 0 && firstDiffIdx <= newLen) {
+                    } else if (diff >= 1 && prevLen > 0 && firstDiffIdx <= newLen) {
                         graph.truncateFromFloor(firstDiffIdx);
-                    } else {
+                    } else if (prevLen === 0) {
                         graph.truncateFromFloor(Number.isInteger(arg) && arg >= 0 ? Math.min(arg, newLen) : newLen);
+                    } else if (firstDiffIdx >= newLen) {
+                        graph.truncateFromFloor(newLen);
                     }
                     await restoreUncoveredGhostFloors(ctx);
                     await persistCurrentGraph(chatId);
@@ -5710,6 +5823,7 @@ jQuery(async () => {
             eventSource.on(event_types.CHAT_DELETED, async (deletedChatId) => {
                 const targetId = deletedChatId || currentChatId();
                 if (targetId) {
+                    chatPersistMetaCache.delete(targetId);
                     resetRealtimeDeltaMiss(targetId);
                     await storage.deleteGraph(targetId);
                 }
