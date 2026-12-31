@@ -15,6 +15,15 @@ export async function importGraphJson(text, targetGraph) {
     const events = Array.isArray(payload.events) ? payload.events : [];
     if (!npcs.length && !events.length) throw new Error('JSON 里没有 npcs 或 events');
 
+    const previouslyArchived = targetGraph.archivedNpcs instanceof Set ? new Set(targetGraph.archivedNpcs) : new Set();
+    for (const id of previouslyArchived) {
+        if (typeof targetGraph.restoreNpc === 'function') {
+            targetGraph.restoreNpc(id);
+        } else {
+            targetGraph.archivedNpcs?.delete(id);
+        }
+    }
+
     for (const n of npcs) {
         const name = typeof n === 'string' ? n : (n?.name || n?.id);
         if (name) {
@@ -34,6 +43,7 @@ export async function importGraphJson(text, targetGraph) {
 
     let factCount = 0;
     const grantsToApply = [];
+    const episodeGrantsToRestore = [];
     const warnings = [];
 
     for (const ev of events) {
@@ -59,6 +69,7 @@ export async function importGraphJson(text, targetGraph) {
 
         const grants = Array.isArray(ev.grants) ? ev.grants : [];
         const validFacts = new Set(cleanFacts.map(f => f.id));
+        const episodeFacts = new Set(cleanFacts.filter(f => f.isEpisode === true).map(f => f.id));
         const validGrants = grants.filter(g => {
             if (!g || !g.npcId || !g.factId) {
                 warnings.push(`事件 ${ev.id || '?'} 中有一条 grants 缺少 npcId/factId，已跳过`);
@@ -77,6 +88,14 @@ export async function importGraphJson(text, targetGraph) {
                 messageId: Number(ev.messageId ?? 0),
                 timestamp: ev.timestamp || '',
                 ...(ev.messageId === -1 && Array.isArray(ev.worldbookSeed?.knowers) && { worldbookSeed: ev.worldbookSeed }),
+                ...(ev.shujukuBaseline ? { shujukuBaseline: true } : {}),
+                ...(ev.shujukuImport !== undefined ? { shujukuImport: ev.shujukuImport } : {}),
+                ...(ev.acuAiKey ? { acuAiKey: ev.acuAiKey } : {}),
+                ...(ev.baibaiImport !== undefined ? { baibaiImport: ev.baibaiImport } : {}),
+                ...(typeof ev.protagonistPresent === 'boolean' ? { protagonistPresent: ev.protagonistPresent } : {}),
+                ...(ev.narratorBackground ? { narratorBackground: true } : {}),
+                ...(Array.isArray(ev.coveredPairFloors) && ev.coveredPairFloors.length > 0 ? { coveredPairFloors: [...ev.coveredPairFloors] } : {}),
+                ...(Number.isInteger(ev.orderIndex) ? { orderIndex: ev.orderIndex } : {}),
                 location: ev.location || '',
                 participants,
                 summary: ev.summary || '',
@@ -93,10 +112,38 @@ export async function importGraphJson(text, targetGraph) {
         }, { allowConsolidationFields: true });
 
         factCount += cleanFacts.length;
-        grantsToApply.push(...validGrants.map(g => ({ learnedAtMsg: Number(ev.messageId ?? 0), ...g })));
+        for (const g of validGrants) {
+            const grantEntry = { learnedAtMsg: Number(ev.messageId ?? 0), ...g };
+            if (episodeFacts.has(g.factId)) {
+                episodeGrantsToRestore.push(grantEntry);
+            } else {
+                grantsToApply.push(grantEntry);
+            }
+        }
     }
 
     const refused = targetGraph.applyGrants(grantsToApply);
+    let restoredEpisodeEdges = 0;
+    for (const g of episodeGrantsToRestore) {
+        const resolvedNpc = typeof targetGraph.resolveNpcId === 'function' ? targetGraph.resolveNpcId(g.npcId) : g.npcId;
+        if (!resolvedNpc || !targetGraph.facts?.has(g.factId)) continue;
+        targetGraph.ensureNpc(resolvedNpc);
+        const npcEdges = targetGraph.knowledgeEdges?.get(resolvedNpc);
+        if (npcEdges) {
+            npcEdges.set(g.factId, {
+                factId: g.factId,
+                sourceType: g.sourceType || 'WITNESS',
+                sourceNpc: g.sourceNpc ?? null,
+                learnedAtMsg: Number.isFinite(Number(g.learnedAtMsg)) ? Number(g.learnedAtMsg) : (targetGraph.facts.get(g.factId)?.messageId ?? 0),
+                confidence: typeof g.confidence === 'number' ? g.confidence : 1.0,
+                distortedContent: g.distortedContent ?? null,
+                ...(g.noticedCue && { noticedCue: g.noticedCue }),
+                ...(Array.isArray(g.basisFactIds) && { basisFactIds: [...g.basisFactIds] }),
+                ...(g.conflictRumor && { conflictRumor: g.conflictRumor })
+            });
+            restoredEpisodeEdges += 1;
+        }
+    }
     if (payload.statusOverrides && typeof targetGraph.setManualStatusOverride === 'function') {
         const rawOverrides = Array.isArray(payload.statusOverrides)
             ? payload.statusOverrides
@@ -126,10 +173,30 @@ export async function importGraphJson(text, targetGraph) {
         }
     }
     targetGraph.rebuildDerivedIndexes?.();
+    if (payload.timeAnchor && typeof payload.timeAnchor === 'object') {
+        targetGraph.timeAnchor = { ...payload.timeAnchor };
+    }
+    if (Array.isArray(payload.messagePresence) && targetGraph.messagePresence instanceof Map) {
+        for (const entry of payload.messagePresence) {
+            if (!Array.isArray(entry) || entry.length < 2) continue;
+            const [floor, rawNpcs] = entry;
+            if (!Number.isInteger(Number(floor)) || !Array.isArray(rawNpcs)) continue;
+            const normalizedSet = new Set(
+                rawNpcs
+                    .filter(n => typeof n === 'string' && n.trim())
+                    .map(n => (typeof targetGraph.resolveNpcId === 'function' ? targetGraph.resolveNpcId(n.trim()) : n.trim()))
+            );
+            targetGraph.messagePresence.set(Number(floor), normalizedSet);
+        }
+    }
+    const toArchive = new Set(previouslyArchived);
     if (Array.isArray(payload.archivedNpcs)) {
         for (const id of payload.archivedNpcs) {
-            if (typeof id === 'string' && targetGraph.npcs.has(id)) targetGraph.archiveNpc(id);
+            if (typeof id === 'string' && id.trim()) toArchive.add(id.trim());
         }
+    }
+    for (const id of toArchive) {
+        if (targetGraph.npcs.has(id)) targetGraph.archiveNpc(id);
     }
     for (const g of refused) warnings.push(`${g.npcId} → ${g.factId}：获知依据或能力条件不足，已跳过`);
 
@@ -145,7 +212,7 @@ export async function importGraphJson(text, targetGraph) {
         npcs: npcs.length,
         events: events.length,
         facts: factCount,
-        edges: grantsToApply.length - refused.length,
+        edges: (grantsToApply.length - refused.length) + restoredEpisodeEdges,
         warnings
     };
 }
@@ -176,6 +243,14 @@ export function exportGraphJson(targetGraph, { includeEmbeddings = false } = {})
             messageId: ev.messageId,
             timestamp: ev.timestamp,
             ...(ev.worldbookSeed && { worldbookSeed: ev.worldbookSeed }),
+            ...(ev.shujukuBaseline && { shujukuBaseline: true }),
+            ...(ev.shujukuImport !== undefined && { shujukuImport: ev.shujukuImport }),
+            ...(ev.acuAiKey && { acuAiKey: ev.acuAiKey }),
+            ...(ev.baibaiImport !== undefined && { baibaiImport: ev.baibaiImport }),
+            ...(typeof ev.protagonistPresent === 'boolean' && { protagonistPresent: ev.protagonistPresent }),
+            ...(ev.narratorBackground && { narratorBackground: true }),
+            ...(Array.isArray(ev.coveredPairFloors) && ev.coveredPairFloors.length > 0 && { coveredPairFloors: ev.coveredPairFloors }),
+            ...(Number.isInteger(ev.orderIndex) && { orderIndex: ev.orderIndex }),
             location: ev.location,
             participants: ev.participants,
             summary: ev.summary,
@@ -193,6 +268,9 @@ export function exportGraphJson(targetGraph, { includeEmbeddings = false } = {})
                 keywords: f.keywords,
                 isSecret: f.isSecret,
                 ...(f.isCore && { isCore: true }),
+                ...(f.narratorBackground && { narratorBackground: true }),
+                ...(typeof f.protagonistKnown === 'boolean' && { protagonistKnown: f.protagonistKnown }),
+                ...(f.protagonistKnownSource && { protagonistKnownSource: f.protagonistKnownSource }),
                 ...(f.anchor && { anchor: f.anchor }),
                 ...(f.supersedesFactId && { supersedesFactId: f.supersedesFactId }),
                 ...(f.subtle && { subtle: true }),
@@ -226,6 +304,8 @@ export function exportGraphJson(targetGraph, { includeEmbeddings = false } = {})
                     }))
             )
         })),
+        ...(data.timeAnchor ? { timeAnchor: data.timeAnchor } : {}),
+        ...(Array.isArray(data.messagePresence) && data.messagePresence.length > 0 ? { messagePresence: data.messagePresence } : {}),
         ...(data.coveredFloors?.length && { coveredFloors: data.coveredFloors }),
         ...(data.statusOverrides?.length && { statusOverrides: data.statusOverrides }),
         ...(data.relationOverrides?.length && {

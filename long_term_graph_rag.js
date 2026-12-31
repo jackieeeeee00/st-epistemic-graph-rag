@@ -2037,31 +2037,49 @@ export class LongTermEpistemicGraph {
             return false;
         };
 
+        const protagonistNameSet = new Set(['__USER__']);
+        const addProtagonistName = (raw) => {
+            if (typeof raw !== 'string' || !raw.trim()) return;
+            const trimmed = raw.trim();
+            protagonistNameSet.add(trimmed);
+            const resolved = this.resolveNpcId(trimmed);
+            if (resolved) protagonistNameSet.add(resolved);
+        };
+        const optNames = options?.protagonistNames;
+        if (Array.isArray(optNames) || optNames instanceof Set) {
+            for (const n of optNames) addProtagonistName(n);
+        } else if (typeof optNames === 'string') {
+            addProtagonistName(optNames);
+        }
+        const optUserNames = options?.userNames;
+        if (Array.isArray(optUserNames) || optUserNames instanceof Set) {
+            for (const n of optUserNames) addProtagonistName(n);
+        } else if (typeof optUserNames === 'string') {
+            addProtagonistName(optUserNames);
+        }
+        if (typeof options?.protagonistName === 'string') {
+            addProtagonistName(options.protagonistName);
+        }
+        const isProtagonistName = (raw) => {
+            if (typeof raw !== 'string' || !raw.trim()) return false;
+            const trimmed = raw.trim();
+            if (protagonistNameSet.has(trimmed)) return true;
+            const resolved = this.resolveNpcId(trimmed);
+            return Boolean(resolved && protagonistNameSet.has(resolved));
+        };
+
         const expandedParticipants = Array.isArray(restEvent.participants)
-            ? this.expandParticipants(restEvent.participants)
+            ? this.expandParticipants(restEvent.participants, null, { userNames: protagonistNameSet })
             : restEvent.participants;
 
         const rawEarlier = restEvent.earlierPresent || restEvent.earlierParticipants;
         const expandedEarlier = Array.isArray(rawEarlier)
-            ? this.expandParticipants(rawEarlier).filter(p => !isBlockedNpcName(p))
+            ? this.expandParticipants(rawEarlier, null, { userNames: protagonistNameSet }).filter(p => !isBlockedNpcName(p))
             : [];
 
         const coveredPairFloors = Array.isArray(restEvent.coveredPairFloors)
             ? [...new Set(restEvent.coveredPairFloors.filter(idx => Number.isInteger(idx) && idx >= 0))].sort((a, b) => a - b)
             : null;
-
-        const protagonistNameSet = new Set(['__USER__']);
-        const optNames = options?.protagonistNames;
-        if (Array.isArray(optNames) || optNames instanceof Set) {
-            for (const n of optNames) {
-                if (typeof n === 'string' && n.trim()) protagonistNameSet.add(n.trim());
-            }
-        } else if (typeof optNames === 'string' && optNames.trim()) {
-            protagonistNameSet.add(optNames.trim());
-        }
-        if (typeof options?.protagonistName === 'string' && options.protagonistName.trim()) {
-            protagonistNameSet.add(options.protagonistName.trim());
-        }
 
         let protagonistPresent = typeof restEvent.protagonistPresent === 'boolean' ? restEvent.protagonistPresent : null;
         if (protagonistPresent === null && rawStatusInput) {
@@ -2117,7 +2135,7 @@ export class LongTermEpistemicGraph {
             protagonistPresent,
             narratorBackground: Boolean(restEvent.narratorBackground || restEvent.__narratorBackground),
             userMsgPresent: Array.isArray(restEvent.userMsgPresent)
-                ? this.expandParticipants(restEvent.userMsgPresent, expandedParticipants)
+                ? this.expandParticipants(restEvent.userMsgPresent, expandedParticipants, { userNames: protagonistNameSet })
                 : null,
             ...(coveredPairFloors ? { coveredPairFloors } : {})
         };
@@ -2132,17 +2150,22 @@ export class LongTermEpistemicGraph {
         if (rawStatusInput || rawRelationInput) {
             const isBaselineOrBaibaiSeed = Boolean(isShujukuBaseline || isAcuAi || eventRecord.baibaiImport?.seed === true);
             const msgId = Number.isFinite(Number(eventRecord.messageId)) ? Number(eventRecord.messageId) : 0;
-            const priorSnap = isBaselineOrBaibaiSeed ? null : this.getEffectiveStatusSnapshot({ upToFloor: msgId - 1 });
+            const priorSnap = isBaselineOrBaibaiSeed ? null : this.getEffectiveStatusSnapshot({ upToFloor: msgId - 1, userNames: protagonistNameSet });
             const priorStatusByNpc = new Map();
             if (priorSnap) {
                 for (const npc of priorSnap.npcs) {
                     priorStatusByNpc.set(npc.id, npc);
                 }
+                if (priorSnap.protagonist) {
+                    priorStatusByNpc.set('__USER__', priorSnap.protagonist);
+                }
             }
             const priorRelByKey = new Map();
             if (priorSnap) {
                 for (const rel of priorSnap.relations) {
-                    priorRelByKey.set(`${rel.from}\u0000${rel.to}`, rel.label);
+                    const pFrom = isProtagonistName(rel.from) ? '__USER__' : rel.from;
+                    const pTo = isProtagonistName(rel.to) ? '__USER__' : rel.to;
+                    priorRelByKey.set(`${pFrom}\u0000${pTo}`, rel.label);
                 }
             }
 
@@ -2167,7 +2190,7 @@ export class LongTermEpistemicGraph {
                 const candidateByNpc = new Map();
                 for (const [rawName, fieldsObj] of rawStatusEntries) {
                     if (isBlockedNpcName(rawName)) continue;
-                    const npcId = this.resolveNpcId(rawName.trim());
+                    const npcId = isProtagonistName(rawName) ? '__USER__' : this.resolveNpcId(rawName.trim());
                     const normalizedFields = extractNormalizedStatusFields(fieldsObj);
                     if (Object.keys(normalizedFields).length === 0) continue;
                     let bucket = candidateByNpc.get(npcId);
@@ -2193,7 +2216,7 @@ export class LongTermEpistemicGraph {
                     }
                     if (Object.keys(npcDelta).length > 0) {
                         prunedStatusDelta[npcId] = npcDelta;
-                        if (typeof eventRecord.messageId === 'number' && eventRecord.messageId >= 0) {
+                        if (npcId !== '__USER__' && typeof eventRecord.messageId === 'number' && eventRecord.messageId >= 0) {
                             this.ensureNpc(npcId);
                         }
                     }
@@ -2210,8 +2233,8 @@ export class LongTermEpistemicGraph {
                     const rawFrom = typeof item.from === 'string' ? item.from.trim() : '';
                     const rawTo = typeof item.to === 'string' ? item.to.trim() : '';
                     if (isBlockedNpcName(rawFrom) || isBlockedNpcName(rawTo)) continue;
-                    const from = this.resolveNpcId(rawFrom);
-                    const to = this.resolveNpcId(rawTo);
+                    const from = isProtagonistName(rawFrom) ? '__USER__' : this.resolveNpcId(rawFrom);
+                    const to = isProtagonistName(rawTo) ? '__USER__' : this.resolveNpcId(rawTo);
                     if (from === to) continue;
                     let cleanLabel;
                     if (item.label === null || item.label === undefined || item.label === '') {
@@ -2232,8 +2255,8 @@ export class LongTermEpistemicGraph {
                     }
                     prunedRelations.push(rel);
                     if (typeof eventRecord.messageId === 'number' && eventRecord.messageId >= 0) {
-                        this.ensureNpc(rel.from);
-                        this.ensureNpc(rel.to);
+                        if (rel.from !== '__USER__') this.ensureNpc(rel.from);
+                        if (rel.to !== '__USER__') this.ensureNpc(rel.to);
                     }
                 }
                 if (prunedRelations.length > 0) {
@@ -2248,7 +2271,9 @@ export class LongTermEpistemicGraph {
                 this.messagePresence.set(eventRecord.messageId, new Set(eventRecord.participants));
             }
             for (const p of eventRecord.participants) {
-                this.ensureNpc(p);
+                if (!isProtagonistName(p)) {
+                    this.ensureNpc(p);
+                }
             }
         }
 
@@ -2297,7 +2322,7 @@ export class LongTermEpistemicGraph {
                 supersedesFactId,
                 isSecret: Boolean(f.isSecret),
                 isCore: isEpisode ? false : Boolean(f.isCore || f.core || f.importance === 'core'),
-                narratorBackground: false,
+                narratorBackground: typeof f.narratorBackground === 'boolean' ? f.narratorBackground : Boolean(eventRecord.narratorBackground),
                 protagonistKnown: typeof f.protagonistKnown === 'boolean'
                     ? f.protagonistKnown
                     : ((Boolean(eventRecord.acuAiKey) && typeof eventRecord.protagonistPresent === 'boolean')
@@ -2671,32 +2696,90 @@ export class LongTermEpistemicGraph {
         };
     }
 
-    clearManualRelationOverride(fromId, toId) {
+    _buildExtraUserNameSet(extraUserNames) {
+        if (!extraUserNames) return null;
+        const set = new Set(['__USER__']);
+        const addName = (v) => {
+            if (typeof v !== 'string' || !v.trim()) return;
+            const trimmed = v.trim();
+            set.add(trimmed);
+            const resolved = this.resolveNpcId(trimmed);
+            if (resolved) set.add(resolved);
+        };
+        if (extraUserNames instanceof Set || Array.isArray(extraUserNames)) {
+            for (const item of extraUserNames) addName(item);
+        } else if (typeof extraUserNames === 'string') {
+            addName(extraUserNames);
+        }
+        return set;
+    }
+
+    clearManualRelationOverride(fromId, toId, extraUserNames = null) {
         const from = this._normalizeRelationEndpoint(fromId);
         const to = this._normalizeRelationEndpoint(toId);
         if (!from || !to) return false;
-        return this.relationOverrides.delete(`${from}\u0000${to}`);
+        const userSet = this._buildExtraUserNameSet(extraUserNames);
+        const rawFromTrim = typeof fromId === 'string' ? fromId.trim() : '';
+        const rawToTrim = typeof toId === 'string' ? toId.trim() : '';
+        const fromIsUser = Boolean(userSet && (userSet.has(from) || (rawFromTrim && userSet.has(rawFromTrim))));
+        const toIsUser = Boolean(userSet && (userSet.has(to) || (rawToTrim && userSet.has(rawToTrim))));
+        if (!fromIsUser && !toIsUser) {
+            return this.relationOverrides.delete(`${from}\u0000${to}`);
+        }
+        let changed = false;
+        for (const [key, ov] of [...this.relationOverrides.entries()]) {
+            if (!ov || typeof ov !== 'object') continue;
+            const ovFrom = this._normalizeRelationEndpoint(ov.from);
+            const ovTo = this._normalizeRelationEndpoint(ov.to);
+            const ovRawFrom = typeof ov.from === 'string' ? ov.from.trim() : '';
+            const ovRawTo = typeof ov.to === 'string' ? ov.to.trim() : '';
+            const matchFrom = fromIsUser
+                ? Boolean(userSet.has(ovFrom) || (ovRawFrom && userSet.has(ovRawFrom)))
+                : ovFrom === from;
+            const matchTo = toIsUser
+                ? Boolean(userSet.has(ovTo) || (ovRawTo && userSet.has(ovRawTo)))
+                : ovTo === to;
+            if (matchFrom && matchTo) {
+                this.relationOverrides.delete(key);
+                changed = true;
+            }
+        }
+        if (this.relationOverrides.delete(`${from}\u0000${to}`)) {
+            changed = true;
+        }
+        return changed;
     }
 
-    clearManualStatusOverride(npcId, field = null) {
+    clearManualStatusOverride(npcId, field = null, extraUserNames = null) {
         const rawNpc = typeof npcId === 'string' ? npcId.trim() : '';
         if (!rawNpc) return false;
         const resolvedNpc = this.resolveNpcId(rawNpc);
-        const existing = this.statusOverrides.get(resolvedNpc);
-        if (!existing) return false;
-
-        if (field === null || field === undefined || field === '') {
-            this.statusOverrides.delete(resolvedNpc);
-            return true;
-        }
-        if (Object.prototype.hasOwnProperty.call(existing, field)) {
-            delete existing[field];
-            if (Object.keys(existing).length === 0) {
-                this.statusOverrides.delete(resolvedNpc);
+        const userSet = this._buildExtraUserNameSet(extraUserNames);
+        const targets = new Set([resolvedNpc]);
+        if (userSet && (userSet.has(rawNpc) || userSet.has(resolvedNpc))) {
+            for (const u of userSet) targets.add(u);
+            for (const k of this.statusOverrides.keys()) {
+                if (userSet.has(k) || userSet.has(this.resolveNpcId(k))) {
+                    targets.add(k);
+                }
             }
-            return true;
         }
-        return false;
+        let changed = false;
+        for (const targetKey of targets) {
+            const existing = this.statusOverrides.get(targetKey);
+            if (!existing) continue;
+            if (field === null || field === undefined || field === '') {
+                this.statusOverrides.delete(targetKey);
+                changed = true;
+            } else if (Object.prototype.hasOwnProperty.call(existing, field)) {
+                delete existing[field];
+                if (Object.keys(existing).length === 0) {
+                    this.statusOverrides.delete(targetKey);
+                }
+                changed = true;
+            }
+        }
+        return changed;
     }
 
     clearAllManualOverrides() {
@@ -3049,6 +3132,7 @@ export class LongTermEpistemicGraph {
             }
         }
 
+        const bestRelOvByKey = new Map();
         for (const ov of this.relationOverrides.values()) {
             if (!ov || typeof ov !== 'object') continue;
             const normFrom = this._normalizeRelationEndpoint(ov.from);
@@ -3061,6 +3145,13 @@ export class LongTermEpistemicGraph {
             const ovFloor = Number.isFinite(Number(ov.floor)) ? Math.max(0, Math.floor(Number(ov.floor))) : 0;
             if (ovFloor > upToFloor) continue;
             const key = `${from}\u0000${to}`;
+            const isUserEndpoint = (ov.from === '__USER__' || ov.to === '__USER__');
+            const prev = bestRelOvByKey.get(key);
+            if (!prev || ovFloor > prev.ovFloor || (ovFloor === prev.ovFloor && (isUserEndpoint || !prev.isUserEndpoint))) {
+                bestRelOvByKey.set(key, { from, to, ov, ovFloor, isUserEndpoint });
+            }
+        }
+        for (const [key, { from, to, ov, ovFloor }] of bestRelOvByKey.entries()) {
             const existing = relationsMap.get(key);
             const existingFloor = existing && Number.isFinite(Number(existing.floor)) ? Number(existing.floor) : -1;
             if (!existing || ovFloor >= existingFloor) {

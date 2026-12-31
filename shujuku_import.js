@@ -485,8 +485,10 @@ export function extractShujukuFromChat(rawChat, { isolationKey } = {}) {
 
     if (isoKeysOrder.length > 0) {
         const hasRequested = isolationKey !== undefined && isolationKey !== null;
-        const targetIsoKey = hasRequested ? String(isolationKey) : latestIsoKey;
-        if (hasRequested && !isoKeySet.has(targetIsoKey)) {
+        const requestedKey = hasRequested ? String(isolationKey) : '';
+        const shouldFallbackEmpty = hasRequested && requestedKey === '' && !isoKeySet.has('');
+        const targetIsoKey = (hasRequested && !shouldFallbackEmpty) ? requestedKey : latestIsoKey;
+        if (hasRequested && !shouldFallbackEmpty && !isoKeySet.has(targetIsoKey)) {
             return {
                 ok: false,
                 source: 'chat',

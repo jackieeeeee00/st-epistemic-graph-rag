@@ -54,7 +54,7 @@ let relReverseAddingKey = '';
 let shujukuDraft = {
     source: '',
     rawJson: '',
-    isolationKey: '',
+    isolationKey: undefined,
     preview: null,
     selectedKeys: new Set(),
     mode: 'direct',
@@ -168,7 +168,9 @@ function renderShujukuPreview(panel) {
     if (isoWrap && isoSelect) {
         if (isoKeys.length > 1) {
             isoWrap.hidden = false;
-            const currentIso = shujukuDraft.isolationKey || preview.isolationKey || isoKeys[0];
+            const currentIso = shujukuDraft.isolationKey !== undefined
+                ? shujukuDraft.isolationKey
+                : (preview.selectedIsolationKey ?? preview.isolationKey ?? isoKeys[0]);
             isoSelect.innerHTML = isoKeys.map(k => `<option value="${escapeHtml(k)}" ${k === currentIso ? 'selected' : ''}>${escapeHtml(k)}</option>`).join('');
             isoSelect.value = currentIso;
         } else {
@@ -232,13 +234,17 @@ function renderShujukuPreview(panel) {
     if (closeBtn) closeBtn.disabled = shujukuDraft.running;
 }
 
-function loadShujukuPreviewIntoPanel({ source, rawJson = '', isolationKey = '' } = {}) {
+function loadShujukuPreviewIntoPanel({ source, rawJson = '', isolationKey = undefined } = {}) {
     const panel = root();
     if (!actions?.previewShujukuImport) {
         setNotice('当前版本暂不支持龙血数据库导入', 'error', 0);
         return false;
     }
-    const res = actions.previewShujukuImport({ source, rawJson, isolationKey });
+    const res = actions.previewShujukuImport({
+        source,
+        rawJson,
+        ...(isolationKey !== undefined ? { isolationKey } : {})
+    });
     if (!res?.ok) {
         shujukuDraft.preview = null;
         shujukuDraft.resultText = res?.error || '未检测到可导入的龙血数据库内容';
@@ -249,7 +255,13 @@ function loadShujukuPreviewIntoPanel({ source, rawJson = '', isolationKey = '' }
     }
     shujukuDraft.source = source;
     shujukuDraft.rawJson = rawJson;
-    shujukuDraft.isolationKey = res.isolationKey || isolationKey || '';
+    if (isolationKey !== undefined) {
+        shujukuDraft.isolationKey = String(isolationKey);
+    } else if (typeof res.selectedIsolationKey === 'string') {
+        shujukuDraft.isolationKey = res.selectedIsolationKey;
+    } else {
+        shujukuDraft.isolationKey = undefined;
+    }
     shujukuDraft.preview = res;
     shujukuDraft.selectedKeys = new Set((res.sheets || []).map(s => String(s.key)));
     shujukuDraft.presenceMode = 'auto_latest';
@@ -731,7 +743,7 @@ function panelHtml(state = {}) {
     const orphanedBooksLabel = orphanedBooks.length ? `《${orphanedBooks.join('、')}》` : '';
     const timelineLabel = inspector.timeAnchor?.currentLabel ? ` · 时间轴：${escapeHtml(inspector.timeAnchor.currentLabel)}` : '';
     const chatLabel = inspector.chatId || state.chatName || (state.hasChat ? '当前聊天' : '未打开聊天');
-    const version = "v0.9.0-dev.16";
+    const version = "v0.9.0-dev.17";
     const snapRelCount = typeof actions?.getStatusSnapshot === 'function'
         ? (actions.getStatusSnapshot()?.relations?.length || 0)
         : 0;
@@ -4119,7 +4131,7 @@ async function handleClick(event) {
                 const res = await actions.runShujukuImport({
                     source: shujukuDraft.source || 'online',
                     rawJson: shujukuDraft.rawJson,
-                    isolationKey: shujukuDraft.isolationKey || undefined,
+                    ...(shujukuDraft.isolationKey !== undefined ? { isolationKey: shujukuDraft.isolationKey } : {}),
                     selectedSheetKeys: [...shujukuDraft.selectedKeys],
                     mode: shujukuDraft.mode,
                     knowerMode: shujukuDraft.knowerMode,

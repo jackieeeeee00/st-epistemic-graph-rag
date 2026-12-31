@@ -342,18 +342,45 @@ function collectTwinTailFetchEntries(env) {
     return Array.from(entries);
 }
 
-export async function withTransAmFetchBypass(fn, env = globalThis) {
+function resolveContextOptions(envOrOptions) {
+    if (
+        envOrOptions &&
+        typeof envOrOptions === 'object' &&
+        envOrOptions !== globalThis &&
+        ('signal' in envOrOptions || 'env' in envOrOptions) &&
+        !('fetch' in envOrOptions || 'window' in envOrOptions || 'document' in envOrOptions)
+    ) {
+        return {
+            env: envOrOptions.env ?? globalThis,
+            signal: envOrOptions.signal || null,
+        };
+    }
+    return {
+        env: envOrOptions ?? globalThis,
+        signal: null,
+    };
+}
+
+export async function withTransAmFetchBypass(fn, envOrOptions = globalThis) {
+    const { env, signal } = resolveContextOptions(envOrOptions);
+    if (signal?.aborted) {
+        return await fn();
+    }
     const entries = collectTwinTailFetchEntries(env);
     activeFetchBypassCount++;
-    try {
-        for (const entry of entries) {
-            if (!savedBypassStates.has(entry)) {
-                savedBypassStates.set(entry, Boolean(entry.bypass));
-            }
-            entry.bypass = true;
+    for (const entry of entries) {
+        if (!savedBypassStates.has(entry)) {
+            savedBypassStates.set(entry, Boolean(entry.bypass));
         }
-        return await fn();
-    } finally {
+        entry.bypass = true;
+    }
+    let released = false;
+    const release = () => {
+        if (released) return;
+        released = true;
+        if (signal && typeof signal.removeEventListener === 'function') {
+            signal.removeEventListener('abort', release);
+        }
         activeFetchBypassCount--;
         if (activeFetchBypassCount <= 0) {
             activeFetchBypassCount = 0;
@@ -362,6 +389,14 @@ export async function withTransAmFetchBypass(fn, env = globalThis) {
             }
             savedBypassStates.clear();
         }
+    };
+    if (signal && typeof signal.addEventListener === 'function') {
+        signal.addEventListener('abort', release, { once: true });
+    }
+    try {
+        return await fn();
+    } finally {
+        release();
     }
 }
 
@@ -394,7 +429,11 @@ export function getActiveTransAmPluginContext(env = globalThis) {
     return null;
 }
 
-export async function withTransAmPluginContext(meta, fn, env = globalThis) {
+export async function withTransAmPluginContext(meta, fn, envOrOptions = globalThis) {
+    const { env, signal } = resolveContextOptions(envOrOptions);
+    if (signal?.aborted) {
+        return await fn();
+    }
     const entry = {
         pluginTag: meta?.pluginTag || HARO_MEMORY_PLUGIN_TAG,
         bypass: Boolean(meta?.bypass),
@@ -421,9 +460,13 @@ export async function withTransAmPluginContext(meta, fn, env = globalThis) {
             attached.push(slot);
         } catch { /* ignore non-writable / cross-origin */ }
     }
-    try {
-        return await fn();
-    } finally {
+    let released = false;
+    const release = () => {
+        if (released) return;
+        released = true;
+        if (signal && typeof signal.removeEventListener === 'function') {
+            signal.removeEventListener('abort', release);
+        }
         for (const slot of attached) {
             try {
                 const idx = slot.stack.lastIndexOf(entry);
@@ -431,6 +474,14 @@ export async function withTransAmPluginContext(meta, fn, env = globalThis) {
                 slot.active = slot.stack.length ? slot.stack[slot.stack.length - 1] : null;
             } catch { /* ignore */ }
         }
+    };
+    if (signal && typeof signal.addEventListener === 'function') {
+        signal.addEventListener('abort', release, { once: true });
+    }
+    try {
+        return await fn();
+    } finally {
+        release();
     }
 }
 
@@ -1166,10 +1217,10 @@ export async function generateSummary(
         op: isTest ? 'connectivity_test' : (op || 'memory'),
         isTest,
     };
-    const runWithHandshake = fn => withTransAmPluginContext(
+    const runWithHandshake = (fn, handshakeSignal) => withTransAmPluginContext(
         pluginCtxMeta,
-        () => (effectiveBypass ? withTransAmFetchBypass(fn, env) : fn()),
-        env
+        () => (effectiveBypass ? withTransAmFetchBypass(fn, { env, signal: handshakeSignal }) : fn()),
+        { env, signal: handshakeSignal }
     );
 
     let effectiveSystemPrompt = typeof systemPrompt === 'string' ? systemPrompt : String(systemPrompt ?? '');
@@ -1191,7 +1242,7 @@ export async function generateSummary(
         let content;
         try {
             content = await runWithAbortAndTimeout(
-                () => runWithHandshake(() => ctx.generateRaw(rawOpts)),
+                effectiveSignal => runWithHandshake(() => ctx.generateRaw(rawOpts), effectiveSignal),
                 { signal, timeoutMs: effectiveTimeoutMs, timeoutMessage: `酒馆主接口等待超时（已超过 ${timeoutSec} 秒），请检查模型响应速度或反代超时设置` }
             );
         } catch (err) {
@@ -1217,7 +1268,7 @@ export async function generateSummary(
                     maxTokens,
                     { includePreset: false, includeInstruct: false, stream: false },
                     effectiveSignal
-                )),
+                ), effectiveSignal),
                 { signal, timeoutMs: effectiveTimeoutMs, timeoutMessage: `连接档请求等待超时（已超过 ${timeoutSec} 秒），请检查模型响应速度` }
             );
         } catch (err) {
@@ -1248,7 +1299,7 @@ export async function generateSummary(
                 op: pluginCtxMeta.op,
                 isTest,
                 env,
-            })),
+            }), effectiveSignal),
             { signal, timeoutMs: effectiveTimeoutMs, timeoutMessage: `自定义接口等待超时（已超过 ${timeoutSec} 秒），请检查模型响应速度或接口地址` }
         );
         return extractGoogleText(data, { onMeta });
@@ -1266,7 +1317,7 @@ export async function generateSummary(
             op: pluginCtxMeta.op,
             isTest,
             env,
-        })),
+        }), effectiveSignal),
         { signal, timeoutMs: effectiveTimeoutMs, timeoutMessage: `自定义接口等待超时（已超过 ${timeoutSec} 秒），请检查模型响应速度或接口地址` }
     );
     const text = extractChoiceText(data, { onMeta });
