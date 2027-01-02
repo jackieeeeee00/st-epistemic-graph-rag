@@ -16,6 +16,32 @@ export const STATUS_BAR_FIELDS = [
 ];
 
 const VALID_TABS = new Set(['npcs', 'relations', 'runtime']);
+export const FLOATING_POS_STORAGE_KEY = 'eg_status_bar_floating_pos_v1';
+
+/**
+ * 将悬浮状态栏左上角坐标安全钳制在视口与安全区内（支持 safeTop/safeBottom/safeLeft/safeRight）。
+ */
+export function clampFloatingBarPos(left, top, vw, vh, barWidth, barHeight, insets = {}) {
+    const safeTop = Math.max(0, Number(insets?.safeTop ?? insets?.top) || 0);
+    const safeBottom = Math.max(0, Number(insets?.safeBottom ?? insets?.bottom) || 0);
+    const safeLeft = Math.max(0, Number(insets?.safeLeft ?? insets?.left) || 0);
+    const safeRight = Math.max(0, Number(insets?.safeRight ?? insets?.right) || 0);
+    const safeVw = Math.max(1, Number(vw) || 1280);
+    const safeVh = Math.max(1, Number(vh) || 800);
+    const w = Math.max(0, Number(barWidth) || 0);
+    const h = Math.max(0, Number(barHeight) || 0);
+    const margin = 8;
+    const minLeft = safeLeft + margin;
+    const minTop = safeTop + margin;
+    const maxLeft = Math.max(minLeft, safeVw - w - safeRight - margin);
+    const maxTop = Math.max(minTop, safeVh - h - safeBottom - margin);
+    const rawLeft = Number.isFinite(Number(left)) ? Math.round(Number(left)) : Math.max(12, Math.round((safeVw - w) / 2));
+    const rawTop = Number.isFinite(Number(top)) ? Math.round(Number(top)) : Math.max(76, safeTop + 64);
+    return {
+        left: Math.min(maxLeft, Math.max(minLeft, rawLeft)),
+        top: Math.min(maxTop, Math.max(minTop, rawTop))
+    };
+}
 
 /**
  * 严格转义 HTML 特殊字符（& < > " '）防止 XSS 注入
@@ -58,8 +84,10 @@ function normalizeUiState(uiState = {}) {
             if (typeof key === 'string' && key.trim()) expandedCoreIds.add(key.trim());
         }
     }
+    const displayMode = uiState?.displayMode === 'floating' ? 'floating' : 'docked';
     return {
         expanded: Boolean(uiState?.expanded),
+        displayMode,
         activeTab,
         showAllNpcs,
         editingNpcId,
@@ -146,6 +174,7 @@ function extractNormalizedViewModel(viewModel = {}) {
 export function renderStatusBarHtml(viewModel = {}, uiState = {}) {
     const vm = extractNormalizedViewModel(viewModel);
     const ui = normalizeUiState(uiState);
+    const displayMode = viewModel?.displayMode === 'floating' || uiState?.displayMode === 'floating' ? 'floating' : 'docked';
 
     const presentSet = new Set(vm.presentNpcIds);
     const hasExplicitPresence = vm.presentNpcIds.length > 0 || vm.npcs.some(n => typeof n?.isPresent === 'boolean');
@@ -546,6 +575,7 @@ export function renderStatusBarHtml(viewModel = {}, uiState = {}) {
 
     return `
       <div class="eg-sbar-bar" data-sbar-collapsed-bar="true">
+        ${displayMode === 'floating' ? '<span class="eg-sbar-drag-grip" data-sbar-drag-handle="1" title="按住拖动悬浮状态栏" aria-hidden="true">⋮⋮</span>' : ''}
         <div class="eg-sbar-meta" data-sbar-action="toggle-expand" role="button" tabindex="0" aria-expanded="${ui.expanded ? 'true' : 'false'}" title="点击展开/收起剧情与角色状态抽屉">
           <span class="eg-sbar-time" title="当前剧情时间：${escapeHtml(displayTime)}">🕒 <span class="eg-sbar-time-text">${escapeHtml(displayTime)}</span></span>
           <span class="eg-sbar-divider" aria-hidden="true">·</span>
@@ -556,6 +586,7 @@ export function renderStatusBarHtml(viewModel = {}, uiState = {}) {
         </div>
         <div class="eg-sbar-actions">
           <button type="button" class="eg-sbar-btn eg-sbar-toggle-btn" data-sbar-action="toggle-expand" aria-expanded="${ui.expanded ? 'true' : 'false'}" title="${ui.expanded ? '收起状态栏详情' : '展开状态栏详情'}">${ui.expanded ? '▴' : '▾'}</button>
+          <button type="button" class="eg-sbar-float-toggle" data-sbar-action="toggle-float-mode" title="${displayMode === 'floating' ? '切换回顶部停靠' : '切换为悬浮窗（避开顶栏美化遮挡）'}" aria-label="${displayMode === 'floating' ? '切换回顶部停靠' : '切换为悬浮窗'}">${displayMode === 'floating' ? '📌' : '🪟'}</button>
           <button type="button" class="eg-sbar-btn eg-sbar-center-btn" data-sbar-action="open-memory-center" title="打开哈罗记忆中心">🧠</button>
         </div>
       </div>
@@ -669,7 +700,8 @@ export function createStatusBarController(options = {}) {
         onClearOverride,
         onUpsertRelation,
         onDeleteRelation,
-        onToggleEnabled
+        onToggleEnabled,
+        onToggleDisplayMode
     } = options || {};
 
     let rootEl = null;
@@ -679,8 +711,12 @@ export function createStatusBarController(options = {}) {
         enabled: true,
         hasActiveChat: false
     };
+    let floatingPos = null;
+    let dragState = null;
+    let suppressClickUntil = 0;
     const uiState = {
         expanded: false,
+        displayMode: 'docked',
         activeTab: 'npcs',
         showAllNpcs: false,
         editingNpcId: null,
@@ -689,6 +725,125 @@ export function createStatusBarController(options = {}) {
         errorMessage: '',
         expandedCoreIds: new Set()
     };
+
+    function resolveDisplayMode() {
+        return (lastViewModel?.displayMode === 'floating' || uiState.displayMode === 'floating')
+            ? 'floating'
+            : 'docked';
+    }
+
+    function readFloatingPos() {
+        try {
+            if (typeof localStorage === 'undefined') return null;
+            const raw = localStorage.getItem(FLOATING_POS_STORAGE_KEY);
+            if (!raw) return null;
+            const parsed = JSON.parse(raw);
+            if (parsed && Number.isFinite(Number(parsed.left)) && Number.isFinite(Number(parsed.top))) {
+                return { left: Number(parsed.left), top: Number(parsed.top) };
+            }
+        } catch { /* ignore */ }
+        return null;
+    }
+
+    function saveFloatingPos(pos) {
+        if (!pos) return;
+        try {
+            if (typeof localStorage !== 'undefined') {
+                localStorage.setItem(FLOATING_POS_STORAGE_KEY, JSON.stringify({
+                    left: Math.round(pos.left),
+                    top: Math.round(pos.top)
+                }));
+            }
+        } catch { /* ignore */ }
+    }
+
+    function clearFloatingPos() {
+        try {
+            if (typeof localStorage !== 'undefined') {
+                localStorage.removeItem(FLOATING_POS_STORAGE_KEY);
+            }
+        } catch { /* ignore */ }
+    }
+
+    function getViewportMetrics() {
+        const vv = typeof window !== 'undefined' ? window.visualViewport : null;
+        const vw = Number(vv?.width)
+            || (typeof window !== 'undefined' ? Number(window.innerWidth) : 0)
+            || (typeof document !== 'undefined' ? Number(document.documentElement?.clientWidth) : 0)
+            || 1280;
+        const vh = Number(vv?.height)
+            || (typeof window !== 'undefined' ? Number(window.innerHeight) : 0)
+            || (typeof document !== 'undefined' ? Number(document.documentElement?.clientHeight) : 0)
+            || 800;
+        return { vw, vh };
+    }
+
+    function getSafeInsets() {
+        try {
+            if (typeof window === 'undefined' || typeof getComputedStyle !== 'function' || !document?.documentElement) {
+                return { safeTop: 0, safeBottom: 0, safeLeft: 0, safeRight: 0 };
+            }
+            const cs = getComputedStyle(document.documentElement);
+            const parseInset = (prop) => Math.max(0, parseFloat(cs.getPropertyValue(prop)) || 0);
+            return {
+                safeTop: parseInset('--safe-top') || parseInset('--eg-safe-top'),
+                safeBottom: parseInset('--safe-bottom') || parseInset('--eg-safe-bottom'),
+                safeLeft: parseInset('--safe-left') || parseInset('--eg-safe-left'),
+                safeRight: parseInset('--safe-right') || parseInset('--eg-safe-right')
+            };
+        } catch {
+            return { safeTop: 0, safeBottom: 0, safeLeft: 0, safeRight: 0 };
+        }
+    }
+
+    function getBarDimensions(vw) {
+        const barEl = rootEl?.querySelector?.('.eg-sbar-bar') || rootEl;
+        const barRect = typeof barEl?.getBoundingClientRect === 'function' ? barEl.getBoundingClientRect() : null;
+        const rootRect = typeof rootEl?.getBoundingClientRect === 'function' ? rootEl.getBoundingClientRect() : null;
+        const barWidth = (barRect?.width > 0 ? barRect.width : 0)
+            || (rootRect?.width > 0 ? rootRect.width : 0)
+            || Number(rootEl?.offsetWidth)
+            || Math.min(Math.max(200, vw - 24), 480);
+        const barHeight = (barRect?.height > 0 ? barRect.height : 0)
+            || (rootRect?.height > 0 ? rootRect.height : 0)
+            || Number(barEl?.offsetHeight)
+            || 36;
+        return { barWidth, barHeight };
+    }
+
+    function applyFloatingPosition(posOverride = null) {
+        if (!rootEl) return;
+        const mode = resolveDisplayMode();
+        if (mode !== 'floating') {
+            rootEl.classList?.remove('eg-sbar-floating', 'eg-sbar-dragging', 'eg-sbar-drop-up');
+            if (rootEl.dataset) rootEl.dataset.displayMode = 'docked';
+            if (rootEl.style) {
+                rootEl.style.left = '';
+                rootEl.style.top = '';
+            }
+            return;
+        }
+        rootEl.classList?.add('eg-sbar-floating');
+        if (rootEl.dataset) rootEl.dataset.displayMode = 'floating';
+        const { vw, vh } = getViewportMetrics();
+        const insets = getSafeInsets();
+        const { barWidth, barHeight } = getBarDimensions(vw);
+        let rawPos = posOverride || floatingPos || readFloatingPos();
+        if (!rawPos) {
+            rawPos = {
+                left: Math.max(12, Math.round((vw - barWidth) / 2)),
+                top: Math.max(76, insets.safeTop + 64)
+            };
+        }
+        const clamped = clampFloatingBarPos(rawPos.left, rawPos.top, vw, vh, barWidth, barHeight, insets);
+        floatingPos = clamped;
+        if (rootEl.style) {
+            rootEl.style.left = `${clamped.left}px`;
+            rootEl.style.top = `${clamped.top}px`;
+        }
+        const shouldDropUp = Boolean(uiState.expanded && clamped.top > vh * 0.55);
+        rootEl.classList?.toggle('eg-sbar-drop-up', shouldDropUp);
+    }
 
     function formatSaveError(res, fallback = '保存失败，请确认当前聊天已加载') {
         if (res?.reason === 'backfill_running') return '正在执行记忆补缺，请稍后再改';
@@ -820,17 +975,38 @@ export function createStatusBarController(options = {}) {
         rootEl.dataset.activeTab = uiState.activeTab;
         const isEditing = Boolean(uiState.editingNpcId || uiState.inlineEdit || uiState.inlineRelEdit || isInputFocusedInRoot());
         if (visible && force !== true && isEditing && rootEl.innerHTML) {
+            applyFloatingPosition();
             return;
         }
         rootEl.innerHTML = renderStatusBarHtml(lastViewModel, uiState);
+        applyFloatingPosition();
     }
 
     async function handleRootClick(ev) {
         if (!rootEl) return;
+        if (Date.now() < suppressClickUntil) {
+            ev?.preventDefault?.();
+            ev?.stopPropagation?.();
+            return;
+        }
         const actionEl = findActionNode(ev?.target, rootEl);
         if (!actionEl) return;
         const action = readAttr(actionEl, 'sbarAction', 'data-sbar-action') || readAttr(actionEl, 'action', 'data-action');
         if (!action) return;
+
+        if (action === 'toggle-float-mode') {
+            ev?.stopPropagation?.();
+            const nextMode = resolveDisplayMode() === 'floating' ? 'docked' : 'floating';
+            uiState.displayMode = nextMode;
+            if (lastViewModel && typeof lastViewModel === 'object' && 'displayMode' in lastViewModel) {
+                lastViewModel = { ...lastViewModel, displayMode: nextMode };
+            }
+            if (typeof onToggleDisplayMode === 'function') {
+                await onToggleDisplayMode(nextMode);
+            }
+            syncVisibilityAndRender(true);
+            return;
+        }
 
         if (action === 'toggle-expand') {
             uiState.expanded = !uiState.expanded;
@@ -1290,6 +1466,95 @@ export function createStatusBarController(options = {}) {
         }
     }
 
+    function isInsideFloatingBar(target) {
+        let cur = target;
+        while (cur) {
+            if (cur.classList?.contains?.('eg-sbar-bar')
+                || cur.dataset?.sbarCollapsedBar
+                || cur.getAttribute?.('data-sbar-collapsed-bar')) {
+                return true;
+            }
+            if (cur === rootEl) break;
+            cur = cur.parentElement || cur.parentNode || null;
+        }
+        return false;
+    }
+
+    function isDragBlockedTarget(target) {
+        let cur = target;
+        while (cur) {
+            if (cur.dataset?.sbarDragHandle || cur.getAttribute?.('data-sbar-drag-handle')) {
+                return false;
+            }
+            const tag = String(cur.tagName || '').toUpperCase();
+            if (tag === 'BUTTON' || tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || tag === 'A') {
+                return true;
+            }
+            if (cur === rootEl) break;
+            cur = cur.parentElement || cur.parentNode || null;
+        }
+        return false;
+    }
+
+    function handleRootPointerDown(ev) {
+        if (!rootEl || resolveDisplayMode() !== 'floating') return;
+        if (ev?.pointerType === 'mouse' && ev?.button !== 0) return;
+        if (!isInsideFloatingBar(ev?.target) || isDragBlockedTarget(ev?.target)) return;
+        if (!floatingPos) {
+            applyFloatingPosition();
+        }
+        const styleLeft = parseFloat(rootEl.style?.left);
+        const styleTop = parseFloat(rootEl.style?.top);
+        dragState = {
+            pointerId: ev?.pointerId,
+            startX: Number(ev?.clientX) || 0,
+            startY: Number(ev?.clientY) || 0,
+            originLeft: floatingPos?.left ?? (Number.isFinite(styleLeft) ? styleLeft : 12),
+            originTop: floatingPos?.top ?? (Number.isFinite(styleTop) ? styleTop : 76),
+            dragging: false
+        };
+        try { rootEl.setPointerCapture?.(ev.pointerId); } catch {}
+    }
+
+    function handlePointerMove(ev) {
+        if (!dragState) return;
+        if (ev?.pointerId !== undefined && dragState.pointerId !== undefined && ev.pointerId !== dragState.pointerId) return;
+        const dx = (Number(ev?.clientX) || 0) - dragState.startX;
+        const dy = (Number(ev?.clientY) || 0) - dragState.startY;
+        if (!dragState.dragging) {
+            if (Math.hypot(dx, dy) < 6) return;
+            dragState.dragging = true;
+            rootEl?.classList?.add('eg-sbar-dragging');
+        }
+        ev?.preventDefault?.();
+        applyFloatingPosition({
+            left: dragState.originLeft + dx,
+            top: dragState.originTop + dy
+        });
+    }
+
+    function handlePointerEnd(ev) {
+        if (!dragState) return;
+        if (ev?.pointerId !== undefined && dragState.pointerId !== undefined && ev.pointerId !== dragState.pointerId) return;
+        const wasDragging = dragState.dragging;
+        const pointerId = dragState.pointerId;
+        dragState = null;
+        rootEl?.classList?.remove('eg-sbar-dragging');
+        try { rootEl?.releasePointerCapture?.(pointerId); } catch {}
+        if (wasDragging) {
+            suppressClickUntil = Date.now() + 250;
+            if (floatingPos) {
+                saveFloatingPos(floatingPos);
+            }
+        }
+    }
+
+    function handleViewportResize() {
+        if (resolveDisplayMode() === 'floating' && rootEl && !rootEl.hidden) {
+            applyFloatingPosition();
+        }
+    }
+
     function bindGlobalListeners() {
         if (listenersBound) return;
         if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
@@ -1297,13 +1562,26 @@ export function createStatusBarController(options = {}) {
             document.addEventListener('keydown', handleDocumentKeydown);
             listenersBound = true;
         }
+        if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+            window.addEventListener('pointermove', handlePointerMove);
+            window.addEventListener('pointerup', handlePointerEnd);
+            window.addEventListener('pointercancel', handlePointerEnd);
+            window.addEventListener('resize', handleViewportResize);
+            window.visualViewport?.addEventListener?.('resize', handleViewportResize);
+        }
     }
 
     function unbindGlobalListeners() {
-        if (!listenersBound) return;
         if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
             document.removeEventListener('click', handleDocumentClickOutside, true);
             document.removeEventListener('keydown', handleDocumentKeydown);
+        }
+        if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+            window.removeEventListener('pointermove', handlePointerMove);
+            window.removeEventListener('pointerup', handlePointerEnd);
+            window.removeEventListener('pointercancel', handlePointerEnd);
+            window.removeEventListener('resize', handleViewportResize);
+            window.visualViewport?.removeEventListener?.('resize', handleViewportResize);
         }
         listenersBound = false;
     }
@@ -1331,6 +1609,7 @@ export function createStatusBarController(options = {}) {
             }
             rootEl.addEventListener?.('click', handleRootClick);
             rootEl.addEventListener?.('keydown', handleRootKeydown);
+            rootEl.addEventListener?.('pointerdown', handleRootPointerDown);
         }
 
         if (rootEl.parentElement !== parent) {
@@ -1361,6 +1640,9 @@ export function createStatusBarController(options = {}) {
             lastChatId = nextChatId;
         }
         lastViewModel = nextVm;
+        if (nextVm.displayMode === 'floating' || nextVm.displayMode === 'docked') {
+            uiState.displayMode = nextVm.displayMode;
+        }
         if (!rootEl) {
             mount();
         } else {
@@ -1387,11 +1669,21 @@ export function createStatusBarController(options = {}) {
         syncVisibilityAndRender(true);
     }
 
+    function resetFloatingPosition() {
+        clearFloatingPos();
+        floatingPos = null;
+        if (resolveDisplayMode() === 'floating' && rootEl) {
+            applyFloatingPosition();
+        }
+    }
+
     function unmount() {
         unbindGlobalListeners();
+        dragState = null;
         if (rootEl) {
             rootEl.removeEventListener?.('click', handleRootClick);
             rootEl.removeEventListener?.('keydown', handleRootKeydown);
+            rootEl.removeEventListener?.('pointerdown', handleRootPointerDown);
             if (typeof rootEl.remove === 'function') {
                 rootEl.remove();
             } else if (rootEl.parentElement && typeof rootEl.parentElement.removeChild === 'function') {
@@ -1412,7 +1704,8 @@ export function createStatusBarController(options = {}) {
         update,
         collapse,
         expand,
-        getUiState: () => ({ ...uiState, expandedCoreIds: [...uiState.expandedCoreIds] }),
+        resetFloatingPosition,
+        getUiState: () => ({ ...uiState, displayMode: resolveDisplayMode(), expandedCoreIds: [...uiState.expandedCoreIds] }),
         getRootElement: () => rootEl
     };
 }

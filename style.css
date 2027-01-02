@@ -4260,3 +4260,109 @@ button.eg-knower-tag:hover,
   flex: 0 0 auto;
   accent-color: var(--eg-acc);
 }
+
+/* ==========================================================================
+   顶部状态栏自由悬浮窗模式（避开自定义顶栏美化遮挡）
+   ========================================================================== */
+#eg-status-bar.eg-sbar-floating,
+.eg-sbar.eg-sbar-floating {
+  position: fixed !important;
+  z-index: 2147483000 !important;
+  width: min(calc(100vw - 24px), 480px);
+  max-width: calc(100vw - 24px);
+  margin: 0 !important;
+}
+
+.eg-sbar-floating .eg-sbar-bar {
+  padding: 4px 10px;
+  border-radius: 14px;
+  border: 1px solid var(--eg-border);
+  touch-action: none;
+  cursor: grab;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.36);
+}
+
+.eg-sbar-floating.eg-sbar-dragging .eg-sbar-bar {
+  cursor: grabbing;
+  user-select: none;
+}
+
+.eg-sbar-drag-grip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  min-width: 26px;
+  min-height: 26px;
+  padding: 0 2px;
+  border-radius: 6px;
+  color: var(--eg-fg);
+  opacity: 0.55;
+  font-size: 13px;
+  line-height: 1;
+  letter-spacing: -1px;
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+}
+
+.eg-sbar-drag-grip:hover {
+  opacity: 0.9;
+  background: var(--eg-hover);
+}
+
+.eg-sbar-floating.eg-sbar-dragging .eg-sbar-drag-grip {
+  cursor: grabbing;
+}
+
+.eg-sbar-float-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  min-width: 26px;
+  min-height: 26px;
+  padding: 0 4px;
+  border-radius: 6px;
+  border: 1px solid var(--eg-border);
+  background: color-mix(in srgb, var(--eg-fg) 6%, transparent);
+  color: var(--eg-fg);
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.eg-sbar-float-toggle:hover {
+  background: var(--eg-hover);
+  border-color: var(--eg-acc);
+}
+
+.eg-sbar-floating .eg-sbar-drawer {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  right: 0;
+  max-height: min(62vh, 460px);
+  overflow-y: auto;
+  border-radius: 12px;
+  border: 1px solid var(--eg-border);
+  background-color: #14161e;
+  background-image: linear-gradient(color-mix(in srgb, var(--eg-bg) 96%, #101218), color-mix(in srgb, var(--eg-bg) 96%, #101218));
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.48);
+}
+
+[data-eg-theme="light"] .eg-sbar-floating .eg-sbar-drawer,
+.eg-sbar-floating[data-eg-theme="light"] .eg-sbar-drawer {
+  background-color: #f7f8fb;
+  background-image: linear-gradient(color-mix(in srgb, var(--eg-bg) 96%, #f7f8fb), color-mix(in srgb, var(--eg-bg) 96%, #f7f8fb));
+}
+
+.eg-sbar-floating.eg-sbar-drop-up .eg-sbar-drawer {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  top: auto;
+  left: 0;
+  right: 0;
+}
+

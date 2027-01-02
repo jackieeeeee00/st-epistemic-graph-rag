@@ -589,13 +589,53 @@ export function extractAssistantStoryText(rawText, filterOrCompiled = null) {
     };
 }
 
+export const SKIP_REASON_LABELS = Object.freeze({
+    includeMiss: '未命中正文包含规则',
+    excludedEmpty: '排除后为空',
+    defaultEmpty: '清理后为空',
+    userFloorSkipped: '已按设置跳过玩家输入楼层',
+    outOfRange: '不在指定楼层范围内',
+});
+
+function parseFloorBound(value) {
+    if (value === null || value === undefined || typeof value === 'boolean' || typeof value === 'object') return null;
+    if (typeof value === 'string' && value.trim() === '') return null;
+    const num = Number(value);
+    if (!Number.isFinite(num) || num < 0) return null;
+    return Math.max(0, Math.floor(num));
+}
+
+export function normalizeBackfillFloorFilter(raw = {}) {
+    const opts = raw && typeof raw === 'object' ? raw : {};
+    const skipUserFloors = Boolean(opts.skipUserFloors);
+    let floorStart = parseFloorBound(opts.floorStart);
+    let floorEnd = parseFloorBound(opts.floorEnd);
+    if (floorStart !== null && floorEnd !== null && floorStart > floorEnd) {
+        [floorStart, floorEnd] = [floorEnd, floorStart];
+    }
+    const hasRange = floorStart !== null || floorEnd !== null;
+    return {
+        skipUserFloors,
+        floorStart,
+        floorEnd,
+        filteredMode: Boolean(skipUserFloors || hasRange),
+        floorRange: hasRange ? [floorStart, floorEnd] : null,
+    };
+}
+
 export function formatBackfillSkipSummary(diagnostics) {
-    if (!diagnostics || !Array.isArray(diagnostics.skippedFloors) || !diagnostics.skippedFloors.length) return '';
+    if (!diagnostics) return '';
+    const hasSkippedFloors = Array.isArray(diagnostics.skippedFloors) && diagnostics.skippedFloors.length > 0;
+    const skipCounts = diagnostics.skipCounts && typeof diagnostics.skipCounts === 'object' ? diagnostics.skipCounts : {};
     const parts = [];
     if (diagnostics.includeMissCount > 0) parts.push(`${diagnostics.includeMissCount} 楼未命中正文包含规则`);
     if (diagnostics.excludedEmptyCount > 0) parts.push(`${diagnostics.excludedEmptyCount} 楼排除后为空`);
     if (diagnostics.defaultEmptyCount > 0) parts.push(`${diagnostics.defaultEmptyCount} 楼清理后为空`);
-    if (!parts.length) return `${diagnostics.skippedFloors.length} 楼内容为空`;
+    if (skipCounts.userFloorSkipped > 0) parts.push(`${skipCounts.userFloorSkipped} 楼已按设置跳过玩家输入`);
+    if (skipCounts.outOfRange > 0) parts.push(`${skipCounts.outOfRange} 项不在指定楼层范围内`);
+    if (!parts.length) {
+        return hasSkippedFloors ? `${diagnostics.skippedFloors.length} 楼内容为空` : '';
+    }
     return parts.join('、');
 }
 
@@ -1097,6 +1137,7 @@ function bookSources(bookName, book, chat) {
 function recordBackfillSkip(diagnostics, index, result, message, role) {
     if (!diagnostics || typeof diagnostics !== 'object') return;
     if (!Array.isArray(diagnostics.skippedFloors)) diagnostics.skippedFloors = [];
+    if (!diagnostics.skipCounts || typeof diagnostics.skipCounts !== 'object') diagnostics.skipCounts = {};
     const status = result?.status || 'unknown';
     diagnostics.skippedFloors.push({
         index,
@@ -1108,10 +1149,13 @@ function recordBackfillSkip(diagnostics, index, result, message, role) {
     });
     if (status === 'include_miss' || status === 'include_empty') {
         diagnostics.includeMissCount = (Number(diagnostics.includeMissCount) || 0) + 1;
+        diagnostics.skipCounts.includeMiss = (Number(diagnostics.skipCounts.includeMiss) || 0) + 1;
     } else if (status === 'exclude_empty' || status === 'excluded_empty') {
         diagnostics.excludedEmptyCount = (Number(diagnostics.excludedEmptyCount) || 0) + 1;
+        diagnostics.skipCounts.excludedEmpty = (Number(diagnostics.skipCounts.excludedEmpty) || 0) + 1;
     } else if (status === 'empty_after_default_strip') {
         diagnostics.defaultEmptyCount = (Number(diagnostics.defaultEmptyCount) || 0) + 1;
+        diagnostics.skipCounts.defaultEmpty = (Number(diagnostics.skipCounts.defaultEmpty) || 0) + 1;
     }
     diagnostics.summary = formatBackfillSkipSummary(diagnostics);
 }
@@ -1125,28 +1169,66 @@ function invalidStoryFilterError(result) {
     });
 }
 
-export function planSources(ctx, bookName, book, onlyBook = false, { tailReserve = 0, storyFilter = null, diagnostics = null } = {}) {
+export function planSources(ctx, bookName, book, onlyBook = false, { tailReserve = 0, storyFilter = null, diagnostics = null, skipUserFloors = false, floorStart = null, floorEnd = null } = {}) {
     const isOnlyBook = onlyBook === true || onlyBook === 'book';
-    const sources = bookName && bookName === summaryBook(ctx) ? bookSources(bookName, book, ctx.chat) : [];
-    const archived = new Set(sources.flatMap(s => s.refs.map(([i]) => i)));
+    const floorFilter = normalizeBackfillFloorFilter({ skipUserFloors, floorStart, floorEnd });
+    const {
+        skipUserFloors: skipUser,
+        floorStart: rangeStart,
+        floorEnd: rangeEnd,
+        filteredMode,
+        floorRange,
+    } = floorFilter;
+    const hasFloorRange = rangeStart !== null || rangeEnd !== null;
+    const isFloorInRange = (floorIndex) =>
+        (rangeStart === null || floorIndex >= rangeStart) &&
+        (rangeEnd === null || floorIndex <= rangeEnd);
+
     const compiledFilter = compileBackfillStoryFilter(storyFilter);
     const diag = diagnostics && typeof diagnostics === 'object' ? diagnostics : null;
     if (diag) {
         diag.storyFilterSignature = compiledFilter.signature;
         diag.storyFilterConfigured = compiledFilter.configured;
         diag.storyFilterErrors = [...compiledFilter.errors];
+        diag.filteredMode = filteredMode;
+        diag.skipUserFloors = skipUser;
+        diag.floorRange = floorRange;
         if (!Array.isArray(diag.skippedFloors)) diag.skippedFloors = [];
+        if (!diag.skipCounts || typeof diag.skipCounts !== 'object') diag.skipCounts = {};
         for (const key of ['includeMissCount', 'excludedEmptyCount', 'defaultEmptyCount']) {
             if (!Number.isFinite(diag[key])) diag[key] = 0;
         }
+        for (const key of ['includeMiss', 'excludedEmpty', 'defaultEmpty', 'userFloorSkipped', 'outOfRange']) {
+            if (!Number.isFinite(diag.skipCounts[key])) diag.skipCounts[key] = 0;
+        }
         diag.summary = formatBackfillSkipSummary(diag);
     }
+
+    const rawBookSources = bookName && bookName === summaryBook(ctx) ? bookSources(bookName, book, ctx.chat) : [];
+    const archived = new Set(rawBookSources.flatMap(s => s.refs.map(([i]) => i)));
+    const sources = [];
+    for (const s of rawBookSources) {
+        if (hasFloorRange && Array.isArray(s.refs) && !s.refs.some(([i]) => Number.isInteger(i) && isFloorInRange(i))) {
+            if (diag) diag.skipCounts.outOfRange += 1;
+            continue;
+        }
+        sources.push(s);
+    }
+
     if (!isOnlyBook) {
         if (!compiledFilter.valid) throw invalidStoryFilterError(compiledFilter);
         const chatLen = Array.isArray(ctx.chat) ? ctx.chat.length : 0;
         const maxGapIndex = tailReserve > 0 ? Math.max(0, chatLen - tailReserve) : chatLen;
         ctx.chat.forEach((m, i) => {
             if (i >= maxGapIndex || archived.has(i) || m?.extra?.[OOC_FLOOR_META_KEY] === true || (m.is_system && m.extra?.[GHOST_HIDE_META_KEY] !== true)) return;
+            if (hasFloorRange && !isFloorInRange(i)) {
+                if (diag) diag.skipCounts.outOfRange += 1;
+                return;
+            }
+            if (skipUser && m?.is_user === true) {
+                if (diag) diag.skipCounts.userFloorSkipped += 1;
+                return;
+            }
             const { role, text } = rowData(m);
             if (role !== 'assistant') {
                 if (text.trim()) sources.push({ key: JSON.stringify(['chat', i]), refs: [[i, floorStamp(m)]], text: (m.name || role) + '：' + text });
