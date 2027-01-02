@@ -762,7 +762,7 @@ function panelHtml(state = {}) {
     const orphanedBooksLabel = orphanedBooks.length ? `《${orphanedBooks.join('、')}》` : '';
     const timelineLabel = inspector.timeAnchor?.currentLabel ? ` · 时间轴：${escapeHtml(inspector.timeAnchor.currentLabel)}` : '';
     const chatLabel = inspector.chatId || state.chatName || (state.hasChat ? '当前聊天' : '未打开聊天');
-    const version = "v0.9.0-dev.18";
+    const version = "v0.9.0-dev.19";
     const snapRelCount = typeof actions?.getStatusSnapshot === 'function'
         ? (actions.getStatusSnapshot()?.relations?.length || 0)
         : 0;
@@ -990,6 +990,20 @@ function relationsTabHtml() {
       </div>
     </div>`;
 }
+function formatPanelSkipSummary(state = {}, inspector = {}) {
+    const base = String(state.skipSummary || inspector.skipSummary || '').trim();
+    const diag = state.diagnostics || inspector.diagnostics || null;
+    const extra = [];
+    if (diag && Number(diag.userFloorSkipped) > 0 && !base.includes('玩家输入楼层')) {
+        extra.push(`已跳过 ${Number(diag.userFloorSkipped)} 个玩家输入楼层`);
+    }
+    if (diag && Number(diag.outOfRange) > 0 && !base.includes('范围外')) {
+        extra.push(`范围外跳过 ${Number(diag.outOfRange)} 楼`);
+    }
+    if (!extra.length) return base;
+    return base ? `${base}；${extra.join('、')}` : extra.join('、');
+}
+
 function backfillTabHtml(state = {}) {
     const mode = state.mode === 'book' ? 'book' : 'gap';
     const inspector = state.inspector || {};
@@ -1011,7 +1025,8 @@ function backfillTabHtml(state = {}) {
     const orphanedBooks = Array.isArray(inspector.orphanedSummaryBooks) ? inspector.orphanedSummaryBooks : [];
     const orphanedBookCount = Number(inspector.orphanedSummaryEventCount) || 0;
     const orphanedBooksLabel = orphanedBooks.length ? `《${orphanedBooks.join('、')}》` : '';
-    const skipSummary = state.skipSummary || inspector.skipSummary || '';
+    const skipSummary = formatPanelSkipSummary(state, inspector);
+    const backfillSkipUserFloors = Boolean(s.backfillSkipUserFloors);
     const inlineConsolidateOn = s.inlineConsolidateEnabled !== false;
     const autoHideOn = s.autoHideCoveredFloors !== false;
     const skipRefusedOn = Boolean(s.skipRefusedSources);
@@ -1066,6 +1081,16 @@ function backfillTabHtml(state = {}) {
             <div style="display:flex; gap: 12px; margin-bottom: 8px; flex-wrap: wrap;" role="radiogroup" aria-label="提取方式">
               <label><input type="radio" name="egm-mode" value="gap" ${mode === 'gap' ? 'checked' : ''}> 智能补缺（保留最近 <span data-state="recentWindow">${recentWindow}</span> 楼原文）</label>
               <label><input type="radio" name="egm-mode" value="book" ${mode === 'book' ? 'checked' : ''}> 仅世界书</label>
+            </div>
+            <label style="display:flex;align-items:center;gap:6px;font-size:12px;margin-bottom:8px;cursor:pointer;">
+              <input type="checkbox" data-cfg="backfillSkipUserFloors" ${backfillSkipUserFloors ? 'checked' : ''}>
+              <span>仅回填 AI 正文楼层（跳过玩家输入，省 Token）</span>
+            </label>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:12px;margin-bottom:8px;">
+              <span>指定补缺楼层范围（选填，留空则全量补缺）：</span>
+              <input type="number" min="0" step="1" class="eg-text-pole" data-wb="backfillFloorStart" placeholder="起始楼层（如 0）" style="width:130px;">
+              <span>~</span>
+              <input type="number" min="0" step="1" class="eg-text-pole" data-wb="backfillFloorEnd" placeholder="结束楼层（如 50）" style="width:130px;">
             </div>
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
               <button class="eg-btn eg-btn-accent-soft" type="button" data-action="start" ${!state.hasChat || state.running ? 'hidden' : ''}>开始提取旧记忆</button>
@@ -1296,6 +1321,7 @@ function settingsTabHtml(state = {}) {
     const hideUnresolvedLedger = Boolean(s.hideUnresolvedLedger);
     const showHaroFab = s.showHaroFab !== false;
     const statusBarEnabled = s.statusBarEnabled !== false;
+    const statusBarDisplayMode = s.statusBarDisplayMode === 'floating' ? 'floating' : 'docked';
 
     return `
     <div class="eg-tab-body" data-tabpanel="settings" role="tabpanel">
@@ -1369,6 +1395,19 @@ function settingsTabHtml(state = {}) {
                 <div class="eg-toggle-sub">在聊天区顶部实时展示时间、地点、在场角色状态与关系抽屉</div>
               </div>
               <div class="eg-switch ${statusBarEnabled ? 'on' : ''}" role="switch" aria-checked="${statusBarEnabled ? 'true' : 'false'}" data-action="toggleSetting" data-field="statusBarEnabled"></div>
+            </div>
+            <div class="eg-row" style="display:flex;flex-direction:column;gap:6px;padding:8px 0;border-top:1px solid var(--eg-border);">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                <div>
+                  <strong>状态栏显示方式</strong>
+                  <div class="eg-toggle-sub">可切换为可拖动悬浮窗，避免被顶部美化主题遮挡</div>
+                </div>
+                <button type="button" class="eg-btn eg-btn-ghost eg-btn-sm" data-action="resetStatusBarFloatingPos">重置悬浮位置</button>
+              </div>
+              <select class="eg-text-pole" data-cfg="statusBarDisplayMode">
+                <option value="docked" ${statusBarDisplayMode === 'docked' ? 'selected' : ''}>顶部停靠（默认）</option>
+                <option value="floating" ${statusBarDisplayMode === 'floating' ? 'selected' : ''}>自由悬浮窗（防顶栏美化遮挡，可拖动）</option>
+              </select>
             </div>
           </div>
 
@@ -2762,7 +2801,7 @@ async function saveNpcMetaFromPanel() {
 function readBool(panel, key, fallback) {
     const sw = panel?.querySelector(`.eg-switch[data-field="${key}"]`);
     if (sw) return sw.classList.contains('on');
-    const cb = panel?.querySelector(`input[type="checkbox"][data-config-field="${key}"]`);
+    const cb = panel?.querySelector(`input[type="checkbox"][data-config-field="${key}"], input[type="checkbox"][data-cfg="${key}"]`);
     if (cb) return Boolean(cb.checked);
     return Boolean(fallback);
 }
@@ -2796,6 +2835,11 @@ async function saveSettingsFromPanel(options = {}) {
     const autoHideCoveredFloors = readBool(panel, 'autoHideCoveredFloors', cur.autoHideCoveredFloors ?? true);
     const showHaroFab = readBool(panel, 'showHaroFab', cur.showHaroFab ?? true);
     const statusBarEnabled = readBool(panel, 'statusBarEnabled', cur.statusBarEnabled ?? true);
+    const statusBarDisplayModeEl = panel.querySelector('[data-cfg="statusBarDisplayMode"], [data-config-field="statusBarDisplayMode"]');
+    const statusBarDisplayMode = statusBarDisplayModeEl
+        ? (statusBarDisplayModeEl.value === 'floating' ? 'floating' : 'docked')
+        : (cur.statusBarDisplayMode === 'floating' ? 'floating' : 'docked');
+    const backfillSkipUserFloors = readBool(panel, 'backfillSkipUserFloors', cur.backfillSkipUserFloors ?? false);
     const skipRefusedSources = readBool(panel, 'skipRefusedSources', cur.skipRefusedSources ?? false);
     const inlineConsolidateEnabled = readBool(panel, 'inlineConsolidateEnabled', cur.inlineConsolidateEnabled ?? true);
 
@@ -2811,6 +2855,8 @@ async function saveSettingsFromPanel(options = {}) {
         autoHideCoveredFloors,
         showHaroFab,
         statusBarEnabled,
+        statusBarDisplayMode,
+        backfillSkipUserFloors,
         skipRefusedSources,
         inlineConsolidateEnabled
     };
@@ -3913,8 +3959,27 @@ async function handleClick(event) {
             refreshMemoryPanel({ force: true });
             return;
         }
+        if (action === 'resetStatusBarFloatingPos') {
+            actions.resetStatusBarFloatingPosition?.();
+            setNotice('✓ 已重置悬浮状态栏位置', 'ok');
+            return;
+        }
         if (action === 'start') {
-            await actions.start(root().querySelector('[name="egm-mode"]:checked')?.value || 'gap');
+            const panelEl = root();
+            const mode = panelEl?.querySelector('[name="egm-mode"]:checked')?.value || 'gap';
+            const skipUserEl = panelEl?.querySelector('[data-cfg="backfillSkipUserFloors"]');
+            const skipUserFloors = skipUserEl
+                ? Boolean(skipUserEl.checked)
+                : Boolean(actions.getState?.()?.settings?.backfillSkipUserFloors);
+            const parseFloor = v => {
+                if (v === undefined || v === null || String(v).trim() === '') return null;
+                const n = Number(v);
+                return Number.isFinite(n) && n >= 0 ? Math.max(0, Math.floor(n)) : null;
+            };
+            const floorStart = parseFloor(panelEl?.querySelector('[data-wb="backfillFloorStart"]')?.value);
+            const floorEnd = parseFloor(panelEl?.querySelector('[data-wb="backfillFloorEnd"]')?.value);
+            const starter = actions.startBackfill || actions.start;
+            await starter(mode, { skipUserFloors, floorStart, floorEnd });
         } else if (action === 'stop') {
             await actions.stop();
         } else if (action === 'reindex') {
@@ -4603,7 +4668,7 @@ function bindPanel() {
             if (previewBtn) previewBtn.click();
             return;
         }
-        if (target.matches('[data-config-field]')) {
+        if (target.matches('[data-config-field], [data-cfg]')) {
             if (target.matches('[data-config-field="speakerMode"]')) {
                 const activeSpeakerField = panel.querySelector('[data-config="activeSpeaker"]');
                 if (activeSpeakerField) activeSpeakerField.hidden = target.value !== 'manual';
@@ -4760,7 +4825,7 @@ function syncPanelFromSettings(panel, s = {}) {
     });
 
     const syncField = (name, value, isCheckbox = false) => {
-        const el = panel.querySelector(`[data-config-field="${name}"]`);
+        const el = panel.querySelector(`[data-config-field="${name}"], [data-cfg="${name}"]`);
         if (!el || document.activeElement === el) return;
         if (isCheckbox) el.checked = Boolean(value);
         else el.value = String(value ?? '');
@@ -4787,6 +4852,8 @@ function syncPanelFromSettings(panel, s = {}) {
     syncField('autoHideCoveredFloors', s.autoHideCoveredFloors !== false, true);
     syncField('showHaroFab', s.showHaroFab !== false, true);
     syncField('statusBarEnabled', s.statusBarEnabled !== false, true);
+    syncField('statusBarDisplayMode', s.statusBarDisplayMode === 'floating' ? 'floating' : 'docked');
+    syncField('backfillSkipUserFloors', Boolean(s.backfillSkipUserFloors), true);
     syncField('skipRefusedSources', Boolean(s.skipRefusedSources), true);
     syncField('inlineConsolidateEnabled', s.inlineConsolidateEnabled !== false, true);
     panel.querySelectorAll('.eg-switch[data-field]').forEach(sw => {
@@ -5072,7 +5139,7 @@ export function refreshMemoryPanel(options = {}) {
 
     panel.querySelectorAll('[data-role="skipSummary"], [data-state="skipSummary"]').forEach(skipSummaryNode => {
         if (!skipSummaryNode.style) skipSummaryNode.style = {};
-        const summary = state.skipSummary || inspector.skipSummary || '';
+        const summary = formatPanelSkipSummary(state, inspector);
         if (summary) {
             skipSummaryNode.textContent = `跳过提示：${summary}`;
             skipSummaryNode.hidden = false;

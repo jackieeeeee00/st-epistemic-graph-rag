@@ -86,7 +86,14 @@ const statusBarController = typeof createStatusBarController === 'function'
         onClearOverride: (npcId, field) => wandActions.clearStatusOverride(npcId, field),
         onUpsertRelation: (from, to, label) => wandActions.upsertRelation(from, to, label),
         onDeleteRelation: (from, to) => wandActions.deleteRelation(from, to),
-        onToggleEnabled: (enabled) => wandActions.setStatusBarEnabled(enabled)
+        onToggleEnabled: (enabled) => wandActions.setStatusBarEnabled(enabled),
+        onToggleDisplayMode: (nextMode) => {
+            const settings = getSettings();
+            settings.statusBarDisplayMode = nextMode === 'floating' ? 'floating' : 'docked';
+            saveSettingsDebounced?.();
+            renderStatusBar();
+            if (mounted) updateStatus();
+        }
     })
     : null;
 import { runBatchEpisodeConsolidation } from './episode_consolidator.js';
@@ -134,6 +141,8 @@ const defaultSettings = {
     autoHideCoveredFloors: true,
     showHaroFab: true,
     statusBarEnabled: true,
+    statusBarDisplayMode: 'docked',
+    backfillSkipUserFloors: false,
     skipRefusedSources: false,
     inlineConsolidateEnabled: true,
     includeTags: '',
@@ -581,6 +590,8 @@ function getSettings() {
     extension_settings[EXTENSION_NAME].backfillBatchTokens = normalizeBackfillBatchTokens(extension_settings[EXTENSION_NAME].backfillBatchTokens);
     extension_settings[EXTENSION_NAME].summaryTimeoutSec = normalizeSummaryTimeoutSec(extension_settings[EXTENSION_NAME].summaryTimeoutSec);
     extension_settings[EXTENSION_NAME].maxUncoveredOldFloors = normalizeMaxUncoveredOldFloors(extension_settings[EXTENSION_NAME].maxUncoveredOldFloors);
+    extension_settings[EXTENSION_NAME].statusBarDisplayMode = extension_settings[EXTENSION_NAME].statusBarDisplayMode === 'floating' ? 'floating' : 'docked';
+    extension_settings[EXTENSION_NAME].backfillSkipUserFloors = Boolean(extension_settings[EXTENSION_NAME].backfillSkipUserFloors);
     if (!extension_settings[EXTENSION_NAME].summaryApi || typeof extension_settings[EXTENSION_NAME].summaryApi !== 'object') {
         extension_settings[EXTENSION_NAME].summaryApi = { ...defaultSettings.summaryApi };
     } else {
@@ -1778,7 +1789,7 @@ async function filterOutgoingArchive(data) {
     }
 }
 
-async function startBackfill(mode = 'gap') {
+async function startBackfill(mode = 'gap', options = {}) {
     if (backfillJob) {
         toast('当前正在执行记忆提取或向量任务，请稍候', 'info');
         return;
@@ -1805,6 +1816,20 @@ async function startBackfill(mode = 'gap') {
         const onlyBook = mode === 'book';
         const s = getSettings();
         s.backfillMode = onlyBook ? 'book' : 'gap';
+        const parseFloorOpt = v => {
+            if (v === '' || v === null || v === undefined) return null;
+            const n = Number(v);
+            return Number.isFinite(n) && n >= 0 ? Math.max(0, Math.floor(n)) : null;
+        };
+        const effSkipUser = typeof options?.skipUserFloors === 'boolean'
+            ? options.skipUserFloors
+            : Boolean(s.backfillSkipUserFloors);
+        let effFloorStart = parseFloorOpt(options?.floorStart);
+        let effFloorEnd = parseFloorOpt(options?.floorEnd);
+        if (effFloorStart !== null && effFloorEnd !== null && effFloorStart > effFloorEnd) {
+            [effFloorStart, effFloorEnd] = [effFloorEnd, effFloorStart];
+        }
+        const isFilteredBackfill = Boolean(effSkipUser || effFloorStart !== null || effFloorEnd !== null);
         jQuery('#eg_backfill_mode').val(s.backfillMode);
         persistSettings();
         mergeRequest++;
@@ -1833,7 +1858,16 @@ async function startBackfill(mode = 'gap') {
         lastTailReserve = tailReserve;
         const storyFilter = currentStoryFilter(s);
         const diagnostics = {};
-        const planned = planSources(getContext(), bookName, book, onlyBook, { tailReserve, storyFilter, diagnostics });
+        const planned = isFilteredBackfill
+            ? planSources(getContext(), bookName, book, onlyBook, {
+                tailReserve,
+                storyFilter,
+                diagnostics,
+                skipUserFloors: effSkipUser,
+                floorStart: effFloorStart,
+                floorEnd: effFloorEnd
+            })
+            : planSources(getContext(), bookName, book, onlyBook, { tailReserve, storyFilter, diagnostics });
         const savedBookEvents = [...graph.events.values()].filter(event => event.backfill?.book);
         let regroup = false;
         if (savedBookEvents.length) {
@@ -2104,7 +2138,9 @@ async function startBackfill(mode = 'gap') {
                 rawChat
             });
             const keys = new Set(sources.map(s => s.key));
-            const obsolete = [...graph.events.values()].filter(e => e.backfill && !keys.has(e.id) && (!onlyBook || e.backfill.book)).map(e => e.id);
+            const obsolete = isFilteredBackfill
+                ? []
+                : [...graph.events.values()].filter(e => e.backfill && !keys.has(e.id) && (!onlyBook || e.backfill.book)).map(e => e.id);
             if (!batch.length && !obsolete.length && !replacementItems.size) {
                 if (!sources.length && completed === 0) {
                     if (onlyBook) {
@@ -3149,10 +3185,13 @@ const wandActions = {
     async saveConfig(patch = {}) {
         const s = getSettings();
         const wasAutoHide = Boolean(s.autoHideCoveredFloors);
-        const allowed = ['enabled', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'maxUncoveredOldFloors', 'backfillBatchTokens', 'summaryTimeoutSec', 'hideUnresolvedLedger', 'autoHideCoveredFloors', 'showHaroFab', 'statusBarEnabled', 'skipRefusedSources', 'inlineConsolidateEnabled', 'includeTags', 'includeRegex', 'excludeTags', 'excludeRegex'];
+        const prevDisplayMode = s.statusBarDisplayMode === 'floating' ? 'floating' : 'docked';
+        const allowed = ['enabled', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'maxUncoveredOldFloors', 'backfillBatchTokens', 'summaryTimeoutSec', 'hideUnresolvedLedger', 'autoHideCoveredFloors', 'showHaroFab', 'statusBarEnabled', 'statusBarDisplayMode', 'backfillSkipUserFloors', 'skipRefusedSources', 'inlineConsolidateEnabled', 'includeTags', 'includeRegex', 'excludeTags', 'excludeRegex'];
         for (const key of allowed) {
             if (patch[key] !== undefined) s[key] = patch[key];
         }
+        s.statusBarDisplayMode = s.statusBarDisplayMode === 'floating' ? 'floating' : 'docked';
+        s.backfillSkipUserFloors = Boolean(s.backfillSkipUserFloors);
         s.backfillBatchTokens = normalizeBackfillBatchTokens(s.backfillBatchTokens);
         s.summaryTimeoutSec = normalizeSummaryTimeoutSec(s.summaryTimeoutSec);
         s.maxUncoveredOldFloors = normalizeMaxUncoveredOldFloors(s.maxUncoveredOldFloors);
@@ -3179,6 +3218,9 @@ const wandActions = {
         }
         if (!wasAutoHide && s.autoHideCoveredFloors) {
             await syncGhostHiddenFloors(getContext());
+        }
+        if (patch.statusBarDisplayMode !== undefined || s.statusBarDisplayMode !== prevDisplayMode) {
+            renderStatusBar();
         }
         updateStatus();
         return { ...s };
@@ -4207,6 +4249,10 @@ const wandActions = {
         await wandActions.saveConfig({ statusBarEnabled: nextEnabled });
         return { ok: true, statusBarEnabled: nextEnabled };
     },
+    resetStatusBarFloatingPosition() {
+        statusBarController?.resetFloatingPosition?.();
+        return { ok: true };
+    },
     getConsolidationPreview() {
         const ctx = getContext();
         const chat = Array.isArray(ctx?.chat) ? ctx.chat : [];
@@ -4974,7 +5020,9 @@ const wandActions = {
     },
     previewBackfillFloor,
     formatBackfillSkipSummary,
-    start: startBackfill, stop: stopMemoryJob, reindex: reindexVectors,
+    start: (mode, options) => startBackfill(mode, options),
+    startBackfill: (mode, options) => startBackfill(mode, options),
+    stop: stopMemoryJob, reindex: reindexVectors,
 };
 
 function panelHtml() {
@@ -5366,6 +5414,7 @@ function renderStatusBar() {
 
     const viewModel = {
         enabled: Boolean(s.enabled !== false && s.statusBarEnabled !== false),
+        displayMode: s.statusBarDisplayMode === 'floating' ? 'floating' : 'docked',
         hasActiveChat: Boolean(ctx?.chatId && ctx.chatId === activeGraphChatId),
         chatId: ctx?.chatId || '',
         storyTime: snap?.storyTime || graph.timeAnchor?.currentLabel || '',
