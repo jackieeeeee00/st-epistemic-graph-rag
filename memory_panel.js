@@ -762,7 +762,7 @@ function panelHtml(state = {}) {
     const orphanedBooksLabel = orphanedBooks.length ? `《${orphanedBooks.join('、')}》` : '';
     const timelineLabel = inspector.timeAnchor?.currentLabel ? ` · 时间轴：${escapeHtml(inspector.timeAnchor.currentLabel)}` : '';
     const chatLabel = inspector.chatId || state.chatName || (state.hasChat ? '当前聊天' : '未打开聊天');
-    const version = "v0.9.0-dev.19";
+    const version = "v0.9.0-dev.20";
     const snapRelCount = typeof actions?.getStatusSnapshot === 'function'
         ? (actions.getStatusSnapshot()?.relations?.length || 0)
         : 0;
