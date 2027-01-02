@@ -1441,7 +1441,7 @@ export function buildConsolidateTaskPrompt(group, { maxTotalChars = 2400, maxFac
     const factCap = Math.max(20, Math.floor(Number(maxFactChars) || 180));
     const knowersStr = Array.isArray(group?.knowers) ? group.knowers.join('、') : '';
     const timeRangeStr = group?.timeRangeLabel || '';
-    const header = `<ta_consolidate_task>\n[可选记忆整理] 以下已离开近期窗口的同场景同知情组事实可合并为 1 条 120~180 字大事件总览（请保留时间、地点、核心起因与结果；不要包含任何 ⭐ 核心记忆）。如本回合方便，请在 <ta_graph_delta> JSON 中额外附带：\n"consolidations": [{ "childIds": [...], "summary": "...", "timeRange": "...", "location": "..." }]\n待整理事实（知情者：${knowersStr} | 建议范围：${timeRangeStr}）：\n`;
+    const header = `<ta_consolidate_task>\n[可选记忆整理] 以下已离开近期窗口的同场景同知情组事实可合并为 1 条 120~180 字大事件总览（请保留时间、地点、核心起因与结果；若含双方约定的专属称呼、爱称或称谓规矩，必须原词保留具体称呼与使用场合，严禁概括抹除；不要包含任何 ⭐ 核心记忆）。如本回合方便，请在 <ta_graph_delta> JSON 中额外附带：\n"consolidations": [{ "childIds": [...], "summary": "...", "timeRange": "...", "location": "..." }]\n待整理事实（知情者：${knowersStr} | 建议范围：${timeRangeStr}）：\n`;
     const footer = `\n</ta_consolidate_task>`;
 
     const lines = [];
@@ -1584,6 +1584,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
         }
     }
 
+    const protagonistIdentity = resolveProtagonistIdentity(context, rawChat);
     let scenePrompt = '';
     let activeFacts = [];
     let historicalFacts = [];
@@ -1595,7 +1596,8 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
             maxPromptChars,
             visibleFullFloors,
             querySpec,
-            userName: context?.name1 || ''
+            userName: context?.name1 || '',
+            userNames: [...protagonistIdentity.userNames]
         });
     } else {
         const res = await graph.retrieveContextForNpc({
@@ -1727,7 +1729,10 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
             npcId: resolvedNpc,
             activeFacts,
             historicalFacts,
-            maxPromptChars
+            maxPromptChars,
+            currentMsgId: retrievalMsgId,
+            userName: protagonistIdentity.protagonistName || context?.name1 || '',
+            userNames: [...protagonistIdentity.userNames]
         });
         setExtensionPrompt(PROMPT_TAG, prompt, extension_prompt_types.IN_CHAT, 1);
         if (s.debugLog) {
@@ -2729,7 +2734,7 @@ Rules:
 <graph_op>{"type":"TELL","from":"<speaker>","to":"<listener>","factId":"<fact id or shortId>","text":"<what was actually said>","isFalseRumor":<true|false>}</graph_op>
 7. For any setting, split a plainly perceptible cue from its interpretation. On a fact, mark easy-to-miss cues with "subtle":true and set "requiresAbilities" to the exact established ability names needed to perceive or interpret it. Ordinary observations need no ability. Names are story-specific. Never invent a skill or grant everyone a detail just because they share a scene.
 8. For a subtle or skilled direct observation, include "noticedCue" on the grant: the concrete opportunity, access and attention during this scene. For INFERRED, list the IDs (or shortIds like "f1") of clues already known to that character in "basisFactIds". Keep uncertain interpretations as guesses in prose. Mere presence, profession, a narrator's statement or the correct answer itself cannot supply a premise. Grant testimony separately as what the listener heard.
-9. Optional "core":true on a fact ONLY for lasting relationship/attitude turning points (usually 0-1 per scene; never routine dialogue).
+9. Optional "core":true on a fact for lasting relationship/attitude turning points AND any agreed exclusive nickname, pet name, intimate form of address, or private/public addressing rule (e.g. calling protagonist X in private vs Y in front of others; usually 0-1 per scene, never routine dialogue). For private nicknames/agreements known only between the two, also set "isSecret":true and grant ONLY to the involved NPC(s), never bystanders.
 10. For any substantive story scene (dialogue, action, movement, discovery, interaction, or emotional beat), ALWAYS extract at least 1 concrete atomic fact in "facts" — NEVER emit only storyTime/present with an empty "facts":[] array on a real plot turn. An empty "facts":[] array is ONLY allowed for trivial OOC/system/1-line filler.
 11. Set "isSecret":true ONLY for deliberate secrets, private conspiracies, hidden items/disguises, or undisclosed private matters; ordinary dialogue, public actions, and visible scene changes must be "isSecret":false.
 12. "location" must strictly match the current place explicitly stated in the prose; if no scene change occurred, keep the current scene location and never use a distant place merely mentioned in dialogue.

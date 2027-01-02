@@ -1529,7 +1529,7 @@ For HEARSAY and RUMOR_FALSE, quote the passage naming both the teller and recipi
 For ACTOR and WITNESS, list actual participants. For a subtle or ability-dependent observation, copy the words describing how this participant noticed the detail from the grant quote verbatim into noticedCue.
 Solo protagonist: grants:[]; list all scene NPCs.
 INFERRED needs basisFactIds for facts the character already knew. It remains a hypothesis. Preserve uncertainty and distinguish old from current states.
-Optional "core":true on a fact ONLY for lasting turning points in character relationships/attitudes (emotional setback, confession/rejection, breakup/reconciliation, major vow, decisive leverage; 0-1 per source, never routine dialogue or ordinary actions).
+Optional "core":true on a fact ONLY for lasting turning points in character relationships/attitudes, or exclusive nicknames/address conventions (mark private ones "isSecret":true for involved NPCs only) (emotional setback, confession/rejection, breakup/reconciliation, major vow, decisive leverage; 0-1 per source, never routine dialogue or ordinary actions).
 Set "isSecret":true ONLY for deliberate secrets/conspiracies/hidden items; ordinary dialogue and public actions are false.
 Location: use only the current scene place; never treat a place merely mentioned in dialogue as current.
 "status" (opt): newly revealed/changed fields per char/protagonist (esp. personality/items/goal), strings joined by "、".

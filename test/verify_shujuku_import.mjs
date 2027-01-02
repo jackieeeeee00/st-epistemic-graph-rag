@@ -904,7 +904,7 @@ async function testMemoryPanelShujukuUi() {
 
     const panel = docStub.getElementById('eg-memory-panel');
     assert.ok(panel, '记忆中心面板应已渲染');
-    assert.ok(panel.innerHTML.includes('v0.9.0-dev.19'), '顶栏版本号应为 v0.9.0-dev.19');
+    assert.ok(panel.innerHTML.includes('v0.9.0-dev.20'), '顶栏版本号应为 v0.9.0-dev.20');
     const backfillTab = panel.querySelector('[data-tabpanel="backfill"]');
     const settingsTab = panel.querySelector('[data-tabpanel="settings"]');
     assert.ok(backfillTab?.querySelector('.eg-shujuku-card'), '提取与整理页签应直接包含龙血数据库导入卡片');
